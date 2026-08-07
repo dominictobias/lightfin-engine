@@ -617,6 +617,118 @@ async fn a_log_bound_to_another_market_configuration_fails_closed() {
 }
 
 #[tokio::test]
+async fn an_open_order_id_cannot_be_reused_in_another_market() {
+    // The book only detects duplicates within its own market; the engine must
+    // refuse a reuse venue-wide, or the second order would overwrite the
+    // first's open-order state and orphan its hold.
+    const ETH: accounting_core::AssetId = accounting_core::AssetId(3);
+    const ETH_MARKET: accounting_core::MarketId = accounting_core::MarketId(2);
+    let two_markets = format!(
+        r#"{VENUE_TOML}
+[[market]]
+id = 2
+symbol = "ETH-USD"
+base_asset_id = 3
+base_asset = "ETH"
+quote_asset_id = 2
+quote_asset = "USD"
+tick_size = "0.01"
+lot_size = "0.0001"
+min_order_size = "0.0001"
+max_orders = 64
+max_price_levels = 16
+"#
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.venue = venue_config::VenueConfig::parse(&two_markets).unwrap();
+    let mut engine = engine::Engine::open(config).unwrap();
+    engine
+        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, qty(10)))
+        .await
+        .unwrap();
+    engine
+        .submit_durable(deposit(cmd(0, 2), SELLER, ETH, qty(10)))
+        .await
+        .unwrap();
+
+    engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty(2),
+        ))
+        .await
+        .unwrap();
+
+    let mut reuse = match limit(
+        cmd(1, 2),
+        order(1, 1),
+        SELLER,
+        Side::Sell,
+        price(10),
+        qty(1),
+    ) {
+        Command::Place(place) => place,
+        _ => unreachable!(),
+    };
+    reuse.market_id = ETH_MARKET;
+    let outcome = engine.submit_durable(Command::Place(reuse)).await.unwrap();
+
+    assert_eq!(outcome, Outcome::Rejected(Rejection::DuplicateOrder));
+    // The original order and its hold are untouched, and nothing rests in
+    // the second market.
+    let open = engine.open_order(order(1, 1)).unwrap();
+    assert_eq!(open.market_id, MARKET);
+    assert_eq!(open.quantity, qty(2));
+    assert_eq!(engine.balance(SELLER, ETH).reserved, 0);
+    assert!(engine.best_ask(ETH_MARKET).is_none());
+    assert_eq!(engine.state().ledger.open_reservation_count(), 1);
+}
+
+#[tokio::test]
+async fn a_deposit_overflowing_the_total_balance_is_rejected_without_poisoning() {
+    // `available + amount` can fit while `available + reserved + amount`
+    // overflows; the plan must reject exactly what apply would refuse, or the
+    // journalled record poisons the engine.
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = open(dir.path());
+    engine
+        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, u64::MAX))
+        .await
+        .unwrap();
+    engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty(1),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(engine.balance(SELLER, BTC).reserved, qty(1));
+
+    let outcome = engine
+        .submit_durable(deposit(cmd(0, 2), SELLER, BTC, qty(1)))
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Rejected(Rejection::BalanceOverflow));
+    assert!(!engine.is_poisoned());
+
+    // The engine still serves work afterwards.
+    engine
+        .submit_durable(withdraw(cmd(0, 3), SELLER, BTC, qty(1)))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn self_trade_prevention_halts_the_walk_and_returns_the_whole_hold() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = open(dir.path());

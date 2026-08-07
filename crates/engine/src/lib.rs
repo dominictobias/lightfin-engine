@@ -414,10 +414,14 @@ impl Engine {
             amount: funding.amount,
         };
         if deposit {
+            // Mirror the ledger's full check: the credited `available` and the
+            // untouched `reserved` must still sum within range, or applying
+            // the journalled record would fail and poison the engine.
             let balance = self.state.ledger.balance(&funding.account, &funding.asset);
             balance
                 .available
                 .checked_add(funding.amount)
+                .and_then(|available| available.checked_add(balance.reserved))
                 .ok_or(Rejection::BalanceOverflow)?;
             Ok(Record::Deposited(record))
         } else {
@@ -459,10 +463,17 @@ impl Engine {
         let market = self
             .venue
             .market(place.market_id)
-            .ok_or(Rejection::UnknownMarket(place.market_id))?
-            .clone();
+            .ok_or(Rejection::UnknownMarket(place.market_id))?;
         let meta = self.markets[&place.market_id];
-        validate_order(&place, &market)?;
+        validate_order(&place, market)?;
+
+        // An order id that is still open anywhere on the venue cannot be
+        // reused. The book below only detects a duplicate within its own
+        // market; a second open order under the same id in another market
+        // would overwrite the first's open-order state and orphan its hold.
+        if self.state.open_order(&place.order_id).is_some() {
+            return Err(Rejection::DuplicateOrder);
+        }
 
         let reserved_amount = reservation_amount(place.side, place.price, place.quantity)?;
         if reserved_amount == 0 {

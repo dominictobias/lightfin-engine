@@ -1,4 +1,4 @@
-use accounting_core::{CommandId, MarketId, OrderId};
+use accounting_core::{CommandId, MarketId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -90,15 +90,9 @@ pub enum EngineError {
     )]
     Poisoned { sequence: u64 },
 
-    #[error("command {0} was already used for a different payload")]
-    CommandIdConflict(CommandId),
-
     #[error(
         "command {0} is older than this client's retained command window; its outcome can no \
          longer be replayed"
     )]
     CommandExpired(CommandId),
-
-    #[error("order id {0} was already used by this client")]
-    OrderIdReused(OrderId),
 }
