@@ -1,0 +1,595 @@
+//! Durable engine state and the one function that mutates it.
+//!
+//! [`EngineState::apply`] is the *only* place books and balances change. The
+//! live path computes a plan, journals it, and then calls `apply`; recovery
+//! decodes the same record and calls the same `apply`. There is deliberately
+//! no second mutation path, because two paths would have to be proven equal -
+//! and that proof is exactly what crash-consistency bugs hide behind.
+
+use std::collections::VecDeque;
+
+use accounting_core::{
+    AccountId, Amount, AssetId, ClientId, CommandId, Ledger, MarketId, OrderId, Price, Quantity,
+    ReservationId, SCALE,
+};
+use ahash::{AHashMap, AHashSet};
+use matching::{MatchingConfig, OrderBook, OrderSide};
+use serde::{Deserialize, Serialize};
+use venue_config::VenueConfig;
+
+use crate::error::Rejection;
+use crate::record::{Disposition, PlacedRecord, Record};
+
+/// Static per-market facts settlement needs, resolved once at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarketMeta {
+    pub base_asset: AssetId,
+    pub quote_asset: AssetId,
+}
+
+/// Every market's book, allocated to its configured capacity at startup.
+pub struct Books {
+    books: AHashMap<MarketId, OrderBook>,
+}
+
+impl Books {
+    pub fn new(venue: &VenueConfig) -> Result<Self, String> {
+        let mut books = AHashMap::with_capacity(venue.markets.len());
+        for market in &venue.markets {
+            let book = OrderBook::new(MatchingConfig {
+                max_orders: market.max_orders as usize,
+                max_price_levels: market.max_price_levels as usize,
+            })
+            .map_err(|error| format!("market {}: {error:?}", market.symbol))?;
+            books.insert(market.id, book);
+        }
+        Ok(Self { books })
+    }
+
+    pub fn get(&self, market_id: MarketId) -> Option<&OrderBook> {
+        self.books.get(&market_id)
+    }
+
+    pub fn get_mut(&mut self, market_id: MarketId) -> Option<&mut OrderBook> {
+        self.books.get_mut(&market_id)
+    }
+}
+
+/// An order this engine has accepted, reserved funds for, and left resting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenOrder {
+    pub order_id: OrderId,
+    pub account: AccountId,
+    pub market_id: MarketId,
+    pub side: OrderSide,
+    pub price: Price,
+    /// Quantity still resting.
+    pub quantity: Quantity,
+    pub reservation_id: ReservationId,
+    /// The WAL sequence at which this order gained book priority. Recovery
+    /// rebuilds books in this order so FIFO priority never depends on
+    /// hash-map iteration order.
+    pub priority_sequence: u64,
+}
+
+/// What a client is told, and what a retry of the same command replays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Outcome {
+    Placed {
+        order_id: OrderId,
+        filled_quantity: Quantity,
+        resting_quantity: Quantity,
+        disposition: Disposition,
+    },
+    Cancelled {
+        order_id: OrderId,
+        released_amount: Amount,
+    },
+    Funded {
+        available_after: Amount,
+    },
+    Rejected(Rejection),
+}
+
+/// Bounded per-client dedupe.
+///
+/// This is all that survives of the sharded design's idempotency machinery.
+/// There, every accounting command carried a `(producer, epoch, sequence)`
+/// identity, the ledger cached each one's exact result, and a durable
+/// acknowledgement watermark had to be journalled and replayed to compact
+/// them. Here dedupe happens once, at the only place a retry can actually
+/// enter the system, and it is bounded by a fixed per-client window instead
+/// of a distributed watermark protocol.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandLog {
+    window: usize,
+    clients: AHashMap<ClientId, ClientStream>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ClientStream {
+    /// Sequences at or below this have been compacted out of the window.
+    floor: u64,
+    outcomes: AHashMap<u64, Outcome>,
+    order: VecDeque<u64>,
+}
+
+/// Whether a command id can be served without running the command again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup {
+    /// Never seen: run it.
+    Fresh,
+    /// Seen, with this recorded outcome: replay it.
+    Known(Outcome),
+    /// Older than the retained window: its outcome is gone, so it can neither
+    /// be replayed nor safely re-run.
+    Expired,
+}
+
+impl CommandLog {
+    pub fn new(window: usize) -> Self {
+        Self {
+            window: window.max(1),
+            clients: AHashMap::new(),
+        }
+    }
+
+    pub fn lookup(&self, cmd_id: CommandId) -> Lookup {
+        let Some(stream) = self.clients.get(&cmd_id.client) else {
+            return Lookup::Fresh;
+        };
+        if let Some(outcome) = stream.outcomes.get(&cmd_id.sequence) {
+            return Lookup::Known(*outcome);
+        }
+        if cmd_id.sequence <= stream.floor {
+            return Lookup::Expired;
+        }
+        Lookup::Fresh
+    }
+
+    fn record(&mut self, cmd_id: CommandId, outcome: Outcome) {
+        let window = self.window;
+        let stream = self.clients.entry(cmd_id.client).or_default();
+        if stream.outcomes.insert(cmd_id.sequence, outcome).is_none() {
+            stream.order.push_back(cmd_id.sequence);
+        }
+        while stream.order.len() > window {
+            let evicted = stream.order.pop_front().expect("window is non-empty");
+            stream.outcomes.remove(&evicted);
+            stream.floor = stream.floor.max(evicted);
+        }
+    }
+
+    pub fn retained(&self) -> usize {
+        self.clients.values().map(|stream| stream.order.len()).sum()
+    }
+}
+
+/// Everything a snapshot must contain to reconstruct the engine.
+///
+/// Books are *not* in here: they are rebuilt from `open_orders` in
+/// `priority_sequence` order, which keeps the snapshot free of the book's
+/// internal slab indexes and makes recovery independent of them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineState {
+    pub fingerprint: [u8; 32],
+    pub ledger: Ledger,
+    open_orders: AHashMap<OrderId, OpenOrder>,
+    commands: CommandLog,
+    next_reservation: u64,
+    /// Highest WAL sequence this state has applied.
+    pub applied_through: u64,
+}
+
+impl EngineState {
+    pub fn new(fingerprint: [u8; 32], command_window: usize) -> Self {
+        Self {
+            fingerprint,
+            ledger: Ledger::new(),
+            open_orders: AHashMap::new(),
+            commands: CommandLog::new(command_window),
+            next_reservation: 1,
+            applied_through: 0,
+        }
+    }
+
+    pub fn open_order(&self, order_id: &OrderId) -> Option<&OpenOrder> {
+        self.open_orders.get(order_id)
+    }
+
+    pub fn open_order_count(&self) -> usize {
+        self.open_orders.len()
+    }
+
+    pub fn open_orders(&self) -> impl Iterator<Item = &OpenOrder> {
+        self.open_orders.values()
+    }
+
+    pub fn lookup(&self, cmd_id: CommandId) -> Lookup {
+        self.commands.lookup(cmd_id)
+    }
+
+    pub fn commands(&self) -> &CommandLog {
+        &self.commands
+    }
+
+    pub fn peek_next_reservation(&self) -> ReservationId {
+        ReservationId(self.next_reservation)
+    }
+
+    /// Rebuilds every book from the open orders this state holds.
+    ///
+    /// Orders are inserted in `(priority_sequence, order_id)` order, which is
+    /// the exact order they originally gained priority in, so a recovered
+    /// book has byte-identical FIFO behaviour to the one that was lost.
+    pub fn rebuild_books(&self, venue: &VenueConfig) -> Result<Books, String> {
+        let mut books = Books::new(venue)?;
+        let mut ordered: Vec<&OpenOrder> = self.open_orders.values().collect();
+        ordered.sort_unstable_by_key(|order| (order.priority_sequence, order.order_id));
+        for order in ordered {
+            let book = books.get_mut(order.market_id).ok_or_else(|| {
+                format!("open order refers to unknown market {}", order.market_id)
+            })?;
+            book.insert_resting(
+                order.order_id,
+                order.account,
+                order.side,
+                order.price,
+                order.quantity,
+            );
+        }
+        Ok(books)
+    }
+
+    /// Applies one durable record to books, balances, and command outcomes.
+    ///
+    /// This is total with respect to a record the engine itself produced: any
+    /// error here means the log and the code that wrote it disagree, which is
+    /// a corruption signal, not a business rejection.
+    pub fn apply(
+        &mut self,
+        books: &mut Books,
+        markets: &AHashMap<MarketId, MarketMeta>,
+        record: &Record,
+        sequence: u64,
+    ) -> Result<(), String> {
+        match record {
+            Record::Binding { fingerprint } => {
+                if *fingerprint != self.fingerprint {
+                    return Err("binding record does not match the configured venue".to_string());
+                }
+            }
+            Record::Placed(placed) => self.apply_placed(books, markets, placed, sequence)?,
+            Record::Cancelled(cancelled) => {
+                let open = self
+                    .open_orders
+                    .remove(&cancelled.order_id)
+                    .ok_or_else(|| format!("cancel of unknown order {}", cancelled.order_id))?;
+                let book = books
+                    .get_mut(cancelled.market_id)
+                    .ok_or_else(|| format!("unknown market {}", cancelled.market_id))?;
+                book.cancel(cancelled.order_id)
+                    .map_err(|error| format!("cancel {}: {error:?}", cancelled.order_id))?;
+                let released = self
+                    .ledger
+                    .release(open.reservation_id)
+                    .map_err(|error| format!("release {}: {error}", open.reservation_id))?;
+                if released != cancelled.released_amount {
+                    return Err(format!(
+                        "cancel of {} released {released}, record says {}",
+                        cancelled.order_id, cancelled.released_amount
+                    ));
+                }
+                self.commands.record(
+                    cancelled.cmd_id,
+                    Outcome::Cancelled {
+                        order_id: cancelled.order_id,
+                        released_amount: cancelled.released_amount,
+                    },
+                );
+            }
+            Record::Deposited(funding) => {
+                let available_after = self
+                    .ledger
+                    .deposit(funding.account, funding.asset, funding.amount)
+                    .map_err(|error| format!("deposit: {error}"))?;
+                self.commands
+                    .record(funding.cmd_id, Outcome::Funded { available_after });
+            }
+            Record::Withdrawn(funding) => {
+                let available_after = self
+                    .ledger
+                    .withdraw(funding.account, funding.asset, funding.amount)
+                    .map_err(|error| format!("withdraw: {error}"))?;
+                self.commands
+                    .record(funding.cmd_id, Outcome::Funded { available_after });
+            }
+            Record::Rejected { cmd_id, rejection } => {
+                self.commands.record(*cmd_id, Outcome::Rejected(*rejection));
+            }
+        }
+        self.applied_through = sequence;
+        Ok(())
+    }
+
+    fn apply_placed(
+        &mut self,
+        books: &mut Books,
+        markets: &AHashMap<MarketId, MarketMeta>,
+        placed: &PlacedRecord,
+        sequence: u64,
+    ) -> Result<(), String> {
+        let meta = *markets
+            .get(&placed.market_id)
+            .ok_or_else(|| format!("unknown market {}", placed.market_id))?;
+
+        if placed.reservation_id != ReservationId(self.next_reservation) {
+            return Err(format!(
+                "reservation {} is out of stream order; expected {}",
+                placed.reservation_id, self.next_reservation
+            ));
+        }
+        self.next_reservation += 1;
+
+        self.ledger
+            .reserve(
+                placed.reservation_id,
+                placed.account,
+                placed.reserved_asset,
+                placed.reserved_amount,
+            )
+            .map_err(|error| format!("reserve for {}: {error}", placed.order_id))?;
+
+        for fill in &placed.fills {
+            let maker = *self
+                .open_orders
+                .get(&fill.maker_order_id)
+                .ok_or_else(|| format!("fill references unknown maker {}", fill.maker_order_id))?;
+            let quote = quote_amount(fill.price, fill.quantity)
+                .ok_or_else(|| format!("fill quote overflows for {}", fill.maker_order_id))?;
+
+            // Each side captures what it gives up from its own hold and is
+            // credited what it receives, as one atomic ledger operation. Both
+            // sides land inside this same durable transition, so value is
+            // never in flight between two records.
+            settle_side(
+                &mut self.ledger,
+                maker.side,
+                maker.reservation_id,
+                meta,
+                fill.quantity,
+                quote,
+            )
+            .map_err(|error| format!("maker {} settlement: {error}", fill.maker_order_id))?;
+            settle_side(
+                &mut self.ledger,
+                placed.side,
+                placed.reservation_id,
+                meta,
+                fill.quantity,
+                quote,
+            )
+            .map_err(|error| format!("taker {} settlement: {error}", placed.order_id))?;
+
+            let book = books
+                .get_mut(maker.market_id)
+                .ok_or_else(|| format!("unknown market {}", maker.market_id))?;
+            let remaining = book
+                .consume(fill.maker_order_id, fill.quantity)
+                .map_err(|error| format!("consume {}: {error:?}", fill.maker_order_id))?;
+            // The recorded remainder is authoritative: replay validates the
+            // book it rebuilt against it rather than trusting a
+            // recomputation.
+            if remaining != fill.maker_remaining_quantity {
+                return Err(format!(
+                    "maker {} remainder {remaining} disagrees with the recorded {}",
+                    fill.maker_order_id, fill.maker_remaining_quantity
+                ));
+            }
+            if remaining == 0 {
+                self.open_orders.remove(&fill.maker_order_id);
+            } else {
+                self.open_orders
+                    .get_mut(&fill.maker_order_id)
+                    .expect("maker was present")
+                    .quantity = remaining;
+            }
+        }
+
+        if let Some(release) = placed.taker_release {
+            self.ledger
+                .release_amount(placed.reservation_id, release)
+                .map_err(|error| format!("taker release for {}: {error}", placed.order_id))?;
+        }
+
+        if placed.resting_quantity != 0 {
+            let book = books
+                .get_mut(placed.market_id)
+                .ok_or_else(|| format!("unknown market {}", placed.market_id))?;
+            book.insert_resting(
+                placed.order_id,
+                placed.account,
+                placed.side,
+                placed.price,
+                placed.resting_quantity,
+            );
+            self.open_orders.insert(
+                placed.order_id,
+                OpenOrder {
+                    order_id: placed.order_id,
+                    account: placed.account,
+                    market_id: placed.market_id,
+                    side: placed.side,
+                    price: placed.price,
+                    quantity: placed.resting_quantity,
+                    reservation_id: placed.reservation_id,
+                    priority_sequence: sequence,
+                },
+            );
+        } else if self.ledger.reservation(&placed.reservation_id).is_some() {
+            return Err(format!(
+                "order {} left no resting quantity but still holds reservation {}",
+                placed.order_id, placed.reservation_id
+            ));
+        }
+
+        let filled: Quantity = placed.fills.iter().map(|fill| fill.quantity).sum();
+        self.commands.record(
+            placed.cmd_id,
+            Outcome::Placed {
+                order_id: placed.order_id,
+                filled_quantity: filled,
+                resting_quantity: placed.resting_quantity,
+                disposition: placed.disposition,
+            },
+        );
+        Ok(())
+    }
+
+    /// Accounts currently holding at least one open order. Used by tests and
+    /// operator tooling to reconcile holds against resting quantity.
+    pub fn accounts_with_open_orders(&self) -> AHashSet<AccountId> {
+        self.open_orders
+            .values()
+            .map(|order| order.account)
+            .collect()
+    }
+}
+
+/// Applies one side of a fill: capture what it gives up, credit what it gets.
+fn settle_side(
+    ledger: &mut Ledger,
+    side: OrderSide,
+    reservation_id: ReservationId,
+    meta: MarketMeta,
+    base_quantity: Quantity,
+    quote: Amount,
+) -> Result<(), String> {
+    let (capture, credit_asset, credit) = match side {
+        // A seller gives up base and receives quote.
+        OrderSide::Sell => (base_quantity, meta.quote_asset, quote),
+        // A buyer gives up quote and receives base.
+        OrderSide::Buy => (quote, meta.base_asset, base_quantity),
+    };
+    ledger
+        .capture_and_credit(reservation_id, capture, credit_asset, credit)
+        .map_err(|error| error.to_string())
+}
+
+/// A fill's quote value: `price * quantity / SCALE`.
+///
+/// Venue validation requires `tick_size * lot_size` to be a multiple of
+/// `SCALE`, so for any well-formed order this division is exact - there is no
+/// settlement truncation dust.
+pub fn quote_amount(price: Price, quantity: Quantity) -> Option<Amount> {
+    let amount = u128::from(price).checked_mul(u128::from(quantity))? / u128::from(SCALE);
+    u64::try_from(amount).ok()
+}
+
+/// What an order must hold to be good for its full quantity.
+///
+/// A seller must hold the base it is offering; a buyer must hold the quote it
+/// would owe at its worst allowed price (its limit, or a market order's
+/// protection price).
+pub fn reservation_amount(
+    side: OrderSide,
+    price: Price,
+    quantity: Quantity,
+) -> Result<Amount, Rejection> {
+    match side {
+        OrderSide::Sell => Ok(quantity),
+        OrderSide::Buy => quote_amount(price, quantity).ok_or(Rejection::NotionalOverflow),
+    }
+}
+
+/// The asset an order's hold is taken in.
+pub fn reservation_asset(side: OrderSide, meta: MarketMeta) -> AssetId {
+    match side {
+        OrderSide::Sell => meta.base_asset,
+        OrderSide::Buy => meta.quote_asset,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_amount_is_exact_for_scaled_inputs() {
+        assert_eq!(quote_amount(100 * SCALE, 2 * SCALE), Some(200 * SCALE));
+        assert_eq!(quote_amount(u64::MAX, u64::MAX), None);
+    }
+
+    #[test]
+    fn a_seller_reserves_base_and_a_buyer_reserves_quote_notional() {
+        assert_eq!(
+            reservation_amount(OrderSide::Sell, 100 * SCALE, 3 * SCALE),
+            Ok(3 * SCALE)
+        );
+        assert_eq!(
+            reservation_amount(OrderSide::Buy, 100 * SCALE, 3 * SCALE),
+            Ok(300 * SCALE)
+        );
+    }
+
+    #[test]
+    fn the_command_window_evicts_oldest_first_and_reports_expiry() {
+        let mut log = CommandLog::new(2);
+        let client = ClientId(1);
+        for sequence in 1..=2 {
+            log.record(
+                CommandId::new(client, sequence),
+                Outcome::Funded {
+                    available_after: sequence,
+                },
+            );
+        }
+        assert!(matches!(
+            log.lookup(CommandId::new(client, 1)),
+            Lookup::Known(_)
+        ));
+
+        log.record(
+            CommandId::new(client, 3),
+            Outcome::Funded { available_after: 3 },
+        );
+        assert_eq!(log.lookup(CommandId::new(client, 1)), Lookup::Expired);
+        assert!(matches!(
+            log.lookup(CommandId::new(client, 2)),
+            Lookup::Known(_)
+        ));
+        assert_eq!(log.retained(), 2);
+    }
+
+    #[test]
+    fn separate_clients_do_not_evict_each_other() {
+        let mut log = CommandLog::new(1);
+        log.record(
+            CommandId::new(ClientId(1), 1),
+            Outcome::Funded { available_after: 1 },
+        );
+        log.record(
+            CommandId::new(ClientId(2), 1),
+            Outcome::Funded { available_after: 2 },
+        );
+        assert!(matches!(
+            log.lookup(CommandId::new(ClientId(1), 1)),
+            Lookup::Known(_)
+        ));
+        assert!(matches!(
+            log.lookup(CommandId::new(ClientId(2), 1)),
+            Lookup::Known(_)
+        ));
+    }
+
+    #[test]
+    fn an_unseen_command_inside_the_window_is_fresh() {
+        let mut log = CommandLog::new(4);
+        log.record(
+            CommandId::new(ClientId(1), 5),
+            Outcome::Funded { available_after: 1 },
+        );
+        assert_eq!(log.lookup(CommandId::new(ClientId(1), 6)), Lookup::Fresh);
+        assert_eq!(log.lookup(CommandId::new(ClientId(9), 1)), Lookup::Fresh);
+    }
+}

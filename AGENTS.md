@@ -1,0 +1,5 @@
+- HFT trading engine but every transition is a durable, ACID, idempotent state change with replayability. As such low level considerations: avoid allocation in hot path, consider most optimal data structures for various order types, avoid serializing where possible (e.g. capnproto straight to data struct), `ahash` or `blake3` where applicable etc
+- Make breaking changes, do not complicate code for compatibility. We are pre-alpha.
+- Lightfin will sit behind a public facing API that the partner creates themselves (REST/Websocket/FIX).
+- Exercise your own common sense when picking up a task; don't do something if it doesn't make sense or there's a better way
+- Install the latest versions of crates unless there is a compatibility reason not to

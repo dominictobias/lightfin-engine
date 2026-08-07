@@ -1,0 +1,276 @@
+//! The durable record format.
+//!
+//! Exactly one record is appended per accepted command, and that record
+//! describes the *whole* transition: the reservation it took, every fill it
+//! produced with each maker's exact remainder, the collateral it gave back,
+//! and where the taker ended up. Replaying it reproduces the books and the
+//! ledger together, without rerunning price discovery.
+//!
+//! This is the single biggest structural difference from the sharded design.
+//! There, a trade needed an allocation record, then a match batch, then
+//! cross-shard settlement RPCs, then a settlement-complete marker - four
+//! durable boundaries, three of which could be interrupted, each needing its
+//! own recovery path. Here a trade is one boundary: it either survived or it
+//! did not.
+
+use accounting_core::{
+    AccountId, Amount, AssetId, CommandId, MarketId, OrderId, Price, Quantity, ReservationId,
+};
+use matching::OrderSide;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{EngineError, Rejection};
+
+/// Bumped whenever the meaning of any record changes. Startup rejects an
+/// unrecognised version rather than reinterpreting old bytes.
+pub const RECORD_VERSION: u16 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum OrderType {
+    Limit,
+    /// A market order. `price` carries the mandatory protection price: an
+    /// unbounded market notional cannot be reserved, so the collar both caps
+    /// the reservation and bounds how far the order may walk the book.
+    Market,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum TimeInForce {
+    GoodTilCancelled,
+    ImmediateOrCancel,
+    FillOrKill,
+}
+
+/// How a taker order ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Disposition {
+    Filled,
+    Resting,
+    PartiallyFilledResting,
+    Cancelled,
+    PartiallyFilledCancelled,
+}
+
+/// One execution against one resting maker.
+///
+/// `maker_remaining_quantity` is recorded rather than recomputed so replay can
+/// *validate* the maker state it rebuilds instead of trusting a re-derivation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedFill {
+    pub maker_order_id: OrderId,
+    /// Always the resting maker's price.
+    pub price: Price,
+    pub quantity: Quantity,
+    pub maker_remaining_quantity: Quantity,
+}
+
+/// A complete, accepted order-placement transition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacedRecord {
+    pub cmd_id: CommandId,
+    pub order_id: OrderId,
+    pub account: AccountId,
+    pub market_id: MarketId,
+    pub side: OrderSide,
+    pub order_type: OrderType,
+    pub time_in_force: TimeInForce,
+    pub post_only: bool,
+    pub self_trade_prevention: bool,
+    /// Limit price, or protection price for a market order.
+    pub price: Price,
+    pub quantity: Quantity,
+    /// The hold taken before matching, and the asset it was taken in.
+    pub reservation_id: ReservationId,
+    pub reserved_asset: AssetId,
+    pub reserved_amount: Amount,
+    pub fills: Vec<RecordedFill>,
+    /// Quantity left resting in the book, if any.
+    pub resting_quantity: Quantity,
+    /// Collateral handed straight back: limit-buy price improvement plus any
+    /// cancelled remainder. `None` when the reservation was consumed exactly.
+    pub taker_release: Option<Amount>,
+    pub disposition: Disposition,
+    /// Wall-clock at acceptance, journalled so replay reproduces the exact
+    /// execution timestamps a client was told - never re-read from the clock.
+    pub executed_at_millis: u64,
+}
+
+/// A cancellation, which both removes the order and returns its hold.
+///
+/// In the sharded design these were two durable steps with a release RPC in
+/// between, precisely so a lost release could not leave an unbacked order
+/// resting. Here removing the order and releasing its hold are the same
+/// transition, so that failure mode does not exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelledRecord {
+    pub cmd_id: CommandId,
+    pub order_id: OrderId,
+    pub account: AccountId,
+    pub market_id: MarketId,
+    pub reservation_id: ReservationId,
+    /// The hold returned to `available`. Always the reservation's full
+    /// remainder, recorded so replay can assert it.
+    pub released_amount: Amount,
+    pub cancelled_quantity: Quantity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingRecord {
+    pub cmd_id: CommandId,
+    pub account: AccountId,
+    pub asset: AssetId,
+    pub amount: Amount,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Record {
+    /// Always the first record in a fresh log. Binds the directory to a venue
+    /// and a market configuration.
+    Binding {
+        fingerprint: [u8; 32],
+    },
+    Placed(PlacedRecord),
+    Cancelled(CancelledRecord),
+    Deposited(FundingRecord),
+    Withdrawn(FundingRecord),
+    /// A command that was refused. Journalled so a client's retry replays the
+    /// same answer instead of being matched a second time.
+    Rejected {
+        cmd_id: CommandId,
+        rejection: Rejection,
+    },
+}
+
+impl Record {
+    pub fn cmd_id(&self) -> Option<CommandId> {
+        match self {
+            Record::Binding { .. } => None,
+            Record::Placed(record) => Some(record.cmd_id),
+            Record::Cancelled(record) => Some(record.cmd_id),
+            Record::Deposited(record) | Record::Withdrawn(record) => Some(record.cmd_id),
+            Record::Rejected { cmd_id, .. } => Some(*cmd_id),
+        }
+    }
+}
+
+/// Encodes a record as `[version:u16-le][postcard payload]`.
+pub fn encode(record: &Record) -> Result<Vec<u8>, EngineError> {
+    let mut bytes = Vec::with_capacity(128);
+    bytes.extend_from_slice(&RECORD_VERSION.to_le_bytes());
+    postcard::to_extend(record, bytes).map_err(EngineError::Encode)
+}
+
+pub fn decode(sequence: u64, bytes: &[u8]) -> Result<Record, EngineError> {
+    if bytes.len() < 2 {
+        return Err(EngineError::EmptyRecord { sequence });
+    }
+    let version = u16::from_le_bytes([bytes[0], bytes[1]]);
+    if version != RECORD_VERSION {
+        return Err(EngineError::UnsupportedVersion { sequence, version });
+    }
+    postcard::from_bytes(&bytes[2..]).map_err(|source| EngineError::Decode { sequence, source })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn placed() -> Record {
+        Record::Placed(PlacedRecord {
+            cmd_id: CommandId::from_u64(1),
+            order_id: OrderId::from_u64(2),
+            account: AccountId(3),
+            market_id: MarketId(4),
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::GoodTilCancelled,
+            post_only: false,
+            self_trade_prevention: true,
+            price: 100,
+            quantity: 5,
+            reservation_id: ReservationId(6),
+            reserved_asset: AssetId(7),
+            reserved_amount: 500,
+            fills: vec![RecordedFill {
+                maker_order_id: OrderId::from_u64(8),
+                price: 99,
+                quantity: 2,
+                maker_remaining_quantity: 1,
+            }],
+            resting_quantity: 3,
+            taker_release: Some(2),
+            disposition: Disposition::PartiallyFilledResting,
+            executed_at_millis: 1_700_000_000_000,
+        })
+    }
+
+    #[test]
+    fn a_record_round_trips_through_its_encoding() {
+        let record = placed();
+        let bytes = encode(&record).unwrap();
+        assert_eq!(decode(1, &bytes).unwrap(), record);
+    }
+
+    #[test]
+    fn every_variant_round_trips() {
+        let records = vec![
+            Record::Binding {
+                fingerprint: [7; 32],
+            },
+            placed(),
+            Record::Cancelled(CancelledRecord {
+                cmd_id: CommandId::from_u64(9),
+                order_id: OrderId::from_u64(2),
+                account: AccountId(3),
+                market_id: MarketId(4),
+                reservation_id: ReservationId(6),
+                released_amount: 300,
+                cancelled_quantity: 3,
+            }),
+            Record::Deposited(FundingRecord {
+                cmd_id: CommandId::from_u64(10),
+                account: AccountId(3),
+                asset: AssetId(7),
+                amount: 1_000,
+            }),
+            Record::Rejected {
+                cmd_id: CommandId::from_u64(11),
+                rejection: Rejection::InsufficientFunds,
+            },
+        ];
+        for record in records {
+            let bytes = encode(&record).unwrap();
+            assert_eq!(decode(1, &bytes).unwrap(), record);
+        }
+    }
+
+    #[test]
+    fn a_foreign_version_is_rejected_rather_than_reinterpreted() {
+        let mut bytes = encode(&placed()).unwrap();
+        bytes[0] = 0xFE;
+        bytes[1] = 0xFF;
+        assert!(matches!(
+            decode(3, &bytes),
+            Err(EngineError::UnsupportedVersion {
+                sequence: 3,
+                version: 0xFFFE
+            })
+        ));
+    }
+
+    #[test]
+    fn a_truncated_record_is_rejected() {
+        assert!(matches!(
+            decode(4, &[]),
+            Err(EngineError::EmptyRecord { sequence: 4 })
+        ));
+        let bytes = encode(&placed()).unwrap();
+        assert!(matches!(
+            decode(5, &bytes[..bytes.len() - 3]),
+            Err(EngineError::Decode { sequence: 5, .. })
+        ));
+    }
+}

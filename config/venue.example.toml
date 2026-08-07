@@ -1,0 +1,72 @@
+# Example venue configuration.
+#
+# A single instance owns every market and every account, so this file is just
+# a venue identity and its markets: there are no instance assignments, no
+# accounting shard topology, and no producer/epoch identities to configure.
+#
+# Copy this to a local (gitignored) file and edit it for your venue:
+#   cp config/venue.example.toml config/venue.toml
+#
+# `venue_id` is the stable owner of all durable state produced from this file.
+# Do not reuse it for another venue: the WAL directory is bound to a
+# fingerprint of the venue id plus every market definition below, and startup
+# refuses a log whose fingerprint does not match rather than reinterpreting
+# recorded prices under different ticks, lots, or asset ids.
+
+venue_id = "example-venue"
+
+# Decimal fields are strings so base-10 precision survives parsing. They are
+# converted to the engine's 1e8 fixed point.
+#
+# tick_size * lot_size must be a whole multiple of 1e8. That is what makes
+# every fill's quote amount (price * quantity / 1e8) exact and non-zero, so
+# settlement leaves no truncation dust and no sub-unit maker remainder can
+# wedge a price level.
+
+[[market]]
+id = 1
+symbol = "BTC-USD"
+base_asset_id = 1
+base_asset = "BTC"
+quote_asset_id = 100
+quote_asset = "USD"
+tick_size = "0.01"
+lot_size = "0.0001"
+min_order_size = "0.001"
+# Optional pre-trade risk limits. Zero (or omitted) means unbounded.
+max_order_quantity = "100.0"
+min_price = "100.00"
+max_price = "10000000.00"
+# Fixed slab capacities, allocated at startup. The book never allocates after
+# construction, so these are hard ceilings, not hints.
+max_orders = 1000000
+max_price_levels = 100000
+
+[[market]]
+id = 2
+symbol = "ETH-USD"
+base_asset_id = 2
+base_asset = "ETH"
+quote_asset_id = 100
+quote_asset = "USD"
+tick_size = "0.01"
+lot_size = "0.001"
+min_order_size = "0.01"
+max_order_quantity = "1000.0"
+min_price = "1.00"
+max_price = "1000000.00"
+max_orders = 500000
+max_price_levels = 50000
+
+[[market]]
+id = 3
+symbol = "ETH-BTC"
+base_asset_id = 2
+base_asset = "ETH"
+quote_asset_id = 1
+quote_asset = "BTC"
+tick_size = "0.00001"
+lot_size = "0.001"
+min_order_size = "0.01"
+max_orders = 200000
+max_price_levels = 20000

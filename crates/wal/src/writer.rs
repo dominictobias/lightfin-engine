@@ -1,0 +1,609 @@
+//! The group-commit writer: [`Wal::append`] never fsyncs inline. A single
+//! background thread drains whatever has queued up since its last pass,
+//! writes the whole batch, and issues one `fsync` for it - so N appends in
+//! a flush window cost one `fsync`, not N. Callers await the returned
+//! [`DurabilityFuture`] to know when their entry is actually durable;
+//! that's the point at which it's safe to ack anything gated on it (e.g.
+//! an order command "finishing").
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tokio::sync::oneshot;
+
+use crate::error::WalError;
+use crate::recovery::latest_snapshot_seq;
+use crate::segment::{
+    MAX_ENTRY_BYTES, prune_segments_through, repair_tail_and_max_seq, segment_path,
+};
+
+/// Resolves once the entry it was returned alongside has been fsynced to
+/// disk. Resolves to `Err` only if the writer shut down before flushing
+/// (e.g. it hit an unrecoverable IO error).
+pub type DurabilityFuture = oneshot::Receiver<()>;
+/// Resolves with the original payload once it has been fsynced. Hot-path
+/// owners can clear and reuse the allocation without racing the WAL writer.
+pub type RecyclableDurabilityFuture = oneshot::Receiver<Vec<u8>>;
+
+#[derive(Debug, Clone)]
+pub struct WalConfig {
+    pub dir: PathBuf,
+    /// Rotate to a new segment file once the current one would exceed
+    /// this size.
+    pub segment_max_bytes: u64,
+    /// Maximum time the flusher waits for the *first* entry of a batch
+    /// before giving up and going back to sleep. Once a batch has
+    /// started, it is flushed as soon as `max_batch` is reached or the
+    /// queue drains, whichever comes first - this value does not add
+    /// latency to entries that are already queued.
+    pub flush_interval: Duration,
+    /// Upper bound on how many entries a single fsync covers.
+    pub max_batch: usize,
+    /// Cap on entries handed to `append`/`append_recyclable` but not yet
+    /// picked up by the flusher thread. Bounds memory if `fsync` (or the
+    /// disk underneath it) stalls; once full, a new append is rejected
+    /// immediately with `WalError::QueueFull` instead of the backlog
+    /// growing without limit. This never blocks a caller - the queue
+    /// either has room or the append fails fast.
+    pub queue_capacity: usize,
+}
+
+/// Default for [`WalConfig::queue_capacity`].
+pub const DEFAULT_QUEUE_CAPACITY: usize = 8192;
+
+/// Upper bounds for the fixed WAL fsync-latency histogram, in
+/// microseconds. The writer records one non-cumulative bucket per flush;
+/// monitoring surfaces turn these into cumulative Prometheus buckets.
+pub const FSYNC_LATENCY_BUCKETS_MICROS: [u64; 12] = [
+    50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 25_000, 50_000, 100_000, 500_000,
+];
+
+/// Lock-free snapshot of the WAL writer's fixed fsync-latency histogram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsyncLatencySnapshot {
+    /// Non-cumulative counts for [`FSYNC_LATENCY_BUCKETS_MICROS`], plus
+    /// an implicit `+Inf` bucket at the final index.
+    pub bucket_counts: [u64; FSYNC_LATENCY_BUCKETS_MICROS.len() + 1],
+    pub count: u64,
+    pub sum_nanos: u64,
+}
+
+struct FsyncLatencyHistogram {
+    bucket_counts: [AtomicU64; FSYNC_LATENCY_BUCKETS_MICROS.len() + 1],
+    sum_nanos: AtomicU64,
+}
+
+impl Default for FsyncLatencyHistogram {
+    fn default() -> Self {
+        Self {
+            bucket_counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            sum_nanos: AtomicU64::new(0),
+        }
+    }
+}
+
+impl FsyncLatencyHistogram {
+    fn observe(&self, elapsed: Duration) {
+        let elapsed_nanos = elapsed.as_nanos();
+        let bucket = FSYNC_LATENCY_BUCKETS_MICROS
+            .iter()
+            .position(|upper| elapsed_nanos <= u128::from(*upper) * 1_000)
+            .unwrap_or(FSYNC_LATENCY_BUCKETS_MICROS.len());
+        self.bucket_counts[bucket].fetch_add(1, Ordering::Relaxed);
+        self.sum_nanos.fetch_add(
+            elapsed_nanos.min(u128::from(u64::MAX)) as u64,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn snapshot(&self) -> FsyncLatencySnapshot {
+        let bucket_counts =
+            std::array::from_fn(|index| self.bucket_counts[index].load(Ordering::Relaxed));
+        FsyncLatencySnapshot {
+            count: bucket_counts.iter().sum(),
+            bucket_counts,
+            sum_nanos: self.sum_nanos.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl Default for WalConfig {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::from("wal"),
+            segment_max_bytes: 64 * 1024 * 1024,
+            flush_interval: Duration::from_micros(200),
+            max_batch: 4096,
+            queue_capacity: DEFAULT_QUEUE_CAPACITY,
+        }
+    }
+}
+
+struct Envelope {
+    seq: u64,
+    payload: Payload,
+    ack: AppendAck,
+}
+
+enum Payload {
+    Shared(Arc<[u8]>),
+    Recyclable(Vec<u8>),
+}
+
+impl Payload {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::Recyclable(bytes) => bytes,
+        }
+    }
+}
+
+enum AppendAck {
+    Durable(oneshot::Sender<()>),
+    Recycle(oneshot::Sender<Vec<u8>>),
+}
+
+enum WriterMessage {
+    Append(Envelope),
+    /// A FIFO barrier. Once the writer handles this message, every append
+    /// queued before it has been fsynced and the next append will land in a
+    /// fresh segment.
+    Checkpoint {
+        next_start_seq: u64,
+        ack: oneshot::Sender<()>,
+    },
+}
+
+/// A single-shard append-only log with batched (group-commit) durability.
+pub struct Wal {
+    tx: mpsc::SyncSender<WriterMessage>,
+    queue_capacity: usize,
+    next_seq: Mutex<u64>,
+    /// Highest sequence confirmed durable by the background writer. Unlike
+    /// `entries_written`, this preserves the recovered sequence base, so it
+    /// can be compared directly with a replica's durable sequence.
+    durable_sequence: Arc<AtomicU64>,
+    dir: PathBuf,
+    flush_count: Arc<AtomicU64>,
+    entries_written: Arc<AtomicU64>,
+    queue_rejections: Arc<AtomicU64>,
+    write_failures: Arc<AtomicU64>,
+    fsync_latency: Arc<FsyncLatencyHistogram>,
+    handle: Option<thread::JoinHandle<Result<(), WalError>>>,
+}
+
+impl Wal {
+    /// Opens (creating if needed) the WAL directory, replaying existing
+    /// segments only far enough to determine the next sequence number,
+    /// and starts the background flusher thread.
+    pub fn open(config: WalConfig) -> Result<Self, WalError> {
+        std::fs::create_dir_all(&config.dir)?;
+        // Sequence zero is reserved as the "no entries yet" snapshot
+        // position. This removes the otherwise ambiguous case where an
+        // empty-state snapshot tagged zero would cause recovery to skip
+        // the first real entry, which also used to be numbered zero.
+        let wal_next = repair_tail_and_max_seq(&config.dir)?
+            .map(next_sequence)
+            .transpose()?;
+        let snapshot_next = latest_snapshot_seq(&config.dir)?
+            .map(next_sequence)
+            .transpose()?;
+        let starting_seq = wal_next.into_iter().chain(snapshot_next).max().unwrap_or(1);
+
+        let queue_capacity = config.queue_capacity.max(1);
+        let (tx, rx) = mpsc::sync_channel::<WriterMessage>(queue_capacity);
+        let flush_count = Arc::new(AtomicU64::new(0));
+        let entries_written = Arc::new(AtomicU64::new(0));
+        let durable_sequence = Arc::new(AtomicU64::new(starting_seq - 1));
+        let queue_rejections = Arc::new(AtomicU64::new(0));
+        let write_failures = Arc::new(AtomicU64::new(0));
+        let fsync_latency = Arc::new(FsyncLatencyHistogram::default());
+
+        let dir = config.dir.clone();
+        let segment_max_bytes = config.segment_max_bytes;
+        let flush_interval = config.flush_interval;
+        let max_batch = config.max_batch.max(1);
+        let flush_count_bg = flush_count.clone();
+        let entries_written_bg = entries_written.clone();
+        let durable_sequence_bg = durable_sequence.clone();
+        let write_failures_bg = write_failures.clone();
+        let fsync_latency_bg = fsync_latency.clone();
+
+        let handle = thread::Builder::new()
+            .name("wal-flusher".to_string())
+            .spawn(move || {
+                let result = run_flush_loop(
+                    &dir,
+                    segment_max_bytes,
+                    flush_interval,
+                    max_batch,
+                    starting_seq,
+                    rx,
+                    flush_count_bg,
+                    entries_written_bg,
+                    durable_sequence_bg,
+                    fsync_latency_bg,
+                );
+                if result.is_err() {
+                    write_failures_bg.fetch_add(1, Ordering::Relaxed);
+                }
+                result
+            })?;
+
+        Ok(Self {
+            tx,
+            queue_capacity,
+            next_seq: Mutex::new(starting_seq),
+            durable_sequence,
+            dir: config.dir,
+            flush_count,
+            entries_written,
+            queue_rejections,
+            write_failures,
+            fsync_latency,
+            handle: Some(handle),
+        })
+    }
+
+    /// Hands `message` to the flusher thread's queue, or fails immediately
+    /// (never blocks) if it's already at `queue_capacity`.
+    fn enqueue(&self, message: WriterMessage) -> Result<(), WalError> {
+        self.tx.try_send(message).map_err(|err| match err {
+            TrySendError::Full(_) => {
+                self.queue_rejections.fetch_add(1, Ordering::Relaxed);
+                WalError::QueueFull {
+                    capacity: self.queue_capacity,
+                }
+            }
+            TrySendError::Disconnected(_) => WalError::Closed,
+        })
+    }
+
+    /// Queues `payload` for durable append and returns the sequence
+    /// number assigned to it plus a future that resolves once it's
+    /// fsynced. Assignment and enqueueing happen under one lock so that
+    /// concurrent callers' entries land in the file in the same order as
+    /// their sequence numbers.
+    pub fn append(
+        &self,
+        payload: impl Into<Arc<[u8]>>,
+    ) -> Result<(u64, DurabilityFuture), WalError> {
+        let payload = payload.into();
+        if payload.len() > MAX_ENTRY_BYTES {
+            return Err(WalError::EntryTooLarge {
+                size: payload.len(),
+                max: MAX_ENTRY_BYTES,
+            });
+        }
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let mut next_seq = self.next_seq.lock().expect("wal next_seq mutex poisoned");
+        let seq = *next_seq;
+        let following_seq = next_sequence(seq)?;
+        self.enqueue(WriterMessage::Append(Envelope {
+            seq,
+            payload: Payload::Shared(payload),
+            ack: AppendAck::Durable(ack_tx),
+        }))?;
+        *next_seq = following_seq;
+        Ok((seq, ack_rx))
+    }
+
+    /// Queues an owned payload and returns that same allocation after fsync.
+    /// This is intentionally separate from [`Self::append`]: callers sharing
+    /// an entry with replication continue to use the `Arc` path, while a
+    /// single-owner sequencer can maintain a bounded buffer pool.
+    pub fn append_recyclable(
+        &self,
+        payload: Vec<u8>,
+    ) -> Result<(u64, RecyclableDurabilityFuture), WalError> {
+        if payload.len() > MAX_ENTRY_BYTES {
+            return Err(WalError::EntryTooLarge {
+                size: payload.len(),
+                max: MAX_ENTRY_BYTES,
+            });
+        }
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let mut next_seq = self.next_seq.lock().expect("wal next_seq mutex poisoned");
+        let seq = *next_seq;
+        let following_seq = next_sequence(seq)?;
+        self.enqueue(WriterMessage::Append(Envelope {
+            seq,
+            payload: Payload::Recyclable(payload),
+            ack: AppendAck::Recycle(ack_tx),
+        }))?;
+        *next_seq = following_seq;
+        Ok((seq, ack_rx))
+    }
+
+    /// Convenience wrapper that awaits durability inline.
+    pub async fn append_durable(&self, payload: impl Into<Arc<[u8]>>) -> Result<u64, WalError> {
+        let (seq, durable) = self.append(payload)?;
+        durable.await.map_err(|_| WalError::Closed)?;
+        Ok(seq)
+    }
+
+    /// Establishes a durable snapshot boundary.
+    ///
+    /// The returned sequence is the highest sequence assigned before this
+    /// barrier. Every entry through it is durable, and later entries are
+    /// written to a fresh segment. A state-machine owner can therefore pause
+    /// mutation, call this method, durably write a snapshot tagged with the
+    /// returned sequence, and then call [`Self::compact_through`] without
+    /// racing the writer or deleting an active segment.
+    pub async fn checkpoint(&self) -> Result<u64, WalError> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let durable_through = {
+            let next_seq = self.next_seq.lock().expect("wal next_seq mutex poisoned");
+            let durable_through = *next_seq - 1;
+            self.enqueue(WriterMessage::Checkpoint {
+                next_start_seq: *next_seq,
+                ack: ack_tx,
+            })?;
+            durable_through
+        };
+        ack_rx.await.map_err(|_| WalError::Closed)?;
+        Ok(durable_through)
+    }
+
+    /// Deletes closed segments whose last entry is represented by a durable
+    /// snapshot at `snapshot_seq`. The writer's current (last) segment is
+    /// always retained, even when empty.
+    pub fn compact_through(&self, snapshot_seq: u64) -> Result<usize, WalError> {
+        prune_segments_through(&self.dir, snapshot_seq)
+    }
+
+    /// Number of `fsync` calls issued so far - the metric that proves
+    /// group commit is working (it should grow far slower than the
+    /// number of appended entries under load).
+    pub fn flush_count(&self) -> u64 {
+        self.flush_count.load(Ordering::Relaxed)
+    }
+
+    /// Number of entries durably written so far.
+    pub fn entries_written(&self) -> u64 {
+        self.entries_written.load(Ordering::Relaxed)
+    }
+
+    /// Highest WAL sequence confirmed durable, including the sequence base
+    /// recovered from an existing snapshot/WAL at process start.
+    ///
+    /// This is a lock-free cold-path observation used to compare a primary's
+    /// durable head with its standby's latest durable acknowledgement.
+    pub fn durable_sequence(&self) -> u64 {
+        self.durable_sequence.load(Ordering::Acquire)
+    }
+
+    /// Number of appends rejected so far because the flusher's queue was
+    /// at `queue_capacity` (fsync or the disk underneath it falling
+    /// behind). Exposed for saturation monitoring.
+    pub fn queue_rejections(&self) -> u64 {
+        self.queue_rejections.load(Ordering::Relaxed)
+    }
+
+    /// Number of unrecoverable background writer failures. A failure
+    /// terminates the flusher, closes outstanding durability futures, and
+    /// makes subsequent appends fail with [`WalError::Closed`].
+    pub fn write_failures(&self) -> u64 {
+        self.write_failures.load(Ordering::Relaxed)
+    }
+
+    /// Fixed-bucket latency distribution for completed group-commit fsyncs.
+    pub fn fsync_latency(&self) -> FsyncLatencySnapshot {
+        self.fsync_latency.snapshot()
+    }
+
+    /// Stops accepting new appends, waits for the flusher to drain and
+    /// fsync everything already queued, and joins its thread.
+    pub fn close(mut self) -> Result<(), WalError> {
+        self.shutdown()
+    }
+
+    fn shutdown(&mut self) -> Result<(), WalError> {
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
+
+        // Closing the final sender makes the flusher drain everything already
+        // queued and then leave its receive loop. Replace rather than adding
+        // an Option to the append hot path; the disconnected placeholder is
+        // never observable while `shutdown` holds exclusive access to `self`.
+        let (disconnected_tx, disconnected_rx) = mpsc::sync_channel(0);
+        drop(disconnected_rx);
+        drop(std::mem::replace(&mut self.tx, disconnected_tx));
+
+        handle.join().unwrap_or(Err(WalError::Closed))
+    }
+}
+
+impl Drop for Wal {
+    fn drop(&mut self) {
+        // A WAL owns an active file and its background writer. Relinquishing
+        // the directory before that writer has stopped permits a replacement
+        // owner (notably a reconnecting replication standby) to scan or open
+        // the same segment while queued writes are still landing. `close`
+        // remains available to surface I/O failure; Drop must still preserve
+        // exclusive ownership and best-effort durability when callers cannot
+        // explicitly close (for example, when an async task is cancelled).
+        let _ = self.shutdown();
+    }
+}
+
+struct SegmentWriter {
+    dir: PathBuf,
+    file: BufWriter<File>,
+    size: u64,
+    max_size: u64,
+}
+
+impl SegmentWriter {
+    fn open_new(dir: &Path, start_seq: u64, max_size: u64) -> Result<Self, WalError> {
+        let path = segment_path(dir, start_seq);
+        let created = !path.exists();
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        if created {
+            File::open(dir)?.sync_all()?;
+        }
+        let size = file.metadata()?.len();
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            file: BufWriter::new(file),
+            size,
+            max_size,
+        })
+    }
+
+    fn rotate_if_needed(
+        &mut self,
+        next_entry_len: u64,
+        next_start_seq: u64,
+    ) -> Result<(), WalError> {
+        if self.size > 0 && self.size + next_entry_len > self.max_size {
+            self.file.flush()?;
+            self.file.get_ref().sync_data()?;
+            *self = Self::open_new(&self.dir, next_start_seq, self.max_size)?;
+        }
+        Ok(())
+    }
+
+    fn write_entry(&mut self, seq: u64, payload: &[u8]) -> Result<(), WalError> {
+        if payload.len() > MAX_ENTRY_BYTES {
+            return Err(WalError::EntryTooLarge {
+                size: payload.len(),
+                max: MAX_ENTRY_BYTES,
+            });
+        }
+        let entry_len = 4_u64 + 8 + 4 + payload.len() as u64;
+        self.rotate_if_needed(entry_len, seq)?;
+        let seq_bytes = seq.to_le_bytes();
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&seq_bytes);
+        hasher.update(payload);
+        self.file.write_all(&(payload.len() as u32).to_le_bytes())?;
+        self.file.write_all(&seq_bytes)?;
+        self.file.write_all(&hasher.finalize().to_le_bytes())?;
+        self.file.write_all(payload)?;
+        self.size += entry_len;
+        Ok(())
+    }
+
+    fn fsync(&mut self) -> Result<(), WalError> {
+        self.file.flush()?;
+        self.file.get_ref().sync_data()?;
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, next_start_seq: u64) -> Result<(), WalError> {
+        self.fsync()?;
+        if self.size > 0 {
+            *self = Self::open_new(&self.dir, next_start_seq, self.max_size)?;
+        }
+        Ok(())
+    }
+}
+
+fn next_sequence(seq: u64) -> Result<u64, WalError> {
+    seq.checked_add(1).ok_or(WalError::SequenceExhausted)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_flush_loop(
+    dir: &Path,
+    segment_max_bytes: u64,
+    flush_interval: Duration,
+    max_batch: usize,
+    starting_seq: u64,
+    rx: mpsc::Receiver<WriterMessage>,
+    flush_count: Arc<AtomicU64>,
+    entries_written: Arc<AtomicU64>,
+    durable_sequence: Arc<AtomicU64>,
+    fsync_latency: Arc<FsyncLatencyHistogram>,
+) -> Result<(), WalError> {
+    let mut segment = SegmentWriter::open_new(dir, starting_seq, segment_max_bytes)?;
+
+    loop {
+        let first = match rx.recv_timeout(flush_interval) {
+            Ok(message) => message,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+
+        let WriterMessage::Append(first) = first else {
+            let WriterMessage::Checkpoint {
+                next_start_seq,
+                ack,
+            } = first
+            else {
+                unreachable!()
+            };
+            segment.checkpoint(next_start_seq)?;
+            let _ = ack.send(());
+            continue;
+        };
+
+        let mut disconnected = false;
+        let mut checkpoint = None;
+        let mut batch = Vec::with_capacity(max_batch);
+        batch.push(first);
+        while batch.len() < max_batch {
+            match rx.try_recv() {
+                Ok(WriterMessage::Append(envelope)) => batch.push(envelope),
+                Ok(WriterMessage::Checkpoint {
+                    next_start_seq,
+                    ack,
+                }) => {
+                    checkpoint = Some((next_start_seq, ack));
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        for envelope in &batch {
+            segment.write_entry(envelope.seq, envelope.payload.as_slice())?;
+        }
+        let fsync_started = Instant::now();
+        segment.fsync()?;
+        fsync_latency.observe(fsync_started.elapsed());
+        flush_count.fetch_add(1, Ordering::Relaxed);
+        entries_written.fetch_add(batch.len() as u64, Ordering::Relaxed);
+        // The batch is sequence-ordered and has just been fsynced. Publish
+        // the last entry with Release ordering so monitoring never reports a
+        // durable head before the durability boundary above completed.
+        let durable_through = batch.last().expect("a flush batch is non-empty").seq;
+        durable_sequence.store(durable_through, Ordering::Release);
+
+        for envelope in batch {
+            // Ignore send errors: the caller dropped the receiver (e.g.
+            // it timed out and moved on), which doesn't affect durability.
+            match (envelope.ack, envelope.payload) {
+                (AppendAck::Durable(ack), Payload::Shared(_)) => {
+                    let _ = ack.send(());
+                }
+                (AppendAck::Recycle(ack), Payload::Recyclable(bytes)) => {
+                    let _ = ack.send(bytes);
+                }
+                _ => unreachable!("append acknowledgement must match its payload ownership"),
+            }
+        }
+
+        if let Some((next_start_seq, ack)) = checkpoint {
+            segment.checkpoint(next_start_seq)?;
+            let _ = ack.send(());
+        }
+
+        if disconnected {
+            return Ok(());
+        }
+    }
+}

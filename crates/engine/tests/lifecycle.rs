@@ -1,0 +1,672 @@
+//! End-to-end behaviour of the fused engine: matching, settlement, holds,
+//! dedupe, and recovery across a restart.
+
+mod common;
+
+use common::*;
+use engine::{Command, Disposition, EngineError, Outcome, Rejection, Side, TimeInForce};
+
+/// Deposits enough for a 2 BTC @ 100 trade on both sides.
+async fn funded(dir: &std::path::Path) -> engine::Engine {
+    let mut engine = open(dir);
+    engine
+        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, qty(10)))
+        .await
+        .unwrap();
+    engine
+        .submit_durable(deposit(cmd(0, 2), BUYER, USD, price(10_000)))
+        .await
+        .unwrap();
+    engine
+}
+
+#[tokio::test]
+async fn a_deposit_credits_available_balance_and_conserves_funding() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = open(dir.path());
+
+    let outcome = engine
+        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, qty(3)))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Funded {
+            available_after: qty(3)
+        }
+    );
+    assert_eq!(engine.balance(SELLER, BTC).available, qty(3));
+    assert!(engine.state().ledger.funding_invariant_holds());
+}
+
+#[tokio::test]
+async fn a_resting_order_holds_exactly_its_collateral() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = funded(dir.path()).await;
+
+    engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty(2),
+        ))
+        .await
+        .unwrap();
+
+    // A seller holds the base it is offering.
+    assert_eq!(engine.balance(SELLER, BTC).reserved, qty(2));
+    assert_eq!(engine.balance(SELLER, BTC).available, qty(8));
+    assert_eq!(engine.best_ask(MARKET), Some((price(100), qty(2) as u128)));
+    assert!(engine.state().ledger.funding_invariant_holds());
+}
+
+#[tokio::test]
+async fn a_trade_settles_both_sides_atomically_and_conserves_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = funded(dir.path()).await;
+
+    engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty(2),
+        ))
+        .await
+        .unwrap();
+    let outcome = engine
+        .submit_durable(limit(
+            cmd(2, 1),
+            order(2, 1),
+            BUYER,
+            Side::Buy,
+            price(100),
+            qty(2),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        Outcome::Placed {
+            order_id: order(2, 1),
+            filled_quantity: qty(2),
+            resting_quantity: 0,
+            disposition: Disposition::Filled,
+        }
+    );
+
+    // The seller gave up 2 BTC and received 200 USD; the buyer the reverse.
+    assert_eq!(engine.balance(SELLER, BTC).available, qty(8));
+    assert_eq!(engine.balance(SELLER, BTC).reserved, 0);
+    assert_eq!(engine.balance(SELLER, USD).available, price(200));
+    assert_eq!(engine.balance(BUYER, BTC).available, qty(2));
+    assert_eq!(engine.balance(BUYER, USD).available, price(9_800));
+    assert_eq!(engine.balance(BUYER, USD).reserved, 0);
+
+    // No hold outlives the trade, and nothing was created or destroyed.
+    assert_eq!(engine.state().ledger.open_reservation_count(), 0);
+    assert!(engine.state().ledger.funding_invariant_holds());
+    assert!(engine.best_bid(MARKET).is_none());
+    assert!(engine.best_ask(MARKET).is_none());
+}
+
+#[tokio::test]
+async fn a_buy_that_improves_on_its_limit_gets_the_difference_straight_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = funded(dir.path()).await;
+
+    // Resting ask is cheaper than the buyer's limit.
+    engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(90),
+            qty(2),
+        ))
+        .await
+        .unwrap();
+    engine
+        .submit_durable(limit(
+            cmd(2, 1),
+            order(2, 1),
+            BUYER,
+            Side::Buy,
+            price(100),
+            qty(2),
+        ))
+        .await
+        .unwrap();
+
+    // Reserved 200 at the limit, paid 180 at the maker's price, so 20 comes
+    // straight back rather than sitting in a stranded hold.
+    assert_eq!(engine.balance(BUYER, USD).available, price(9_820));
+    assert_eq!(engine.balance(BUYER, USD).reserved, 0);
+    assert_eq!(engine.balance(SELLER, USD).available, price(180));
+    assert_eq!(engine.state().ledger.open_reservation_count(), 0);
+    assert!(engine.state().ledger.funding_invariant_holds());
+}
+
+#[tokio::test]
+async fn a_partial_fill_keeps_exactly_the_hold_its_remainder_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = funded(dir.path()).await;
+
+    engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty(1),
+        ))
+        .await
+        .unwrap();
+    let outcome = engine
+        .submit_durable(limit(
+            cmd(2, 1),
+            order(2, 1),
+            BUYER,
+            Side::Buy,
+            price(100),
+            qty(3),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        Outcome::Placed {
+            order_id: order(2, 1),
+            filled_quantity: qty(1),
+            resting_quantity: qty(2),
+            disposition: Disposition::PartiallyFilledResting,
+        }
+    );
+    // 300 reserved, 100 paid, 200 still held against the resting remainder.
+    assert_eq!(engine.balance(BUYER, USD).reserved, price(200));
+    assert_eq!(engine.balance(BUYER, USD).available, price(9_700));
+    assert!(engine.state().ledger.funding_invariant_holds());
+}
+
+#[tokio::test]
+async fn an_ioc_remainder_is_cancelled_and_its_hold_returned() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = funded(dir.path()).await;
+
+    engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty(1),
+        ))
+        .await
+        .unwrap();
+    let ioc = with_tif(
+        limit(cmd(2, 1), order(2, 1), BUYER, Side::Buy, price(100), qty(3)),
+        TimeInForce::ImmediateOrCancel,
+    );
+    let outcome = engine.submit_durable(ioc).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        Outcome::Placed {
+            order_id: order(2, 1),
+            filled_quantity: qty(1),
+            resting_quantity: 0,
+            disposition: Disposition::PartiallyFilledCancelled,
+        }
+    );
+    assert_eq!(engine.balance(BUYER, USD).reserved, 0);
+    assert_eq!(engine.balance(BUYER, USD).available, price(9_900));
+    assert_eq!(engine.state().ledger.open_reservation_count(), 0);
+    assert!(engine.state().ledger.funding_invariant_holds());
+}
+
+#[tokio::test]
+async fn cancelling_removes_the_order_and_returns_its_hold_in_one_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = funded(dir.path()).await;
+
+    engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty(2),
+        ))
+        .await
+        .unwrap();
+    let outcome = engine
+        .submit_durable(Command::Cancel(engine::CancelOrder {
+            cmd_id: cmd(1, 2),
+            order_id: order(1, 1),
+            account: SELLER,
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        Outcome::Cancelled {
+            order_id: order(1, 1),
+            released_amount: qty(2),
+        }
+    );
+    assert_eq!(engine.balance(SELLER, BTC).reserved, 0);
+    assert_eq!(engine.balance(SELLER, BTC).available, qty(10));
+    assert!(engine.best_ask(MARKET).is_none());
+    assert!(engine.open_order(order(1, 1)).is_none());
+    assert_eq!(engine.state().ledger.open_reservation_count(), 0);
+}
+
+#[tokio::test]
+async fn cancelling_someone_elses_order_is_refused_without_touching_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = funded(dir.path()).await;
+
+    engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty(2),
+        ))
+        .await
+        .unwrap();
+    let outcome = engine
+        .submit_durable(Command::Cancel(engine::CancelOrder {
+            cmd_id: cmd(2, 1),
+            order_id: order(1, 1),
+            account: BUYER,
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, Outcome::Rejected(Rejection::NotOrderOwner));
+    assert_eq!(engine.balance(SELLER, BTC).reserved, qty(2));
+    assert!(engine.open_order(order(1, 1)).is_some());
+}
+
+#[tokio::test]
+async fn an_underfunded_order_is_rejected_without_reserving_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = open(dir.path());
+    engine
+        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, qty(1)))
+        .await
+        .unwrap();
+
+    let outcome = engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty(2),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, Outcome::Rejected(Rejection::InsufficientFunds));
+    assert_eq!(engine.balance(SELLER, BTC).reserved, 0);
+    assert_eq!(engine.balance(SELLER, BTC).available, qty(1));
+    assert_eq!(engine.state().ledger.open_reservation_count(), 0);
+    assert!(engine.best_ask(MARKET).is_none());
+}
+
+#[tokio::test]
+async fn a_withdrawal_cannot_reach_funds_held_against_an_open_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = funded(dir.path()).await;
+    engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty(6),
+        ))
+        .await
+        .unwrap();
+
+    let outcome = engine
+        .submit_durable(withdraw(cmd(0, 3), SELLER, BTC, qty(5)))
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Rejected(Rejection::InsufficientFunds));
+
+    let outcome = engine
+        .submit_durable(withdraw(cmd(0, 4), SELLER, BTC, qty(4)))
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Funded { available_after: 0 });
+    assert_eq!(engine.balance(SELLER, BTC).reserved, qty(6));
+    assert!(engine.state().ledger.funding_invariant_holds());
+}
+
+#[tokio::test]
+async fn retrying_a_command_replays_its_outcome_instead_of_matching_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = funded(dir.path()).await;
+
+    engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty(2),
+        ))
+        .await
+        .unwrap();
+
+    let taker = limit(cmd(2, 1), order(2, 1), BUYER, Side::Buy, price(100), qty(2));
+    let first = engine.submit_durable(taker).await.unwrap();
+    let sequence_after_first = engine.applied_through();
+
+    // The identical retry a client would send after a timeout.
+    let second = engine.submit_durable(taker).await.unwrap();
+
+    assert_eq!(first, second);
+    // Nothing new was journalled, and balances did not move twice.
+    assert_eq!(engine.applied_through(), sequence_after_first);
+    assert_eq!(engine.balance(BUYER, BTC).available, qty(2));
+    assert_eq!(engine.balance(SELLER, USD).available, price(200));
+    assert!(engine.state().ledger.funding_invariant_holds());
+}
+
+#[tokio::test]
+async fn a_command_older_than_the_retained_window_is_refused_not_reprocessed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.command_window = 2;
+    let mut engine = engine::Engine::open(config).unwrap();
+
+    for sequence in 1..=3 {
+        engine
+            .submit_durable(deposit(cmd(0, sequence), SELLER, BTC, qty(1)))
+            .await
+            .unwrap();
+    }
+
+    // The first command's outcome has been evicted; replaying the deposit
+    // would double-credit, so it is refused instead.
+    let error = engine
+        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, qty(1)))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, EngineError::CommandExpired(_)));
+    assert_eq!(engine.balance(SELLER, BTC).available, qty(3));
+}
+
+#[tokio::test]
+async fn a_post_only_order_that_would_cross_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = funded(dir.path()).await;
+    engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty(2),
+        ))
+        .await
+        .unwrap();
+
+    let mut place = match limit(cmd(2, 1), order(2, 1), BUYER, Side::Buy, price(100), qty(1)) {
+        Command::Place(place) => place,
+        _ => unreachable!(),
+    };
+    place.post_only = true;
+
+    let outcome = engine.submit_durable(Command::Place(place)).await.unwrap();
+    assert_eq!(outcome, Outcome::Rejected(Rejection::WouldTakeLiquidity));
+    assert_eq!(engine.balance(BUYER, USD).reserved, 0);
+}
+
+#[tokio::test]
+async fn an_order_off_the_lot_or_tick_grid_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = funded(dir.path()).await;
+
+    let outcome = engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(100) + 1,
+            qty(1),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Rejected(Rejection::InvalidPrice));
+
+    let outcome = engine
+        .submit_durable(limit(
+            cmd(1, 2),
+            order(1, 2),
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty(1) + 1,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Rejected(Rejection::InvalidQuantity));
+}
+
+#[tokio::test]
+async fn state_survives_a_clean_restart_exactly() {
+    let dir = tempfile::tempdir().unwrap();
+    let (before_seller, before_buyer, applied) = {
+        let mut engine = funded(dir.path()).await;
+        engine
+            .submit_durable(limit(
+                cmd(1, 1),
+                order(1, 1),
+                SELLER,
+                Side::Sell,
+                price(100),
+                qty(2),
+            ))
+            .await
+            .unwrap();
+        engine
+            .submit_durable(limit(
+                cmd(1, 2),
+                order(1, 2),
+                SELLER,
+                Side::Sell,
+                price(101),
+                qty(3),
+            ))
+            .await
+            .unwrap();
+        engine
+            .submit_durable(limit(
+                cmd(2, 1),
+                order(2, 1),
+                BUYER,
+                Side::Buy,
+                price(100),
+                qty(1),
+            ))
+            .await
+            .unwrap();
+        (
+            engine.balance(SELLER, BTC),
+            engine.balance(BUYER, USD),
+            engine.applied_through(),
+        )
+    };
+
+    let engine = open(dir.path());
+    assert_eq!(engine.balance(SELLER, BTC), before_seller);
+    assert_eq!(engine.balance(BUYER, USD), before_buyer);
+    assert_eq!(engine.applied_through(), applied);
+    assert_eq!(engine.open_order(order(1, 1)).unwrap().quantity, qty(1));
+    assert_eq!(engine.open_order(order(1, 2)).unwrap().quantity, qty(3));
+    assert_eq!(engine.best_ask(MARKET), Some((price(100), qty(1) as u128)));
+    assert!(engine.state().ledger.funding_invariant_holds());
+}
+
+#[tokio::test]
+async fn a_snapshot_replaces_the_log_without_changing_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let expected = {
+        let mut engine = funded(dir.path()).await;
+        engine
+            .submit_durable(limit(
+                cmd(1, 1),
+                order(1, 1),
+                SELLER,
+                Side::Sell,
+                price(100),
+                qty(2),
+            ))
+            .await
+            .unwrap();
+        engine
+            .submit_durable(limit(
+                cmd(2, 1),
+                order(2, 1),
+                BUYER,
+                Side::Buy,
+                price(100),
+                qty(1),
+            ))
+            .await
+            .unwrap();
+        let sequence = engine.checkpoint().await.unwrap();
+        assert!(sequence > 0);
+        (
+            engine.balance(SELLER, BTC),
+            engine.balance(SELLER, USD),
+            engine.balance(BUYER, BTC),
+            engine.balance(BUYER, USD),
+        )
+    };
+
+    let engine = open(dir.path());
+    assert_eq!(
+        (
+            engine.balance(SELLER, BTC),
+            engine.balance(SELLER, USD),
+            engine.balance(BUYER, BTC),
+            engine.balance(BUYER, USD),
+        ),
+        expected
+    );
+    // The resting maker's FIFO position survived the snapshot.
+    assert_eq!(engine.open_order(order(1, 1)).unwrap().quantity, qty(1));
+    assert!(engine.state().ledger.funding_invariant_holds());
+}
+
+#[tokio::test]
+async fn a_log_bound_to_another_market_configuration_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut engine = funded(dir.path()).await;
+        engine
+            .submit_durable(limit(
+                cmd(1, 1),
+                order(1, 1),
+                SELLER,
+                Side::Sell,
+                price(100),
+                qty(2),
+            ))
+            .await
+            .unwrap();
+    }
+
+    // Changing a market's tick size changes what every recorded price means.
+    let mut config = config(dir.path());
+    config.venue = venue_config::VenueConfig::parse(
+        &VENUE_TOML.replace("tick_size = \"0.01\"", "tick_size = \"0.05\""),
+    )
+    .unwrap();
+
+    match engine::Engine::open(config) {
+        Err(EngineError::FingerprintMismatch { .. }) => {}
+        Err(other) => panic!("expected a fingerprint mismatch, got {other:?}"),
+        Ok(_) => panic!("expected a fingerprint mismatch, but the engine opened"),
+    }
+}
+
+#[tokio::test]
+async fn self_trade_prevention_halts_the_walk_and_returns_the_whole_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = open(dir.path());
+    engine
+        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, qty(10)))
+        .await
+        .unwrap();
+    engine
+        .submit_durable(deposit(cmd(0, 2), SELLER, USD, price(10_000)))
+        .await
+        .unwrap();
+
+    engine
+        .submit_durable(limit(
+            cmd(1, 1),
+            order(1, 1),
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty(2),
+        ))
+        .await
+        .unwrap();
+
+    let mut place = match limit(
+        cmd(1, 2),
+        order(1, 2),
+        SELLER,
+        Side::Buy,
+        price(100),
+        qty(2),
+    ) {
+        Command::Place(place) => place,
+        _ => unreachable!(),
+    };
+    place.self_trade_prevention = true;
+    let outcome = engine.submit_durable(Command::Place(place)).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        Outcome::Placed {
+            order_id: order(1, 2),
+            filled_quantity: 0,
+            resting_quantity: 0,
+            disposition: Disposition::Cancelled,
+        }
+    );
+    // The taker's whole hold came back and the resting maker is untouched.
+    assert_eq!(engine.balance(SELLER, USD).available, price(10_000));
+    assert_eq!(engine.balance(SELLER, USD).reserved, 0);
+    assert_eq!(engine.open_order(order(1, 1)).unwrap().quantity, qty(2));
+    assert!(engine.state().ledger.funding_invariant_holds());
+}

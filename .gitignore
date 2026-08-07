@@ -1,0 +1,7 @@
+/target/
+.DS_Store
+
+# Local venue config (copy from config/*.example.toml)
+/config/venue.toml
+
+.claude/

@@ -1,0 +1,723 @@
+//! A single-instance trading engine: every market's book and every account's
+//! balance, behind one write-ahead log and one writer.
+//!
+//! # The durability boundary
+//!
+//! One command produces exactly one durable record, and that record describes
+//! the entire transition - the hold taken, every fill with each maker's exact
+//! remainder, the collateral returned, and where the taker ended up. The
+//! engine plans against in-memory state, journals the plan, and only then
+//! applies it via [`state::EngineState::apply`], which is the same function
+//! recovery uses. So there are exactly two possible states after a crash: the
+//! record reached the log and the whole transition is present, or it did not
+//! and none of it is.
+//!
+//! That is the entire crash-consistency story. It is worth spelling out what
+//! it replaces, because the sharded design needed all of the following for
+//! the same guarantee across a network:
+//!
+//! - a durable *allocation* record before any accounting RPC could be sent,
+//!   so a reply lost in flight could be re-driven against a known identity;
+//! - a match batch carrying deterministic per-fill settlement leg ids;
+//! - cross-shard capture/credit/release RPCs, each idempotent, each retried
+//!   with backoff;
+//! - a settlement-complete marker, without which a client could not be told
+//!   `confirmed`;
+//! - recovery passes that resent unfinished settlement legs, finished
+//!   interrupted compensations, and quarantined a market whose replayed leg
+//!   was deterministically rejected;
+//! - producer epoch registration/retirement plus acknowledgement watermarks
+//!   to fence a crashed producer and bound the identity state all of the
+//!   above accumulated;
+//! - an allocation janitor for holds whose command was abandoned between the
+//!   reserve completing and its market record landing.
+//!
+//! None of that exists here. Not because the guarantee was weakened, but
+//! because collapsing two processes into one removes the only thing those
+//! mechanisms defended against: a settlement that is durable on one side of a
+//! network hop and not yet on the other.
+//!
+//! # What is not supported
+//!
+//! Stop-limit, stop-market, and good-til-date orders are deliberately absent.
+//! Stops cost a dormant-order slab, trigger indexes, and a cascade planner in
+//! the coordinator; GTD costs a durable deadline heap and a distinct
+//! sequenced-expiry transition with its own replay rule. A venue that wants
+//! day orders can have its clients cancel at the close, and a venue that
+//! wants stops can trigger them from a gateway watching the trade feed.
+
+pub mod error;
+pub mod record;
+pub mod state;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use accounting_core::{
+    AccountId, Amount, AssetId, Balance, CommandId, MarketId, OrderId, Price, Quantity,
+    ReservationId,
+};
+use ahash::AHashMap;
+use matching::{Fill, IncomingOrder, MatchError, OrderKind, OrderSide};
+use venue_config::{Market, VenueConfig};
+use wal::{DurabilityFuture, Wal, WalConfig};
+
+pub use error::{EngineError, Rejection};
+pub use matching::OrderSide as Side;
+pub use record::{Disposition, OrderType, Record, TimeInForce};
+pub use state::{EngineState, Lookup, OpenOrder, Outcome};
+
+use record::{CancelledRecord, FundingRecord, PlacedRecord, RecordedFill};
+use state::{Books, MarketMeta, quote_amount, reservation_amount, reservation_asset};
+
+/// Schema identity mixed into the venue fingerprint. Bump it whenever the
+/// meaning of durable state changes in a way old logs must not be read under.
+const STATE_SCHEMA: &str = "lightfin.single-instance.state.v1";
+
+/// A client order-entry request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Place(PlaceOrder),
+    Cancel(CancelOrder),
+    Deposit(Funding),
+    Withdraw(Funding),
+}
+
+impl Command {
+    pub fn cmd_id(&self) -> CommandId {
+        match self {
+            Command::Place(place) => place.cmd_id,
+            Command::Cancel(cancel) => cancel.cmd_id,
+            Command::Deposit(funding) | Command::Withdraw(funding) => funding.cmd_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaceOrder {
+    pub cmd_id: CommandId,
+    pub order_id: OrderId,
+    pub account: AccountId,
+    pub market_id: MarketId,
+    pub side: OrderSide,
+    pub order_type: OrderType,
+    pub time_in_force: TimeInForce,
+    /// Limit price, or a market order's mandatory protection price.
+    pub price: Price,
+    pub quantity: Quantity,
+    pub post_only: bool,
+    pub self_trade_prevention: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelOrder {
+    pub cmd_id: CommandId,
+    pub order_id: OrderId,
+    pub account: AccountId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Funding {
+    pub cmd_id: CommandId,
+    pub account: AccountId,
+    pub asset: AssetId,
+    pub amount: Amount,
+}
+
+/// A committed command, with the durability handle its acknowledgement owes.
+///
+/// The engine's in-memory state is updated before `durable` resolves, so that
+/// the next command plans against it. **A client must not be told the command
+/// succeeded until `durable` has resolved** - use [`Commit::confirm`] or
+/// [`Engine::submit_durable`] unless you are deliberately batching
+/// acknowledgements.
+#[derive(Debug)]
+pub struct Commit {
+    pub sequence: u64,
+    pub outcome: Outcome,
+    durable: Option<DurabilityFuture>,
+}
+
+impl Commit {
+    /// Waits for this command's record to be fsynced.
+    pub async fn confirm(self) -> Result<Outcome, EngineError> {
+        if let Some(durable) = self.durable {
+            durable.await.map_err(|_| wal::WalError::Closed)?;
+        }
+        Ok(self.outcome)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub dir: PathBuf,
+    pub venue: VenueConfig,
+    /// How many recent commands to retain per client for retry dedupe.
+    pub command_window: usize,
+    pub wal: WalTuning,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WalTuning {
+    pub segment_max_bytes: u64,
+    pub flush_interval: Duration,
+    pub max_batch: usize,
+    pub queue_capacity: usize,
+}
+
+impl Default for WalTuning {
+    fn default() -> Self {
+        Self {
+            segment_max_bytes: 64 * 1024 * 1024,
+            flush_interval: Duration::from_micros(200),
+            max_batch: 1024,
+            queue_capacity: wal::DEFAULT_QUEUE_CAPACITY,
+        }
+    }
+}
+
+impl EngineConfig {
+    pub fn new(dir: impl Into<PathBuf>, venue: VenueConfig) -> Self {
+        Self {
+            dir: dir.into(),
+            venue,
+            command_window: 65_536,
+            wal: WalTuning::default(),
+        }
+    }
+}
+
+/// The engine. Single writer, single process, every market and account.
+pub struct Engine {
+    venue: VenueConfig,
+    markets: AHashMap<MarketId, MarketMeta>,
+    state: EngineState,
+    books: Books,
+    wal: Wal,
+    dir: PathBuf,
+    /// Reusable fill-planning arena. It grows to the workload's high-water
+    /// mark and is never freed, so steady-state planning does not allocate.
+    fills: Vec<Fill>,
+    /// Set when a durable append failed after in-memory state advanced. The
+    /// engine refuses further work rather than serving state the log does not
+    /// back.
+    poisoned: Option<u64>,
+}
+
+impl Engine {
+    /// Opens (or creates) an engine over `config.dir`, recovering any durable
+    /// state it finds.
+    pub fn open(config: EngineConfig) -> Result<Self, EngineError> {
+        config
+            .venue
+            .validate()
+            .map_err(|error| EngineError::Config(error.to_string()))?;
+        let fingerprint = fingerprint(&config.venue);
+        let markets = market_meta(&config.venue);
+
+        // Load the latest snapshot, then replay everything after it. A
+        // snapshot is only ever written at a durable checkpoint boundary, so
+        // this reproduces the exact state the process had when it stopped.
+        let mut state = match wal::load_latest_snapshot(&config.dir)? {
+            Some((sequence, bytes)) => {
+                let mut state: EngineState = postcard::from_bytes(&bytes)
+                    .map_err(|source| EngineError::Decode { sequence, source })?;
+                state.applied_through = sequence;
+                state
+            }
+            None => EngineState::new(fingerprint, config.command_window),
+        };
+        if state.fingerprint != fingerprint {
+            return Err(EngineError::FingerprintMismatch {
+                recorded: hex(&state.fingerprint),
+                configured: hex(&fingerprint),
+            });
+        }
+
+        let snapshot_seq = (state.applied_through > 0).then_some(state.applied_through);
+        let mut books =
+            state
+                .rebuild_books(&config.venue)
+                .map_err(|reason| EngineError::Replay {
+                    sequence: state.applied_through,
+                    reason,
+                })?;
+
+        let entries = wal::replay_after(&config.dir, snapshot_seq)?;
+        let mut saw_binding = snapshot_seq.is_some();
+        for (sequence, bytes) in entries {
+            let record = record::decode(sequence, &bytes)?;
+            // The binding is checked here rather than left to `apply` so a
+            // venue/market-configuration change is reported as exactly that,
+            // instead of as a generic replay failure.
+            if let Record::Binding {
+                fingerprint: recorded,
+            } = record
+            {
+                if recorded != fingerprint {
+                    return Err(EngineError::FingerprintMismatch {
+                        recorded: hex(&recorded),
+                        configured: hex(&fingerprint),
+                    });
+                }
+                saw_binding = true;
+            }
+            state
+                .apply(&mut books, &markets, &record, sequence)
+                .map_err(|reason| EngineError::Replay { sequence, reason })?;
+        }
+
+        let wal = Wal::open(WalConfig {
+            dir: config.dir.clone(),
+            segment_max_bytes: config.wal.segment_max_bytes,
+            flush_interval: config.wal.flush_interval,
+            max_batch: config.wal.max_batch,
+            queue_capacity: config.wal.queue_capacity,
+        })?;
+
+        let mut engine = Self {
+            venue: config.venue,
+            markets,
+            state,
+            books,
+            wal,
+            dir: config.dir,
+            fills: Vec::new(),
+            poisoned: None,
+        };
+
+        // A fresh directory gets its binding written before it can serve
+        // anything, so a later start under a different venue or market
+        // configuration fails closed instead of reinterpreting the log.
+        if !saw_binding {
+            engine.append_and_apply(Record::Binding { fingerprint })?;
+        }
+        Ok(engine)
+    }
+
+    pub fn venue(&self) -> &VenueConfig {
+        &self.venue
+    }
+
+    pub fn state(&self) -> &EngineState {
+        &self.state
+    }
+
+    pub fn balance(&self, account: AccountId, asset: AssetId) -> Balance {
+        self.state.ledger.balance(&account, &asset)
+    }
+
+    pub fn open_order(&self, order_id: OrderId) -> Option<&OpenOrder> {
+        self.state.open_order(&order_id)
+    }
+
+    pub fn best_bid(&self, market_id: MarketId) -> Option<(Price, u128)> {
+        self.books.get(market_id).and_then(|book| book.best_bid())
+    }
+
+    pub fn best_ask(&self, market_id: MarketId) -> Option<(Price, u128)> {
+        self.books.get(market_id).and_then(|book| book.best_ask())
+    }
+
+    pub fn durable_sequence(&self) -> u64 {
+        self.wal.durable_sequence()
+    }
+
+    pub fn applied_through(&self) -> u64 {
+        self.state.applied_through
+    }
+
+    /// Submits a command and returns once its record is durable.
+    pub async fn submit_durable(&mut self, command: Command) -> Result<Outcome, EngineError> {
+        self.submit(command, 0)?.confirm().await
+    }
+
+    /// Submits a command, journaling and applying it.
+    ///
+    /// `now_millis` is the acceptance timestamp journalled with a trade; it is
+    /// supplied rather than read from a clock so replay reproduces exactly
+    /// what a client was told.
+    pub fn submit(&mut self, command: Command, now_millis: u64) -> Result<Commit, EngineError> {
+        if let Some(sequence) = self.poisoned {
+            return Err(EngineError::Poisoned { sequence });
+        }
+
+        // A retry replays its recorded outcome without matching again. This
+        // is the only dedupe in the system, and it sits at the only place a
+        // duplicate can enter it.
+        let cmd_id = command.cmd_id();
+        match self.state.lookup(cmd_id) {
+            Lookup::Known(outcome) => {
+                return Ok(Commit {
+                    sequence: self.state.applied_through,
+                    outcome,
+                    durable: None,
+                });
+            }
+            Lookup::Expired => return Err(EngineError::CommandExpired(cmd_id)),
+            Lookup::Fresh => {}
+        }
+
+        let record = match command {
+            Command::Place(place) => self.plan_place(place, now_millis),
+            Command::Cancel(cancel) => self.plan_cancel(cancel),
+            Command::Deposit(funding) => self.plan_funding(funding, true),
+            Command::Withdraw(funding) => self.plan_funding(funding, false),
+        };
+        let record = match record {
+            Ok(record) => record,
+            Err(rejection) => Record::Rejected { cmd_id, rejection },
+        };
+        self.append_and_apply(record)
+    }
+
+    /// Journals a record, then applies it through the shared apply path.
+    fn append_and_apply(&mut self, record: Record) -> Result<Commit, EngineError> {
+        let bytes = record::encode(&record)?;
+        let (sequence, durable) = self.wal.append(bytes)?;
+
+        // State advances before the fsync resolves so the next command plans
+        // against it; the caller owes the client a `confirm()` before acking.
+        // If applying our own record fails, the log and this process disagree
+        // about what the record means - refuse to serve rather than continue.
+        if let Err(reason) = self
+            .state
+            .apply(&mut self.books, &self.markets, &record, sequence)
+        {
+            self.poisoned = Some(sequence);
+            return Err(EngineError::Replay { sequence, reason });
+        }
+
+        let outcome = record
+            .cmd_id()
+            .map(|cmd_id| match self.state.lookup(cmd_id) {
+                Lookup::Known(outcome) => outcome,
+                _ => unreachable!("an applied record records its own outcome"),
+            })
+            .unwrap_or(Outcome::Funded { available_after: 0 });
+
+        Ok(Commit {
+            sequence,
+            outcome,
+            durable: Some(durable),
+        })
+    }
+
+    fn plan_funding(&self, funding: Funding, deposit: bool) -> Result<Record, Rejection> {
+        if funding.amount == 0 {
+            return Err(Rejection::InvalidAmount);
+        }
+        let record = FundingRecord {
+            cmd_id: funding.cmd_id,
+            account: funding.account,
+            asset: funding.asset,
+            amount: funding.amount,
+        };
+        if deposit {
+            let balance = self.state.ledger.balance(&funding.account, &funding.asset);
+            balance
+                .available
+                .checked_add(funding.amount)
+                .ok_or(Rejection::BalanceOverflow)?;
+            Ok(Record::Deposited(record))
+        } else {
+            let balance = self.state.ledger.balance(&funding.account, &funding.asset);
+            if balance.available < funding.amount {
+                return Err(Rejection::InsufficientFunds);
+            }
+            Ok(Record::Withdrawn(record))
+        }
+    }
+
+    fn plan_cancel(&self, cancel: CancelOrder) -> Result<Record, Rejection> {
+        let open = self
+            .state
+            .open_order(&cancel.order_id)
+            .ok_or(Rejection::OrderNotFound)?;
+        if open.account != cancel.account {
+            return Err(Rejection::NotOrderOwner);
+        }
+        let reservation = self
+            .state
+            .ledger
+            .reservation(&open.reservation_id)
+            .ok_or(Rejection::OrderNotFound)?;
+        Ok(Record::Cancelled(CancelledRecord {
+            cmd_id: cancel.cmd_id,
+            order_id: open.order_id,
+            account: open.account,
+            market_id: open.market_id,
+            reservation_id: open.reservation_id,
+            released_amount: reservation.remaining,
+            cancelled_quantity: open.quantity,
+        }))
+    }
+
+    /// Validates an order, sizes its hold, and computes its complete match
+    /// plan - all without mutating anything.
+    fn plan_place(&mut self, place: PlaceOrder, now_millis: u64) -> Result<Record, Rejection> {
+        let market = self
+            .venue
+            .market(place.market_id)
+            .ok_or(Rejection::UnknownMarket(place.market_id))?
+            .clone();
+        let meta = self.markets[&place.market_id];
+        validate_order(&place, &market)?;
+
+        let reserved_amount = reservation_amount(place.side, place.price, place.quantity)?;
+        if reserved_amount == 0 {
+            return Err(Rejection::InvalidQuantity);
+        }
+        let reserved_asset = reservation_asset(place.side, meta);
+        let balance = self.state.ledger.balance(&place.account, &reserved_asset);
+        if balance.available < reserved_amount {
+            return Err(Rejection::InsufficientFunds);
+        }
+
+        let incoming = IncomingOrder {
+            order_id: place.order_id,
+            account: place.account,
+            side: place.side,
+            quantity: place.quantity,
+            kind: match place.order_type {
+                // A market order is handed to the book as a limit at its
+                // protection price: the collar is what bounds both the walk
+                // and the reservation, while the durable record keeps the
+                // order's market identity.
+                OrderType::Market => OrderKind::Limit { price: place.price },
+                OrderType::Limit => OrderKind::Limit { price: place.price },
+            },
+            time_in_force: match place.time_in_force {
+                TimeInForce::GoodTilCancelled => matching::TimeInForce::GoodTilCancelled,
+                TimeInForce::ImmediateOrCancel => matching::TimeInForce::ImmediateOrCancel,
+                TimeInForce::FillOrKill => matching::TimeInForce::FillOrKill,
+            },
+            post_only: place.post_only,
+            self_trade_prevention: place.self_trade_prevention,
+        };
+
+        let book = self
+            .books
+            .get(place.market_id)
+            .ok_or(Rejection::UnknownMarket(place.market_id))?;
+
+        // Plan into the reusable arena, growing it only when this workload
+        // reaches a new high-water mark.
+        let report = loop {
+            match book.preview_fills(incoming, &mut self.fills) {
+                Ok(report) => break report,
+                Err(MatchError::FillBufferTooSmall { required }) => {
+                    self.fills.resize(
+                        required.max(self.fills.len() * 2).max(16),
+                        Fill {
+                            maker_order_id: OrderId::from_u64(0),
+                            taker_order_id: OrderId::from_u64(0),
+                            price: 0,
+                            quantity: 0,
+                        },
+                    );
+                }
+                Err(error) => return Err(map_match_error(error)),
+            }
+        };
+
+        let mut fills = Vec::with_capacity(report.fill_count);
+        let mut captured: Amount = 0;
+        for fill in &self.fills[..report.fill_count] {
+            let maker = self
+                .state
+                .open_order(&fill.maker_order_id)
+                .expect("a resting maker has durable open-order state");
+            let maker_remaining = maker.quantity - fill.quantity;
+            captured = captured
+                .checked_add(match place.side {
+                    OrderSide::Sell => fill.quantity,
+                    OrderSide::Buy => quote_amount(fill.price, fill.quantity)
+                        .ok_or(Rejection::NotionalOverflow)?,
+                })
+                .ok_or(Rejection::NotionalOverflow)?;
+            fills.push(RecordedFill {
+                maker_order_id: fill.maker_order_id,
+                price: fill.price,
+                quantity: fill.quantity,
+                maker_remaining_quantity: maker_remaining,
+            });
+        }
+
+        // Whatever the hold covered but the trade did not consume goes
+        // straight back: limit-buy price improvement, plus any remainder that
+        // was cancelled rather than rested.
+        let retained = if report.resting_quantity == 0 {
+            0
+        } else {
+            reservation_amount(place.side, place.price, report.resting_quantity)?
+        };
+        let release = reserved_amount
+            .checked_sub(captured)
+            .and_then(|left| left.checked_sub(retained))
+            .ok_or(Rejection::NotionalOverflow)?;
+
+        Ok(Record::Placed(PlacedRecord {
+            cmd_id: place.cmd_id,
+            order_id: place.order_id,
+            account: place.account,
+            market_id: place.market_id,
+            side: place.side,
+            order_type: place.order_type,
+            time_in_force: place.time_in_force,
+            post_only: place.post_only,
+            self_trade_prevention: place.self_trade_prevention,
+            price: place.price,
+            quantity: place.quantity,
+            reservation_id: self.state.peek_next_reservation(),
+            reserved_asset,
+            reserved_amount,
+            fills,
+            resting_quantity: report.resting_quantity,
+            taker_release: (release != 0).then_some(release),
+            disposition: match report.status {
+                matching::ExecutionStatus::Filled => Disposition::Filled,
+                matching::ExecutionStatus::Resting => Disposition::Resting,
+                matching::ExecutionStatus::PartiallyFilledResting => {
+                    Disposition::PartiallyFilledResting
+                }
+                matching::ExecutionStatus::Cancelled => Disposition::Cancelled,
+                matching::ExecutionStatus::PartiallyFilledCancelled => {
+                    Disposition::PartiallyFilledCancelled
+                }
+            },
+            executed_at_millis: now_millis,
+        }))
+    }
+
+    /// Establishes a durable checkpoint, writes a snapshot of engine state at
+    /// that boundary, and reclaims the segments it covers.
+    ///
+    /// Books are not serialized: they are rebuilt from open orders in
+    /// priority order on the way back in.
+    pub async fn checkpoint(&mut self) -> Result<u64, EngineError> {
+        if let Some(sequence) = self.poisoned {
+            return Err(EngineError::Poisoned { sequence });
+        }
+        let sequence = self.wal.checkpoint().await?;
+        if sequence == 0 {
+            return Ok(0);
+        }
+        let bytes = postcard::to_allocvec(&self.state).map_err(EngineError::Encode)?;
+        wal::write_snapshot(&self.dir, sequence, &bytes)?;
+        self.wal.compact_through(sequence)?;
+        Ok(sequence)
+    }
+
+    /// Number of `fsync` calls the WAL has issued - the metric that shows
+    /// group commit is batching.
+    pub fn flush_count(&self) -> u64 {
+        self.wal.flush_count()
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.is_some()
+    }
+}
+
+fn validate_order(place: &PlaceOrder, market: &Market) -> Result<(), Rejection> {
+    if place.quantity == 0 || !place.quantity.is_multiple_of(market.lot_size) {
+        return Err(Rejection::InvalidQuantity);
+    }
+    if place.quantity < market.min_order_size {
+        return Err(Rejection::BelowMinimumSize);
+    }
+    if market.max_order_quantity != 0 && place.quantity > market.max_order_quantity {
+        return Err(Rejection::AboveMaximumQuantity);
+    }
+    // A market order's protection price is mandatory: reserving an unbounded
+    // market notional is impossible, so there is always a price here.
+    if place.price == 0 || !place.price.is_multiple_of(market.tick_size) {
+        return Err(Rejection::InvalidPrice);
+    }
+    if market.min_price != 0 && place.price < market.min_price {
+        return Err(Rejection::OutsidePriceCollar);
+    }
+    if market.max_price != 0 && place.price > market.max_price {
+        return Err(Rejection::OutsidePriceCollar);
+    }
+    if place.post_only
+        && (place.order_type != OrderType::Limit
+            || place.time_in_force != TimeInForce::GoodTilCancelled)
+    {
+        return Err(Rejection::InvalidOrderOptions);
+    }
+    if place.order_type == OrderType::Market && place.time_in_force == TimeInForce::GoodTilCancelled
+    {
+        return Err(Rejection::InvalidOrderOptions);
+    }
+    Ok(())
+}
+
+fn map_match_error(error: MatchError) -> Rejection {
+    match error {
+        MatchError::InvalidQuantity => Rejection::InvalidQuantity,
+        MatchError::InvalidPrice => Rejection::InvalidPrice,
+        MatchError::InvalidOrderOptions => Rejection::InvalidOrderOptions,
+        MatchError::DuplicateOrder => Rejection::DuplicateOrder,
+        MatchError::OrderNotFound => Rejection::OrderNotFound,
+        MatchError::OrderCapacity => Rejection::OrderCapacity,
+        MatchError::PriceLevelCapacity => Rejection::PriceLevelCapacity,
+        MatchError::WouldTakeLiquidity => Rejection::WouldTakeLiquidity,
+        MatchError::NotFillable => Rejection::NotFillable,
+        MatchError::FillBufferTooSmall { .. } | MatchError::InvalidConfiguration => {
+            unreachable!("buffer growth and configuration are handled before planning")
+        }
+    }
+}
+
+fn market_meta(venue: &VenueConfig) -> AHashMap<MarketId, MarketMeta> {
+    venue
+        .markets
+        .iter()
+        .map(|market| {
+            (
+                market.id,
+                MarketMeta {
+                    base_asset: market.base_asset_id,
+                    quote_asset: market.quote_asset_id,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Binds a WAL directory to a venue and its exact market definitions.
+///
+/// Startup compares this before serving. A mismatch fails closed rather than
+/// replaying orders under different asset ids, ticks, lots, or capacities.
+fn fingerprint(venue: &VenueConfig) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(STATE_SCHEMA.as_bytes());
+    hasher.update(venue.venue_id.as_bytes());
+    let mut markets: Vec<&Market> = venue.markets.iter().collect();
+    markets.sort_unstable_by_key(|market| market.id);
+    for market in markets {
+        hasher.update(&market.id.0.to_le_bytes());
+        hasher.update(market.symbol.as_bytes());
+        hasher.update(&market.base_asset_id.0.to_le_bytes());
+        hasher.update(&market.quote_asset_id.0.to_le_bytes());
+        hasher.update(&market.tick_size.to_le_bytes());
+        hasher.update(&market.lot_size.to_le_bytes());
+        hasher.update(&market.min_order_size.to_le_bytes());
+        hasher.update(&market.max_order_quantity.to_le_bytes());
+        hasher.update(&market.min_price.to_le_bytes());
+        hasher.update(&market.max_price.to_le_bytes());
+        hasher.update(&market.max_orders.to_le_bytes());
+        hasher.update(&market.max_price_levels.to_le_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn hex(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Re-exported so callers can name a hold without depending on
+/// `accounting-core` directly.
+pub type Hold = ReservationId;
