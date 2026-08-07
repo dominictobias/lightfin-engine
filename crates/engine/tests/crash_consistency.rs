@@ -67,12 +67,11 @@ fn assert_every_hold_is_backed(engine: &Engine) {
             .reservation(&open.reservation_id)
             .unwrap_or_else(|| panic!("open order {} has no hold", open.order_id));
         let expected = match open.side {
-            Side::Sell => open.quantity,
-            Side::Buy => u64::try_from(
+            Side::Sell => u128::from(open.quantity),
+            Side::Buy => {
                 u128::from(open.price) * u128::from(open.quantity)
-                    / u128::from(accounting_core::SCALE),
-            )
-            .unwrap(),
+                    / u128::from(accounting_core::SCALE)
+            }
         };
         assert_eq!(
             reservation.remaining, expected,
@@ -387,5 +386,5 @@ async fn many_interleaved_trades_conserve_value_across_a_restart() {
     assert!(engine.state().ledger.funding_invariant_holds());
     assert_every_hold_is_backed(&engine);
     // Ten 1-lot buys at 105 all cross the ladder's 100..=105 levels.
-    assert_eq!(engine.balance(BUYER, BTC).available, qty(10));
+    assert_eq!(engine.balance(BUYER, BTC).available, amt(10));
 }

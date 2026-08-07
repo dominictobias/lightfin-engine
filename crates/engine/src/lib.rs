@@ -72,7 +72,7 @@ use state::{Books, MarketMeta, quote_amount, reservation_amount, reservation_ass
 
 /// Schema identity mixed into the venue fingerprint. Bump it whenever the
 /// meaning of durable state changes in a way old logs must not be read under.
-const STATE_SCHEMA: &str = "lightfin.single-instance.state.v1";
+const STATE_SCHEMA: &str = "lightfin.single-instance.state.v2";
 
 /// A client order-entry request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,7 +475,7 @@ impl Engine {
             return Err(Rejection::DuplicateOrder);
         }
 
-        let reserved_amount = reservation_amount(place.side, place.price, place.quantity)?;
+        let reserved_amount = reservation_amount(place.side, place.price, place.quantity);
         if reserved_amount == 0 {
             return Err(Rejection::InvalidQuantity);
         }
@@ -540,13 +540,13 @@ impl Engine {
                 .open_order(&fill.maker_order_id)
                 .expect("a resting maker has durable open-order state");
             let maker_remaining = maker.quantity - fill.quantity;
-            captured = captured
-                .checked_add(match place.side {
-                    OrderSide::Sell => fill.quantity,
-                    OrderSide::Buy => quote_amount(fill.price, fill.quantity)
-                        .ok_or(Rejection::NotionalOverflow)?,
-                })
-                .ok_or(Rejection::NotionalOverflow)?;
+            // Bounded by the order's own reservation: every fill executes at
+            // a price no worse than the reserved (limit/protection) price, so
+            // this sum cannot exceed `reserved_amount`.
+            captured += match place.side {
+                OrderSide::Sell => Amount::from(fill.quantity),
+                OrderSide::Buy => quote_amount(fill.price, fill.quantity),
+            };
             fills.push(RecordedFill {
                 maker_order_id: fill.maker_order_id,
                 price: fill.price,
@@ -561,12 +561,17 @@ impl Engine {
         let retained = if report.resting_quantity == 0 {
             0
         } else {
-            reservation_amount(place.side, place.price, report.resting_quantity)?
+            reservation_amount(place.side, place.price, report.resting_quantity)
         };
+        // Exact by construction (see `captured` above; quote amounts are
+        // exact on the tick/lot grid, so the parts sum to at most the whole).
+        // Wrapping past zero here would journal a garbage release, so treat
+        // it like matching treats plan/execute divergence: a logic bug that
+        // must stop the process, not corrupt durable state.
         let release = reserved_amount
             .checked_sub(captured)
             .and_then(|left| left.checked_sub(retained))
-            .ok_or(Rejection::NotionalOverflow)?;
+            .expect("a plan cannot consume more than its reservation");
 
         Ok(Record::Placed(PlacedRecord {
             cmd_id: place.cmd_id,

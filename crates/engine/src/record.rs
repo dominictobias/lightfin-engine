@@ -23,7 +23,8 @@ use crate::error::{EngineError, Rejection};
 
 /// Bumped whenever the meaning of any record changes. Startup rejects an
 /// unrecognised version rather than reinterpreting old bytes.
-pub const RECORD_VERSION: u16 = 1;
+/// v2: amounts widened to u128 and the `NotionalOverflow` rejection removed.
+pub const RECORD_VERSION: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]

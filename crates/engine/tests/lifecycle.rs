@@ -32,10 +32,10 @@ async fn a_deposit_credits_available_balance_and_conserves_funding() {
     assert_eq!(
         outcome,
         Outcome::Funded {
-            available_after: qty(3)
+            available_after: amt(3)
         }
     );
-    assert_eq!(engine.balance(SELLER, BTC).available, qty(3));
+    assert_eq!(engine.balance(SELLER, BTC).available, amt(3));
     assert!(engine.state().ledger.funding_invariant_holds());
 }
 
@@ -57,8 +57,8 @@ async fn a_resting_order_holds_exactly_its_collateral() {
         .unwrap();
 
     // A seller holds the base it is offering.
-    assert_eq!(engine.balance(SELLER, BTC).reserved, qty(2));
-    assert_eq!(engine.balance(SELLER, BTC).available, qty(8));
+    assert_eq!(engine.balance(SELLER, BTC).reserved, amt(2));
+    assert_eq!(engine.balance(SELLER, BTC).available, amt(8));
     assert_eq!(engine.best_ask(MARKET), Some((price(100), qty(2) as u128)));
     assert!(engine.state().ledger.funding_invariant_holds());
 }
@@ -102,11 +102,11 @@ async fn a_trade_settles_both_sides_atomically_and_conserves_value() {
     );
 
     // The seller gave up 2 BTC and received 200 USD; the buyer the reverse.
-    assert_eq!(engine.balance(SELLER, BTC).available, qty(8));
+    assert_eq!(engine.balance(SELLER, BTC).available, amt(8));
     assert_eq!(engine.balance(SELLER, BTC).reserved, 0);
-    assert_eq!(engine.balance(SELLER, USD).available, price(200));
-    assert_eq!(engine.balance(BUYER, BTC).available, qty(2));
-    assert_eq!(engine.balance(BUYER, USD).available, price(9_800));
+    assert_eq!(engine.balance(SELLER, USD).available, amt(200));
+    assert_eq!(engine.balance(BUYER, BTC).available, amt(2));
+    assert_eq!(engine.balance(BUYER, USD).available, amt(9_800));
     assert_eq!(engine.balance(BUYER, USD).reserved, 0);
 
     // No hold outlives the trade, and nothing was created or destroyed.
@@ -147,9 +147,9 @@ async fn a_buy_that_improves_on_its_limit_gets_the_difference_straight_back() {
 
     // Reserved 200 at the limit, paid 180 at the maker's price, so 20 comes
     // straight back rather than sitting in a stranded hold.
-    assert_eq!(engine.balance(BUYER, USD).available, price(9_820));
+    assert_eq!(engine.balance(BUYER, USD).available, amt(9_820));
     assert_eq!(engine.balance(BUYER, USD).reserved, 0);
-    assert_eq!(engine.balance(SELLER, USD).available, price(180));
+    assert_eq!(engine.balance(SELLER, USD).available, amt(180));
     assert_eq!(engine.state().ledger.open_reservation_count(), 0);
     assert!(engine.state().ledger.funding_invariant_holds());
 }
@@ -192,8 +192,8 @@ async fn a_partial_fill_keeps_exactly_the_hold_its_remainder_needs() {
         }
     );
     // 300 reserved, 100 paid, 200 still held against the resting remainder.
-    assert_eq!(engine.balance(BUYER, USD).reserved, price(200));
-    assert_eq!(engine.balance(BUYER, USD).available, price(9_700));
+    assert_eq!(engine.balance(BUYER, USD).reserved, amt(200));
+    assert_eq!(engine.balance(BUYER, USD).available, amt(9_700));
     assert!(engine.state().ledger.funding_invariant_holds());
 }
 
@@ -229,7 +229,7 @@ async fn an_ioc_remainder_is_cancelled_and_its_hold_returned() {
         }
     );
     assert_eq!(engine.balance(BUYER, USD).reserved, 0);
-    assert_eq!(engine.balance(BUYER, USD).available, price(9_900));
+    assert_eq!(engine.balance(BUYER, USD).available, amt(9_900));
     assert_eq!(engine.state().ledger.open_reservation_count(), 0);
     assert!(engine.state().ledger.funding_invariant_holds());
 }
@@ -263,11 +263,11 @@ async fn cancelling_removes_the_order_and_returns_its_hold_in_one_step() {
         outcome,
         Outcome::Cancelled {
             order_id: order(1, 1),
-            released_amount: qty(2),
+            released_amount: amt(2),
         }
     );
     assert_eq!(engine.balance(SELLER, BTC).reserved, 0);
-    assert_eq!(engine.balance(SELLER, BTC).available, qty(10));
+    assert_eq!(engine.balance(SELLER, BTC).available, amt(10));
     assert!(engine.best_ask(MARKET).is_none());
     assert!(engine.open_order(order(1, 1)).is_none());
     assert_eq!(engine.state().ledger.open_reservation_count(), 0);
@@ -299,7 +299,7 @@ async fn cancelling_someone_elses_order_is_refused_without_touching_it() {
         .unwrap();
 
     assert_eq!(outcome, Outcome::Rejected(Rejection::NotOrderOwner));
-    assert_eq!(engine.balance(SELLER, BTC).reserved, qty(2));
+    assert_eq!(engine.balance(SELLER, BTC).reserved, amt(2));
     assert!(engine.open_order(order(1, 1)).is_some());
 }
 
@@ -326,7 +326,7 @@ async fn an_underfunded_order_is_rejected_without_reserving_anything() {
 
     assert_eq!(outcome, Outcome::Rejected(Rejection::InsufficientFunds));
     assert_eq!(engine.balance(SELLER, BTC).reserved, 0);
-    assert_eq!(engine.balance(SELLER, BTC).available, qty(1));
+    assert_eq!(engine.balance(SELLER, BTC).available, amt(1));
     assert_eq!(engine.state().ledger.open_reservation_count(), 0);
     assert!(engine.best_ask(MARKET).is_none());
 }
@@ -358,7 +358,7 @@ async fn a_withdrawal_cannot_reach_funds_held_against_an_open_order() {
         .await
         .unwrap();
     assert_eq!(outcome, Outcome::Funded { available_after: 0 });
-    assert_eq!(engine.balance(SELLER, BTC).reserved, qty(6));
+    assert_eq!(engine.balance(SELLER, BTC).reserved, amt(6));
     assert!(engine.state().ledger.funding_invariant_holds());
 }
 
@@ -389,8 +389,8 @@ async fn retrying_a_command_replays_its_outcome_instead_of_matching_again() {
     assert_eq!(first, second);
     // Nothing new was journalled, and balances did not move twice.
     assert_eq!(engine.applied_through(), sequence_after_first);
-    assert_eq!(engine.balance(BUYER, BTC).available, qty(2));
-    assert_eq!(engine.balance(SELLER, USD).available, price(200));
+    assert_eq!(engine.balance(BUYER, BTC).available, amt(2));
+    assert_eq!(engine.balance(SELLER, USD).available, amt(200));
     assert!(engine.state().ledger.funding_invariant_holds());
 }
 
@@ -415,7 +415,7 @@ async fn a_command_older_than_the_retained_window_is_refused_not_reprocessed() {
         .await
         .unwrap_err();
     assert!(matches!(error, EngineError::CommandExpired(_)));
-    assert_eq!(engine.balance(SELLER, BTC).available, qty(3));
+    assert_eq!(engine.balance(SELLER, BTC).available, amt(3));
 }
 
 #[tokio::test]
@@ -698,7 +698,12 @@ async fn a_deposit_overflowing_the_total_balance_is_rejected_without_poisoning()
     let dir = tempfile::tempdir().unwrap();
     let mut engine = open(dir.path());
     engine
-        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, u64::MAX))
+        .submit_durable(deposit(
+            cmd(0, 1),
+            SELLER,
+            BTC,
+            accounting_core::Amount::MAX,
+        ))
         .await
         .unwrap();
     engine
@@ -712,7 +717,7 @@ async fn a_deposit_overflowing_the_total_balance_is_rejected_without_poisoning()
         ))
         .await
         .unwrap();
-    assert_eq!(engine.balance(SELLER, BTC).reserved, qty(1));
+    assert_eq!(engine.balance(SELLER, BTC).reserved, amt(1));
 
     let outcome = engine
         .submit_durable(deposit(cmd(0, 2), SELLER, BTC, qty(1)))
@@ -777,7 +782,7 @@ async fn self_trade_prevention_halts_the_walk_and_returns_the_whole_hold() {
         }
     );
     // The taker's whole hold came back and the resting maker is untouched.
-    assert_eq!(engine.balance(SELLER, USD).available, price(10_000));
+    assert_eq!(engine.balance(SELLER, USD).available, amt(10_000));
     assert_eq!(engine.balance(SELLER, USD).reserved, 0);
     assert_eq!(engine.open_order(order(1, 1)).unwrap().quantity, qty(2));
     assert!(engine.state().ledger.funding_invariant_holds());

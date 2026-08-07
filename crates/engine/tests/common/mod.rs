@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use accounting_core::{AccountId, AssetId, ClientId, CommandId, MarketId, OrderId, SCALE};
+use accounting_core::{AccountId, Amount, AssetId, ClientId, CommandId, MarketId, OrderId, SCALE};
 use engine::{
     Command, Engine, EngineConfig, Funding, OrderType, PlaceOrder, Side, TimeInForce, WalTuning,
 };
@@ -64,6 +64,12 @@ pub fn qty(units: u64) -> u64 {
     units * SCALE
 }
 
+/// Scaled ledger amount: like [`qty`]/[`price`] but widened to the u128
+/// `Amount`, for comparing against balances and holds.
+pub fn amt(units: u64) -> Amount {
+    Amount::from(units * SCALE)
+}
+
 pub fn cmd(client: u32, sequence: u64) -> CommandId {
     CommandId::new(ClientId(client), sequence)
 }
@@ -72,21 +78,31 @@ pub fn order(client: u32, sequence: u64) -> OrderId {
     OrderId::new(ClientId(client), sequence)
 }
 
-pub fn deposit(cmd_id: CommandId, account: AccountId, asset: AssetId, amount: u64) -> Command {
+pub fn deposit(
+    cmd_id: CommandId,
+    account: AccountId,
+    asset: AssetId,
+    amount: impl Into<Amount>,
+) -> Command {
     Command::Deposit(Funding {
         cmd_id,
         account,
         asset,
-        amount,
+        amount: amount.into(),
     })
 }
 
-pub fn withdraw(cmd_id: CommandId, account: AccountId, asset: AssetId, amount: u64) -> Command {
+pub fn withdraw(
+    cmd_id: CommandId,
+    account: AccountId,
+    asset: AssetId,
+    amount: impl Into<Amount>,
+) -> Command {
     Command::Withdraw(Funding {
         cmd_id,
         account,
         asset,
-        amount,
+        amount: amount.into(),
     })
 }
 

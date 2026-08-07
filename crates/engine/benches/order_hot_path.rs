@@ -72,7 +72,7 @@ fn fund(engine: &mut Engine) {
                     cmd_id: CommandId::new(ClientId(0), sequence as u64 + 1),
                     account,
                     asset,
-                    amount,
+                    amount: amount.into(),
                 }),
                 0,
             )

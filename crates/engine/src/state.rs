@@ -345,8 +345,7 @@ impl EngineState {
                 .open_orders
                 .get(&fill.maker_order_id)
                 .ok_or_else(|| format!("fill references unknown maker {}", fill.maker_order_id))?;
-            let quote = quote_amount(fill.price, fill.quantity)
-                .ok_or_else(|| format!("fill quote overflows for {}", fill.maker_order_id))?;
+            let quote = quote_amount(fill.price, fill.quantity);
 
             // Each side captures what it gives up from its own hold and is
             // credited what it receives, as one atomic ledger operation. Both
@@ -467,9 +466,9 @@ fn settle_side(
 ) -> Result<(), String> {
     let (capture, credit_asset, credit) = match side {
         // A seller gives up base and receives quote.
-        OrderSide::Sell => (base_quantity, meta.quote_asset, quote),
+        OrderSide::Sell => (Amount::from(base_quantity), meta.quote_asset, quote),
         // A buyer gives up quote and receives base.
-        OrderSide::Buy => (quote, meta.base_asset, base_quantity),
+        OrderSide::Buy => (quote, meta.base_asset, Amount::from(base_quantity)),
     };
     ledger
         .capture_and_credit(reservation_id, capture, credit_asset, credit)
@@ -480,10 +479,10 @@ fn settle_side(
 ///
 /// Venue validation requires `tick_size * lot_size` to be a multiple of
 /// `SCALE`, so for any well-formed order this division is exact - there is no
-/// settlement truncation dust.
-pub fn quote_amount(price: Price, quantity: Quantity) -> Option<Amount> {
-    let amount = u128::from(price).checked_mul(u128::from(quantity))? / u128::from(SCALE);
-    u64::try_from(amount).ok()
+/// settlement truncation dust. Infallible: a `u64 * u64` product always fits
+/// the u128 [`Amount`], which is exactly why amounts are wider than prices.
+pub fn quote_amount(price: Price, quantity: Quantity) -> Amount {
+    u128::from(price) * u128::from(quantity) / u128::from(SCALE)
 }
 
 /// What an order must hold to be good for its full quantity.
@@ -491,14 +490,10 @@ pub fn quote_amount(price: Price, quantity: Quantity) -> Option<Amount> {
 /// A seller must hold the base it is offering; a buyer must hold the quote it
 /// would owe at its worst allowed price (its limit, or a market order's
 /// protection price).
-pub fn reservation_amount(
-    side: OrderSide,
-    price: Price,
-    quantity: Quantity,
-) -> Result<Amount, Rejection> {
+pub fn reservation_amount(side: OrderSide, price: Price, quantity: Quantity) -> Amount {
     match side {
-        OrderSide::Sell => Ok(quantity),
-        OrderSide::Buy => quote_amount(price, quantity).ok_or(Rejection::NotionalOverflow),
+        OrderSide::Sell => Amount::from(quantity),
+        OrderSide::Buy => quote_amount(price, quantity),
     }
 }
 
@@ -516,19 +511,26 @@ mod tests {
 
     #[test]
     fn quote_amount_is_exact_for_scaled_inputs() {
-        assert_eq!(quote_amount(100 * SCALE, 2 * SCALE), Some(200 * SCALE));
-        assert_eq!(quote_amount(u64::MAX, u64::MAX), None);
+        assert_eq!(
+            quote_amount(100 * SCALE, 2 * SCALE),
+            Amount::from(200 * SCALE)
+        );
+        // The extreme corner fits the wider Amount instead of overflowing.
+        assert_eq!(
+            quote_amount(u64::MAX, u64::MAX),
+            u128::from(u64::MAX) * u128::from(u64::MAX) / u128::from(SCALE)
+        );
     }
 
     #[test]
     fn a_seller_reserves_base_and_a_buyer_reserves_quote_notional() {
         assert_eq!(
             reservation_amount(OrderSide::Sell, 100 * SCALE, 3 * SCALE),
-            Ok(3 * SCALE)
+            Amount::from(3 * SCALE)
         );
         assert_eq!(
             reservation_amount(OrderSide::Buy, 100 * SCALE, 3 * SCALE),
-            Ok(300 * SCALE)
+            Amount::from(300 * SCALE)
         );
     }
 
@@ -540,7 +542,7 @@ mod tests {
             log.record(
                 CommandId::new(client, sequence),
                 Outcome::Funded {
-                    available_after: sequence,
+                    available_after: sequence.into(),
                 },
             );
         }

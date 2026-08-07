@@ -21,8 +21,6 @@ pub enum Rejection {
     AboveMaximumQuantity,
     #[error("price is outside the market's collar")]
     OutsidePriceCollar,
-    #[error("order notional overflows")]
-    NotionalOverflow,
     #[error("insufficient available balance")]
     InsufficientFunds,
     #[error("order id already exists")]

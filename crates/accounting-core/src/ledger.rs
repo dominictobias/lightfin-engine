@@ -115,10 +115,18 @@ impl Ledger {
     /// enough that tests run it after every single operation.
     pub fn funding_invariant_holds(&self) -> bool {
         self.asset_summaries().values().all(|summary| {
-            let held = i128::from(summary.totals.available) + i128::from(summary.totals.reserved);
-            let net = i128::from(summary.funding.gross_deposited)
-                - i128::from(summary.funding.gross_withdrawn);
-            held == net
+            let held = summary
+                .totals
+                .available
+                .checked_add(summary.totals.reserved);
+            let net = summary
+                .funding
+                .gross_deposited
+                .checked_sub(summary.funding.gross_withdrawn);
+            match (held, net) {
+                (Some(held), Some(net)) => held == net,
+                _ => false,
+            }
         })
     }
 
@@ -504,7 +512,7 @@ mod tests {
     fn capture_and_credit_rejects_atomically_when_the_credit_would_overflow() {
         let mut ledger = Ledger::new();
         ledger.deposit(ALICE, USD, 1_000).unwrap();
-        ledger.deposit(ALICE, BTC, u64::MAX - 1).unwrap();
+        ledger.deposit(ALICE, BTC, Amount::MAX - 1).unwrap();
         ledger.reserve(ReservationId(1), ALICE, USD, 400).unwrap();
 
         let error = ledger
@@ -515,7 +523,7 @@ mod tests {
         // Nothing moved: the capture did not happen either.
         assert_eq!(ledger.balance(&ALICE, &USD).reserved, 400);
         assert_eq!(ledger.balance(&ALICE, &USD).available, 600);
-        assert_eq!(ledger.balance(&ALICE, &BTC).available, u64::MAX - 1);
+        assert_eq!(ledger.balance(&ALICE, &BTC).available, Amount::MAX - 1);
         assert_eq!(
             ledger.reservation(&ReservationId(1)).unwrap().remaining,
             400

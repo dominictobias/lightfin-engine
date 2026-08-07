@@ -3,7 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const SCALE: u64 = 100_000_000;
-pub type Amount = u64;
+/// A ledger value (balances, holds, funding). Deliberately wider than
+/// [`Price`]/[`Quantity`]: u64 at the fixed 1e8 scale caps a balance at
+/// ~1.8e11 whole units, which cannot even represent a realistic position in a
+/// high-supply asset, and makes settlement-credit overflow a reachable
+/// engine-poisoning edge. At u128 a fill's quote value (`u64 * u64 / SCALE`)
+/// always fits exactly, so notional arithmetic is infallible. Prices and
+/// quantities stay u64 so an order-book node still packs into one cache line.
+pub type Amount = u128;
 pub type Price = u64;
 pub type Quantity = u64;
 pub type LevelQuantity = u128;
