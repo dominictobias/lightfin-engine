@@ -18,7 +18,8 @@ WebSocket, and FIX are the venue's responsibility.
   `Committed` response.
 - A timeout is not evidence of failure. The client retransmits the identical
   command; Lightfin's durable command identity makes this idempotent.
-- Health requests are unsequenced and do not participate in command ordering.
+- Health and balance requests are unsequenced and do not participate in
+  command ordering.
 
 The network is trusted. The protocol contains no authentication, encryption,
 entitlements, or user-facing identifiers.
@@ -38,8 +39,9 @@ Every integer is little-endian. The 24-byte common header is:
 | 16 | 8 | Command sequence |
 
 Unknown versions, kinds, flags, enum values, non-zero reserved fields, and
-incorrect lengths fail closed. Version 1's largest message is below 128 bytes
-and therefore well below a normal Ethernet MTU.
+incorrect lengths fail closed. Commands, responses, and public events remain
+below 128 bytes; the largest private event is below 192 bytes. Both are well
+below a normal Ethernet MTU.
 
 Order identifiers are `(client_id, order_sequence)`. Keeping the client id in
 the common header makes the common place-order frame exactly 64 bytes.
@@ -73,6 +75,44 @@ contains account ids, balances, holds, or private rejection details. UDP
 multicast remains best effort; consumers recover through a separately served
 snapshot and WAL-derived replay stream.
 
+## Private account state plane
+
+The private feed is the durable source for a venue-owned balance and execution
+projection. It contains account ids and must only be sent to trusted venue
+infrastructure. Each event is one of:
+
+- `Reserved`: move `amount` from available to reserved for an order;
+- `Released`: move `amount` from reserved back to available;
+- `Fill`: debit the stated asset and amount from reserved, credit the stated
+  asset and amount to available, and record the account's maker/taker
+  execution report;
+- `Funding`: add a deposit to available or subtract a withdrawal from it.
+
+Private frames carry `stream_epoch`, contiguous `packet_sequence`,
+`wal_sequence`, `event_index`, and `event_count`. Every event with the same WAL
+sequence is one ACID engine transition. A projection buffers all
+`event_count` indexes and applies them in one database transaction, recording
+the coordinates as its idempotency key. It must never expose a partially
+applied WAL record.
+
+Live private events are emitted only after their source record is durable.
+`visit_private_events` is the canonical record visitor used by both live
+publication and `replay_private_events`, so recovery cannot reinterpret a
+transition differently. UDP remains best effort: a packet-sequence gap causes
+the consumer to stop applying live data and recover over a reliable channel.
+
+For bootstrap or repair, `Engine::account_snapshot(account)` returns every
+non-zero asset balance plus the account's open orders and exact remaining
+reservations, tagged with one durable WAL sequence. Resume private replay with
+`RecoveryCursor::after_record(sequence)`.
+`Engine::durable_balance` and the unsequenced UDP balance request provide the
+same durable point-in-time guarantee for one account/asset pair. They return
+`EngineUnavailable` rather than exposing applied-but-not-yet-fsynced state.
+
+The normal user read path should be the venue's projection, not a synchronous
+query against Lightfin's single writer. Snapshots and direct balance queries
+exist for bootstrap, reconciliation, and gap repair.
+
 ## Runtime integration
 
 `lightfin-transport::UdpServer` owns one engine and one non-blocking UDP
@@ -86,8 +126,8 @@ full, new commands are not applied and receive `EngineUnavailable`; clients
 retry them unchanged. A UDP send failure may drop an acknowledgement because
 the identical retry recovers the durable outcome.
 
-`MarketDataPublisher` accepts either a multicast or unicast destination. Its
-stream epoch must change on publisher restart. Both live publication and
-`replay_public_events` derive events through the same canonical record visitor;
-replay therefore cannot reinterpret a durable transition differently from the
-live feed. WAL replay is intentionally cold-path and allocation-tolerant.
+`MarketDataPublisher` accepts either a multicast or unicast destination.
+`PrivateDataPublisher` serves the trusted private projection. Each stream
+epoch must change on publisher restart. Live publication and replay derive
+events through their respective canonical record visitors; WAL replay is
+intentionally cold-path and allocation-tolerant.

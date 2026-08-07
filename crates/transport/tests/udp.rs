@@ -1,13 +1,16 @@
+use std::collections::HashMap;
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 use engine::{AccountId, AssetId, Engine, EngineConfig, VenueConfig, WalTuning};
 use lightfin_protocol::{
-    EventFrame, Frame, Funding, MarketEvent, OrderType, Outcome, PlaceOrder, ProtocolErrorCode,
-    Request, Response, Side, TimeInForce, decode_event, decode_response, encode_request,
+    AccountEvent, BalanceQuery, EventFrame, Frame, Funding, FundingDirection, LiquidityRole,
+    MarketEvent, OrderType, Outcome, PlaceOrder, ProtocolErrorCode, Request, Response, Side,
+    TimeInForce, decode_event, decode_private_event, decode_response, encode_request,
 };
 use lightfin_transport::{
-    MarketDataPublisher, RecoveryCursor, UdpServer, UdpServerConfig, replay_public_events,
+    MarketDataPublisher, PrivateDataPublisher, RecoveryCursor, UdpServer, UdpServerConfig,
+    replay_private_events, replay_public_events,
 };
 
 const VENUE: &str = r#"
@@ -108,6 +111,60 @@ fn resting_sell(sequence: u64, order_sequence: u64) -> Frame<Request> {
             price: 100 * engine::SCALE,
             quantity: engine::SCALE,
         }),
+    }
+}
+
+fn apply_private_event(balances: &mut HashMap<(u64, u32), (u128, u128)>, event: AccountEvent) {
+    match event {
+        AccountEvent::Reserved {
+            account_id,
+            asset_id,
+            amount,
+            ..
+        } => {
+            let balance = balances.entry((account_id, asset_id)).or_default();
+            balance.0 -= amount;
+            balance.1 += amount;
+        }
+        AccountEvent::Released {
+            account_id,
+            asset_id,
+            amount,
+            ..
+        } => {
+            let balance = balances.entry((account_id, asset_id)).or_default();
+            balance.1 -= amount;
+            balance.0 += amount;
+        }
+        AccountEvent::Fill {
+            account_id,
+            debited_asset_id,
+            debited_amount,
+            credited_asset_id,
+            credited_amount,
+            ..
+        } => {
+            balances
+                .entry((account_id, debited_asset_id))
+                .or_default()
+                .1 -= debited_amount;
+            balances
+                .entry((account_id, credited_asset_id))
+                .or_default()
+                .0 += credited_amount;
+        }
+        AccountEvent::Funding {
+            account_id,
+            asset_id,
+            direction,
+            amount,
+        } => {
+            let available = &mut balances.entry((account_id, asset_id)).or_default().0;
+            match direction {
+                FundingDirection::Deposit => *available += amount,
+                FundingDirection::Withdrawal => *available -= amount,
+            }
+        }
     }
 }
 
@@ -347,4 +404,284 @@ fn public_events_are_sequenced_and_sent_only_for_durable_market_changes() {
     .unwrap();
     assert_eq!(after_place.len(), 1);
     assert_eq!(after_place[0].wal_sequence, cancelled_wal);
+}
+
+#[test]
+fn private_events_are_durable_replayable_and_support_balance_bootstrap() {
+    let dir = tempfile::tempdir().unwrap();
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver.set_nonblocking(true).unwrap();
+    let publisher = PrivateDataPublisher::new(
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        receiver.local_addr().unwrap(),
+        77,
+    )
+    .unwrap();
+    let mut server = server(dir.path()).with_private_data(publisher);
+    let client = client();
+
+    let seller_deposit = exchange(
+        &mut server,
+        &client,
+        Frame {
+            client_id: 7,
+            sequence: 1,
+            message: Request::Deposit(Funding {
+                account_id: 44,
+                asset_id: 1,
+                amount: u128::from(2 * engine::SCALE),
+            }),
+        },
+    );
+    assert!(matches!(seller_deposit.message, Response::Committed { .. }));
+    assert!(matches!(
+        exchange(&mut server, &client, resting_sell(2, 10)).message,
+        Response::Committed { .. }
+    ));
+    assert!(matches!(
+        exchange(
+            &mut server,
+            &client,
+            Frame {
+                client_id: 8,
+                sequence: 1,
+                message: Request::Deposit(Funding {
+                    account_id: 55,
+                    asset_id: 2,
+                    amount: u128::from(200 * engine::SCALE),
+                }),
+            },
+        )
+        .message,
+        Response::Committed { .. }
+    ));
+    let trade = exchange(
+        &mut server,
+        &client,
+        Frame {
+            client_id: 8,
+            sequence: 2,
+            message: Request::Place(PlaceOrder {
+                order_sequence: 20,
+                account_id: 55,
+                market_id: 1,
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                time_in_force: TimeInForce::ImmediateOrCancel,
+                post_only: false,
+                self_trade_prevention: false,
+                price: 100 * engine::SCALE,
+                quantity: engine::SCALE,
+            }),
+        },
+    );
+    let trade_wal = match trade.message {
+        Response::Committed { wal_sequence, .. } => wal_sequence,
+        response => panic!("unexpected response: {response:?}"),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut live = Vec::new();
+    let mut bytes = [0; lightfin_protocol::MAX_DATAGRAM_LEN];
+    while live.len() < 6 {
+        match receiver.recv_from(&mut bytes) {
+            Ok((len, _)) => live.push(decode_private_event(&bytes[..len]).unwrap()),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out awaiting private events"
+                );
+                std::thread::yield_now();
+            }
+            Err(error) => panic!("private receive failed: {error}"),
+        }
+    }
+    assert_eq!(
+        live[0].event,
+        AccountEvent::Funding {
+            account_id: 44,
+            asset_id: 1,
+            direction: FundingDirection::Deposit,
+            amount: u128::from(2 * engine::SCALE),
+        }
+    );
+    assert!(matches!(
+        live[1].event,
+        AccountEvent::Reserved { account_id: 44, .. }
+    ));
+    assert_eq!(live[3].wal_sequence, trade_wal);
+    assert_eq!(live[3].event_index, 0);
+    assert_eq!(live[3].event_count, 3);
+    assert!(matches!(
+        live[4].event,
+        AccountEvent::Fill {
+            account_id: 44,
+            side: Side::Sell,
+            liquidity: LiquidityRole::Maker,
+            debited_asset_id: 1,
+            credited_asset_id: 2,
+            ..
+        }
+    ));
+    assert!(matches!(
+        live[5].event,
+        AccountEvent::Fill {
+            account_id: 55,
+            side: Side::Buy,
+            liquidity: LiquidityRole::Taker,
+            debited_asset_id: 2,
+            credited_asset_id: 1,
+            ..
+        }
+    ));
+
+    let snapshot = server.engine().account_snapshot(AccountId(55)).unwrap();
+    assert_eq!(snapshot.wal_sequence, trade_wal);
+    assert_eq!(snapshot.balances.len(), 2);
+    assert_eq!(snapshot.balances[0].asset, AssetId(1));
+    assert_eq!(
+        snapshot.balances[0].balance.available,
+        u128::from(engine::SCALE)
+    );
+    assert_eq!(snapshot.balances[1].asset, AssetId(2));
+    assert_eq!(
+        snapshot.balances[1].balance.available,
+        u128::from(100 * engine::SCALE)
+    );
+
+    let queried = exchange(
+        &mut server,
+        &client,
+        Frame {
+            client_id: 99,
+            sequence: 123,
+            message: Request::Balance(BalanceQuery {
+                account_id: 55,
+                asset_id: 2,
+            }),
+        },
+    );
+    assert!(matches!(
+        queried.message,
+        Response::Balance(lightfin_protocol::BalanceSnapshot {
+            wal_sequence,
+            account_id: 55,
+            asset_id: 2,
+            available,
+            reserved: 0,
+        }) if wal_sequence == trade_wal && available == u128::from(100 * engine::SCALE)
+    ));
+
+    assert!(matches!(
+        exchange(&mut server, &client, resting_sell(3, 11)).message,
+        Response::Committed { .. }
+    ));
+    let open_snapshot = server.engine().account_snapshot(AccountId(44)).unwrap();
+    assert_eq!(open_snapshot.open_orders.len(), 1);
+    assert_eq!(open_snapshot.open_orders[0].order.order_id.sequence, 11);
+    assert_eq!(open_snapshot.open_orders[0].reserved_asset, AssetId(1));
+    assert_eq!(
+        open_snapshot.open_orders[0].reserved_amount,
+        u128::from(engine::SCALE)
+    );
+    assert!(matches!(
+        exchange(
+            &mut server,
+            &client,
+            Frame {
+                client_id: 7,
+                sequence: 4,
+                message: Request::Cancel(lightfin_protocol::CancelOrder {
+                    order_sequence: 11,
+                    account_id: 44,
+                }),
+            },
+        )
+        .message,
+        Response::Committed { .. }
+    ));
+    assert!(matches!(
+        exchange(
+            &mut server,
+            &client,
+            Frame {
+                client_id: 8,
+                sequence: 3,
+                message: Request::Withdraw(Funding {
+                    account_id: 55,
+                    asset_id: 2,
+                    amount: u128::from(50 * engine::SCALE),
+                }),
+            },
+        )
+        .message,
+        Response::Committed { .. }
+    ));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while live.len() < 9 {
+        match receiver.recv_from(&mut bytes) {
+            Ok((len, _)) => live.push(decode_private_event(&bytes[..len]).unwrap()),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out awaiting private events"
+                );
+                std::thread::yield_now();
+            }
+            Err(error) => panic!("private receive failed: {error}"),
+        }
+    }
+    assert!(matches!(live[6].event, AccountEvent::Reserved { .. }));
+    assert!(matches!(live[7].event, AccountEvent::Released { .. }));
+    assert!(matches!(
+        live[8].event,
+        AccountEvent::Funding {
+            direction: FundingDirection::Withdrawal,
+            ..
+        }
+    ));
+
+    let mut projected = HashMap::new();
+    for frame in &live {
+        apply_private_event(&mut projected, frame.event);
+    }
+    for (account, asset) in [(44, 1), (44, 2), (55, 1), (55, 2)] {
+        let actual = server.engine().balance(AccountId(account), AssetId(asset));
+        assert_eq!(
+            projected
+                .get(&(account, asset))
+                .copied()
+                .unwrap_or_default(),
+            (actual.available, actual.reserved)
+        );
+    }
+
+    let mut replayed = Vec::new();
+    let result = replay_private_events(dir.path(), None, |event| replayed.push(event)).unwrap();
+    assert_eq!(result.events_visited, live.len());
+    for (live, replayed) in live.iter().zip(&replayed) {
+        assert_eq!(replayed.wal_sequence, live.wal_sequence);
+        assert_eq!(replayed.event_index, live.event_index);
+        assert_eq!(replayed.event_count, live.event_count);
+        assert_eq!(replayed.event, live.event);
+    }
+
+    let mut after_maker = Vec::new();
+    replay_private_events(
+        dir.path(),
+        Some(RecoveryCursor::after_event(trade_wal, 1)),
+        |event| after_maker.push(event),
+    )
+    .unwrap();
+    assert_eq!(after_maker.len(), 4);
+    assert_eq!(after_maker[0].event_index, 2);
+
+    let mut after_snapshot = Vec::new();
+    replay_private_events(
+        dir.path(),
+        Some(RecoveryCursor::after_record(snapshot.wal_sequence)),
+        |event| after_snapshot.push(event),
+    )
+    .unwrap();
+    assert_eq!(after_snapshot.len(), 3);
 }

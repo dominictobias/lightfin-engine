@@ -24,7 +24,9 @@ use crate::error::{EngineError, Rejection};
 /// Bumped whenever the meaning of any record changes. Startup rejects an
 /// unrecognised version rather than reinterpreting old bytes.
 /// v2: amounts widened to u128 and the `NotionalOverflow` rejection removed.
-pub const RECORD_VERSION: u16 = 2;
+/// v3: records carry the account and asset identities required to derive the
+/// private account feed without consulting mutable engine state.
+pub const RECORD_VERSION: u16 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -62,6 +64,10 @@ pub enum Disposition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedFill {
     pub maker_order_id: OrderId,
+    /// Persisted for the private account feed. A fully consumed maker is no
+    /// longer present in `open_orders` after apply, so this cannot be looked
+    /// up later when the record becomes durable.
+    pub maker_account: AccountId,
     /// Always the resting maker's price.
     pub price: Price,
     pub quantity: Quantity,
@@ -85,6 +91,8 @@ pub struct PlacedRecord {
     pub quantity: Quantity,
     /// The hold taken before matching, and the asset it was taken in.
     pub reservation_id: ReservationId,
+    pub base_asset: AssetId,
+    pub quote_asset: AssetId,
     pub reserved_asset: AssetId,
     pub reserved_amount: Amount,
     pub fills: Vec<RecordedFill>,
@@ -112,6 +120,7 @@ pub struct CancelledRecord {
     pub account: AccountId,
     pub market_id: MarketId,
     pub reservation_id: ReservationId,
+    pub reserved_asset: AssetId,
     /// The hold returned to `available`. Always the reservation's full
     /// remainder, recorded so replay can assert it.
     pub released_amount: Amount,
@@ -193,10 +202,13 @@ mod tests {
             price: 100,
             quantity: 5,
             reservation_id: ReservationId(6),
+            base_asset: AssetId(8),
+            quote_asset: AssetId(7),
             reserved_asset: AssetId(7),
             reserved_amount: 500,
             fills: vec![RecordedFill {
                 maker_order_id: OrderId::from_u64(8),
+                maker_account: AccountId(9),
                 price: 99,
                 quantity: 2,
                 maker_remaining_quantity: 1,
@@ -228,6 +240,7 @@ mod tests {
                 account: AccountId(3),
                 market_id: MarketId(4),
                 reservation_id: ReservationId(6),
+                reserved_asset: AssetId(7),
                 released_amount: 300,
                 cancelled_quantity: 3,
             }),

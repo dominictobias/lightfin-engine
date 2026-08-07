@@ -66,7 +66,7 @@ pub use accounting::{
     ReservationId, SCALE,
 };
 pub use config::{ConfigError, Market, VenueConfig, parse_scaled};
-pub use error::{EngineError, Rejection};
+pub use error::{EngineError, ReadError, Rejection};
 pub use matching::OrderSide as Side;
 pub use record::{Disposition, OrderType, Record, TimeInForce};
 pub use state::{EngineState, Lookup, OpenOrder, Outcome};
@@ -76,7 +76,7 @@ use state::{Books, MarketMeta, quote_amount, reservation_amount, reservation_ass
 
 /// Schema identity mixed into the venue fingerprint. Bump it whenever the
 /// meaning of durable state changes in a way old logs must not be read under.
-const STATE_SCHEMA: &str = "lightfin.single-instance.state.v3";
+const STATE_SCHEMA: &str = "lightfin.single-instance.state.v4";
 
 /// A client order-entry request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +228,37 @@ pub struct EngineHealth {
     pub wal_flushes: u64,
 }
 
+/// One balance at an exact durable WAL position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurableBalance {
+    pub wal_sequence: u64,
+    pub account: AccountId,
+    pub asset: AssetId,
+    pub balance: Balance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountBalance {
+    pub asset: AssetId,
+    pub balance: Balance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountOpenOrder {
+    pub order: OpenOrder,
+    pub reserved_asset: AssetId,
+    pub reserved_amount: Amount,
+}
+
+/// All non-zero balances for one account at an exact durable WAL position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSnapshot {
+    pub wal_sequence: u64,
+    pub account: AccountId,
+    pub balances: Vec<AccountBalance>,
+    pub open_orders: Vec<AccountOpenOrder>,
+}
+
 impl Engine {
     /// Opens (or creates) an engine over `config.dir`, recovering any durable
     /// state it finds.
@@ -329,6 +360,76 @@ impl Engine {
 
     pub fn balance(&self, account: AccountId, asset: AssetId) -> Balance {
         self.state.ledger.balance(&account, &asset)
+    }
+
+    /// Reads one balance only when every applied transition is durable.
+    pub fn durable_balance(
+        &self,
+        account: AccountId,
+        asset: AssetId,
+    ) -> Result<DurableBalance, ReadError> {
+        let wal_sequence = self.durable_read_sequence()?;
+        Ok(DurableBalance {
+            wal_sequence,
+            account,
+            asset,
+            balance: self.state.ledger.balance(&account, &asset),
+        })
+    }
+
+    /// Builds a deterministic, asset-sorted account snapshot. This is a cold
+    /// bootstrap/reconciliation path and deliberately allocates.
+    pub fn account_snapshot(&self, account: AccountId) -> Result<AccountSnapshot, ReadError> {
+        let wal_sequence = self.durable_read_sequence()?;
+        let mut balances: Vec<AccountBalance> = self
+            .state
+            .ledger
+            .account_balances(account)
+            .map(|(asset, balance)| AccountBalance { asset, balance })
+            .collect();
+        balances.sort_unstable_by_key(|entry| entry.asset);
+        let mut open_orders: Vec<AccountOpenOrder> = self
+            .state
+            .open_orders()
+            .filter(|order| order.account == account)
+            .map(|order| {
+                let reservation = self
+                    .state
+                    .ledger
+                    .reservation(&order.reservation_id)
+                    .expect("every open order has a reservation");
+                AccountOpenOrder {
+                    order: *order,
+                    reserved_asset: reservation.asset,
+                    reserved_amount: reservation.remaining,
+                }
+            })
+            .collect();
+        open_orders
+            .sort_unstable_by_key(|entry| (entry.order.priority_sequence, entry.order.order_id));
+        Ok(AccountSnapshot {
+            wal_sequence,
+            account,
+            balances,
+            open_orders,
+        })
+    }
+
+    fn durable_read_sequence(&self) -> Result<u64, ReadError> {
+        if let Some(sequence) = self.poisoned {
+            return Err(ReadError::Poisoned { sequence });
+        }
+        if self.wal.write_failures() != 0 {
+            return Err(ReadError::WalFailed);
+        }
+        let durable_through = self.wal.durable_sequence();
+        if durable_through < self.state.applied_through {
+            return Err(ReadError::NotDurable {
+                applied_through: self.state.applied_through,
+                durable_through,
+            });
+        }
+        Ok(self.state.applied_through)
     }
 
     pub fn open_order(&self, order_id: OrderId) -> Option<&OpenOrder> {
@@ -501,6 +602,7 @@ impl Engine {
             account: open.account,
             market_id: open.market_id,
             reservation_id: open.reservation_id,
+            reserved_asset: reservation.asset,
             released_amount: reservation.remaining,
             cancelled_quantity: open.quantity,
         }))
@@ -598,6 +700,7 @@ impl Engine {
             };
             fills.push(RecordedFill {
                 maker_order_id: fill.maker_order_id,
+                maker_account: maker.account,
                 price: fill.price,
                 quantity: fill.quantity,
                 maker_remaining_quantity: maker_remaining,
@@ -635,6 +738,8 @@ impl Engine {
             price: place.price,
             quantity: place.quantity,
             reservation_id: self.state.peek_next_reservation(),
+            base_asset: meta.base_asset,
+            quote_asset: meta.quote_asset,
             reserved_asset,
             reserved_amount,
             fills,

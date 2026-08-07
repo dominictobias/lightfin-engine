@@ -36,7 +36,7 @@ pub struct MarketDataPublisher {
     destination: SocketAddr,
     stream_epoch: u64,
     next_packet_sequence: u64,
-    buffer: [u8; wire::MAX_DATAGRAM_LEN],
+    buffer: [u8; wire::MAX_COMMAND_DATAGRAM_LEN],
     counters: MarketDataCounters,
 }
 
@@ -54,7 +54,7 @@ impl MarketDataPublisher {
             destination,
             stream_epoch,
             next_packet_sequence: 1,
-            buffer: [0; wire::MAX_DATAGRAM_LEN],
+            buffer: [0; wire::MAX_COMMAND_DATAGRAM_LEN],
             counters: MarketDataCounters::default(),
         })
     }

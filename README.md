@@ -62,7 +62,8 @@ place a retry can actually enter the system.
 - `crates/protocol` - dependency-free, allocation-free fixed binary messages
   for trusted venue gateways and public market-data consumers.
 - `crates/transport` - polling UDP order ingress, durable acknowledgements,
-  health responses, sequenced public event publication, and WAL-derived replay.
+  durable balance reads, sequenced public and private event publication, and
+  WAL-derived replay.
 - `config/venue.example.toml` - example venue configuration.
 
 ## Order types
@@ -208,6 +209,10 @@ over one process's state, cheap enough to run after every single operation.
   authentication, entitlement checks, and rate limits. It sends trusted,
   sequenced binary commands to Lightfin over the narrow protocol documented in
   `docs/protocol.md`.
+- **Private reads are projected.** Lightfin emits durable reservation, release,
+  fill, and funding effects for a venue-owned account projection. Direct
+  balance queries and snapshots are recovery/reconciliation tools, not the
+  normal user-facing read path.
 - **Terminal order ids are not retained.** Open orders are the authority. A
   client that reuses a terminal order id gets a fresh order rather than an
   `orderExpired` rejection.

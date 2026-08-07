@@ -299,6 +299,27 @@ impl EngineState {
                     .open_orders
                     .remove(&cancelled.order_id)
                     .ok_or_else(|| format!("cancel of unknown order {}", cancelled.order_id))?;
+                if open.account != cancelled.account
+                    || open.market_id != cancelled.market_id
+                    || open.reservation_id != cancelled.reservation_id
+                {
+                    return Err(format!(
+                        "cancel record does not match open order {}",
+                        cancelled.order_id
+                    ));
+                }
+                let reservation = self
+                    .ledger
+                    .reservation(&open.reservation_id)
+                    .ok_or_else(|| format!("cancel of unreserved order {}", cancelled.order_id))?;
+                if reservation.account != cancelled.account
+                    || reservation.asset != cancelled.reserved_asset
+                {
+                    return Err(format!(
+                        "cancel reservation does not match record for {}",
+                        cancelled.order_id
+                    ));
+                }
                 let book = books
                     .get_mut(cancelled.market_id)
                     .ok_or_else(|| format!("unknown market {}", cancelled.market_id))?;
@@ -364,6 +385,12 @@ impl EngineState {
         let meta = *markets
             .get(&placed.market_id)
             .ok_or_else(|| format!("unknown market {}", placed.market_id))?;
+        if placed.base_asset != meta.base_asset || placed.quote_asset != meta.quote_asset {
+            return Err(format!(
+                "recorded assets for market {} do not match venue configuration",
+                placed.market_id
+            ));
+        }
 
         if placed.reservation_id != ReservationId(self.next_reservation) {
             return Err(format!(
@@ -387,6 +414,12 @@ impl EngineState {
                 .open_orders
                 .get(&fill.maker_order_id)
                 .ok_or_else(|| format!("fill references unknown maker {}", fill.maker_order_id))?;
+            if maker.account != fill.maker_account {
+                return Err(format!(
+                    "maker {} belongs to {}, record says {}",
+                    fill.maker_order_id, maker.account, fill.maker_account
+                ));
+            }
             let quote = quote_amount(fill.price, fill.quantity);
 
             // Each side captures what it gives up from its own hold and is

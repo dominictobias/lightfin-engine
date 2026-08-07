@@ -23,19 +23,30 @@ use core::fmt;
 pub const MAGIC: [u8; 4] = *b"LTFN";
 pub const VERSION: u16 = 1;
 pub const HEADER_LEN: usize = 24;
-pub const MAX_DATAGRAM_LEN: usize = 128;
+/// Commands, responses, and public market-data frames retain the original
+/// compact bound used by hot ingress and pending-response arenas.
+pub const MAX_COMMAND_DATAGRAM_LEN: usize = 128;
+/// Largest command, response, public event, or private account event. Every
+/// frame remains far below a normal Ethernet MTU.
+pub const MAX_DATAGRAM_LEN: usize = 192;
 
 const PLACE: u16 = 1;
 const CANCEL: u16 = 2;
 const DEPOSIT: u16 = 3;
 const WITHDRAW: u16 = 4;
 const HEALTH_REQUEST: u16 = 5;
+const BALANCE_REQUEST: u16 = 6;
 const TRADE_EVENT: u16 = 0x4001;
 const ORDER_RESTED_EVENT: u16 = 0x4002;
 const ORDER_CANCELLED_EVENT: u16 = 0x4003;
+const ACCOUNT_RESERVED_EVENT: u16 = 0x5001;
+const ACCOUNT_RELEASED_EVENT: u16 = 0x5002;
+const ACCOUNT_FILL_EVENT: u16 = 0x5003;
+const ACCOUNT_FUNDING_EVENT: u16 = 0x5004;
 const COMMITTED: u16 = 0x8001;
 const NOT_APPLIED: u16 = 0x8002;
 const HEALTH_RESPONSE: u16 = 0x8003;
+const BALANCE_RESPONSE: u16 = 0x8004;
 const PROTOCOL_ERROR: u16 = 0x80ff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,12 +109,21 @@ pub struct Funding {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BalanceQuery {
+    pub account_id: u64,
+    pub asset_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
     Place(PlaceOrder),
     Cancel(CancelOrder),
     Deposit(Funding),
     Withdraw(Funding),
     Health,
+    /// Unsequenced, point-in-time read. It succeeds only when the returned
+    /// engine state is fully durable.
+    Balance(BalanceQuery),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +193,15 @@ pub struct EngineHealth {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BalanceSnapshot {
+    pub wal_sequence: u64,
+    pub account_id: u64,
+    pub asset_id: u32,
+    pub available: u128,
+    pub reserved: u128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ProtocolErrorCode {
     Malformed = 1,
@@ -194,6 +223,7 @@ pub enum Response {
         expected_sequence: u64,
     },
     Health(EngineHealth),
+    Balance(BalanceSnapshot),
     ProtocolError(ProtocolErrorCode),
 }
 
@@ -243,6 +273,78 @@ pub struct EventFrame {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LiquidityRole {
+    Maker = 1,
+    Taker = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FundingDirection {
+    Deposit = 1,
+    Withdrawal = 2,
+}
+
+/// A private, account-scoped effect of one durable engine record. Consumers
+/// apply every event sharing a WAL sequence atomically. The event coordinate
+/// makes retries and replay idempotent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountEvent {
+    Reserved {
+        account_id: u64,
+        order_client_id: u32,
+        order_sequence: u64,
+        reservation_id: u64,
+        asset_id: u32,
+        amount: u128,
+    },
+    Released {
+        account_id: u64,
+        order_client_id: u32,
+        order_sequence: u64,
+        reservation_id: u64,
+        asset_id: u32,
+        amount: u128,
+    },
+    Fill {
+        account_id: u64,
+        order_client_id: u32,
+        order_sequence: u64,
+        counterparty_client_id: u32,
+        counterparty_order_sequence: u64,
+        market_id: u16,
+        side: Side,
+        liquidity: LiquidityRole,
+        debited_asset_id: u32,
+        debited_amount: u128,
+        credited_asset_id: u32,
+        credited_amount: u128,
+        price: u64,
+        quantity: u64,
+        executed_at_millis: u64,
+    },
+    Funding {
+        account_id: u64,
+        asset_id: u32,
+        direction: FundingDirection,
+        amount: u128,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivateEventFrame {
+    pub stream_epoch: u64,
+    pub packet_sequence: u64,
+    pub wal_sequence: u64,
+    pub event_index: u32,
+    /// Total private events produced by this WAL record. A consumer can
+    /// publish the account changes only after all indexes are present.
+    pub event_count: u32,
+    pub event: AccountEvent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecError {
     BufferTooSmall,
     BadMagic,
@@ -278,6 +380,7 @@ pub fn encode_request(frame: &Frame<Request>, output: &mut [u8]) -> Result<usize
         Request::Deposit(_) => (DEPOSIT, 32),
         Request::Withdraw(_) => (WITHDRAW, 32),
         Request::Health => (HEALTH_REQUEST, 0),
+        Request::Balance(_) => (BALANCE_REQUEST, 16),
     };
     let total = HEADER_LEN + payload_len;
     let bytes = output.get_mut(..total).ok_or(CodecError::BufferTooSmall)?;
@@ -307,6 +410,11 @@ pub fn encode_request(frame: &Frame<Request>, output: &mut [u8]) -> Result<usize
             writer.u128(funding.amount);
         }
         Request::Health => {}
+        Request::Balance(query) => {
+            writer.u64(query.account_id);
+            writer.u32(query.asset_id);
+            writer.u32(0);
+        }
     }
     Ok(total)
 }
@@ -346,7 +454,18 @@ pub fn decode_request(input: &[u8]) -> Result<Frame<Request>, CodecError> {
         DEPOSIT if header.payload_len == 32 => Request::Deposit(decode_funding(&mut reader)?),
         WITHDRAW if header.payload_len == 32 => Request::Withdraw(decode_funding(&mut reader)?),
         HEALTH_REQUEST if header.payload_len == 0 => Request::Health,
-        PLACE | CANCEL | DEPOSIT | WITHDRAW | HEALTH_REQUEST => {
+        BALANCE_REQUEST if header.payload_len == 16 => {
+            let account_id = reader.u64()?;
+            let asset_id = reader.u32()?;
+            if reader.u32()? != 0 {
+                return Err(CodecError::InvalidField);
+            }
+            Request::Balance(BalanceQuery {
+                account_id,
+                asset_id,
+            })
+        }
+        PLACE | CANCEL | DEPOSIT | WITHDRAW | HEALTH_REQUEST | BALANCE_REQUEST => {
             return Err(CodecError::InvalidLength);
         }
         kind => return Err(CodecError::UnsupportedMessage(kind)),
@@ -371,6 +490,7 @@ pub fn encode_response(frame: &Frame<Response>, output: &mut [u8]) -> Result<usi
         ),
         Response::NotApplied { .. } => (NOT_APPLIED, 8),
         Response::Health(_) => (HEALTH_RESPONSE, 64),
+        Response::Balance(_) => (BALANCE_RESPONSE, 56),
         Response::ProtocolError(_) => (PROTOCOL_ERROR, 1),
     };
     let total = HEADER_LEN + payload_len;
@@ -396,6 +516,14 @@ pub fn encode_response(frame: &Frame<Response>, output: &mut [u8]) -> Result<usi
             writer.u64(health.wal_write_failures);
             writer.u64(health.wal_queue_rejections);
             writer.u64(health.wal_flushes);
+        }
+        Response::Balance(balance) => {
+            writer.u64(balance.wal_sequence);
+            writer.u64(balance.account_id);
+            writer.u32(balance.asset_id);
+            writer.u32(0);
+            writer.u128(balance.available);
+            writer.u128(balance.reserved);
         }
         Response::ProtocolError(error) => writer.u8(error as u8),
     }
@@ -437,10 +565,27 @@ pub fn decode_response(input: &[u8]) -> Result<Frame<Response>, CodecError> {
                 wal_flushes: reader.u64()?,
             })
         }
+        BALANCE_RESPONSE if header.payload_len == 56 => {
+            let wal_sequence = reader.u64()?;
+            let account_id = reader.u64()?;
+            let asset_id = reader.u32()?;
+            if reader.u32()? != 0 {
+                return Err(CodecError::InvalidField);
+            }
+            Response::Balance(BalanceSnapshot {
+                wal_sequence,
+                account_id,
+                asset_id,
+                available: reader.u128()?,
+                reserved: reader.u128()?,
+            })
+        }
         PROTOCOL_ERROR if header.payload_len == 1 => {
             Response::ProtocolError(ProtocolErrorCode::try_from(reader.u8()?)?)
         }
-        NOT_APPLIED | HEALTH_RESPONSE | PROTOCOL_ERROR => return Err(CodecError::InvalidLength),
+        NOT_APPLIED | HEALTH_RESPONSE | BALANCE_RESPONSE | PROTOCOL_ERROR => {
+            return Err(CodecError::InvalidLength);
+        }
         kind => return Err(CodecError::UnsupportedMessage(kind)),
     };
     Ok(Frame {
@@ -591,6 +736,188 @@ pub fn decode_event(input: &[u8]) -> Result<EventFrame, CodecError> {
         packet_sequence,
         wal_sequence,
         event_index,
+        event,
+    })
+}
+
+pub fn encode_private_event(
+    frame: &PrivateEventFrame,
+    output: &mut [u8],
+) -> Result<usize, CodecError> {
+    let (kind, event_len) = match frame.event {
+        AccountEvent::Reserved { .. } => (ACCOUNT_RESERVED_EVENT, 48),
+        AccountEvent::Released { .. } => (ACCOUNT_RELEASED_EVENT, 48),
+        AccountEvent::Fill { .. } => (ACCOUNT_FILL_EVENT, 100),
+        AccountEvent::Funding { .. } => (ACCOUNT_FUNDING_EVENT, 32),
+    };
+    let payload_len = 32 + event_len;
+    let total = HEADER_LEN + payload_len;
+    let bytes = output.get_mut(..total).ok_or(CodecError::BufferTooSmall)?;
+    encode_header(bytes, kind, payload_len, 0, 0);
+    let mut writer = Writer::new(&mut bytes[HEADER_LEN..]);
+    writer.u64(frame.stream_epoch);
+    writer.u64(frame.packet_sequence);
+    writer.u64(frame.wal_sequence);
+    writer.u32(frame.event_index);
+    writer.u32(frame.event_count);
+    match frame.event {
+        AccountEvent::Reserved {
+            account_id,
+            order_client_id,
+            order_sequence,
+            reservation_id,
+            asset_id,
+            amount,
+        }
+        | AccountEvent::Released {
+            account_id,
+            order_client_id,
+            order_sequence,
+            reservation_id,
+            asset_id,
+            amount,
+        } => {
+            writer.u64(account_id);
+            writer.u32(order_client_id);
+            writer.u64(order_sequence);
+            writer.u64(reservation_id);
+            writer.u32(asset_id);
+            writer.u128(amount);
+        }
+        AccountEvent::Fill {
+            account_id,
+            order_client_id,
+            order_sequence,
+            counterparty_client_id,
+            counterparty_order_sequence,
+            market_id,
+            side,
+            liquidity,
+            debited_asset_id,
+            debited_amount,
+            credited_asset_id,
+            credited_amount,
+            price,
+            quantity,
+            executed_at_millis,
+        } => {
+            writer.u64(account_id);
+            writer.u32(order_client_id);
+            writer.u64(order_sequence);
+            writer.u32(counterparty_client_id);
+            writer.u64(counterparty_order_sequence);
+            writer.u16(market_id);
+            writer.u8(side as u8);
+            writer.u8(liquidity as u8);
+            writer.u32(debited_asset_id);
+            writer.u32(credited_asset_id);
+            writer.u128(debited_amount);
+            writer.u128(credited_amount);
+            writer.u64(price);
+            writer.u64(quantity);
+            writer.u64(executed_at_millis);
+        }
+        AccountEvent::Funding {
+            account_id,
+            asset_id,
+            direction,
+            amount,
+        } => {
+            writer.u64(account_id);
+            writer.u32(asset_id);
+            writer.u8(direction as u8);
+            writer.zeros(3);
+            writer.u128(amount);
+        }
+    }
+    Ok(total)
+}
+
+pub fn decode_private_event(input: &[u8]) -> Result<PrivateEventFrame, CodecError> {
+    let header = decode_header(input)?;
+    if header.client_id != 0 || header.sequence != 0 || header.payload_len < 32 {
+        return Err(CodecError::InvalidField);
+    }
+    let mut reader = Reader::new(&input[HEADER_LEN..]);
+    let stream_epoch = reader.u64()?;
+    let packet_sequence = reader.u64()?;
+    let wal_sequence = reader.u64()?;
+    let event_index = reader.u32()?;
+    let event_count = reader.u32()?;
+    if event_count == 0 || event_index >= event_count {
+        return Err(CodecError::InvalidField);
+    }
+    let event = match header.kind {
+        ACCOUNT_RESERVED_EVENT | ACCOUNT_RELEASED_EVENT if header.payload_len == 80 => {
+            let account_id = reader.u64()?;
+            let order_client_id = reader.u32()?;
+            let order_sequence = reader.u64()?;
+            let reservation_id = reader.u64()?;
+            let asset_id = reader.u32()?;
+            let amount = reader.u128()?;
+            if header.kind == ACCOUNT_RESERVED_EVENT {
+                AccountEvent::Reserved {
+                    account_id,
+                    order_client_id,
+                    order_sequence,
+                    reservation_id,
+                    asset_id,
+                    amount,
+                }
+            } else {
+                AccountEvent::Released {
+                    account_id,
+                    order_client_id,
+                    order_sequence,
+                    reservation_id,
+                    asset_id,
+                    amount,
+                }
+            }
+        }
+        ACCOUNT_FILL_EVENT if header.payload_len == 132 => AccountEvent::Fill {
+            account_id: reader.u64()?,
+            order_client_id: reader.u32()?,
+            order_sequence: reader.u64()?,
+            counterparty_client_id: reader.u32()?,
+            counterparty_order_sequence: reader.u64()?,
+            market_id: reader.u16()?,
+            side: Side::try_from(reader.u8()?)?,
+            liquidity: LiquidityRole::try_from(reader.u8()?)?,
+            debited_asset_id: reader.u32()?,
+            credited_asset_id: reader.u32()?,
+            debited_amount: reader.u128()?,
+            credited_amount: reader.u128()?,
+            price: reader.u64()?,
+            quantity: reader.u64()?,
+            executed_at_millis: reader.u64()?,
+        },
+        ACCOUNT_FUNDING_EVENT if header.payload_len == 64 => {
+            let account_id = reader.u64()?;
+            let asset_id = reader.u32()?;
+            let direction = FundingDirection::try_from(reader.u8()?)?;
+            if !reader.take(3)?.iter().all(|byte| *byte == 0) {
+                return Err(CodecError::InvalidField);
+            }
+            AccountEvent::Funding {
+                account_id,
+                asset_id,
+                direction,
+                amount: reader.u128()?,
+            }
+        }
+        ACCOUNT_RESERVED_EVENT
+        | ACCOUNT_RELEASED_EVENT
+        | ACCOUNT_FILL_EVENT
+        | ACCOUNT_FUNDING_EVENT => return Err(CodecError::InvalidLength),
+        kind => return Err(CodecError::UnsupportedMessage(kind)),
+    };
+    Ok(PrivateEventFrame {
+        stream_epoch,
+        packet_sequence,
+        wal_sequence,
+        event_index,
+        event_count,
         event,
     })
 }
@@ -771,6 +1098,14 @@ byte_enum!(ProtocolErrorCode, {
     5 => ProtocolErrorCode::EngineUnavailable,
     6 => ProtocolErrorCode::OutcomeExpired,
 });
+byte_enum!(LiquidityRole, {
+    1 => LiquidityRole::Maker,
+    2 => LiquidityRole::Taker,
+});
+byte_enum!(FundingDirection, {
+    1 => FundingDirection::Deposit,
+    2 => FundingDirection::Withdrawal,
+});
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -899,6 +1234,21 @@ mod tests {
         assert_eq!(decode_response(&bytes[..len]).unwrap(), frame);
     }
 
+    fn round_trip_private_event(event: AccountEvent) {
+        let frame = PrivateEventFrame {
+            stream_epoch: 10,
+            packet_sequence: 11,
+            wal_sequence: 12,
+            event_index: 1,
+            event_count: 3,
+            event,
+        };
+        let mut bytes = [0; MAX_DATAGRAM_LEN];
+        let len = encode_private_event(&frame, &mut bytes).unwrap();
+        assert!(len <= MAX_DATAGRAM_LEN);
+        assert_eq!(decode_private_event(&bytes[..len]).unwrap(), frame);
+    }
+
     #[test]
     fn every_request_round_trips_without_allocation() {
         round_trip_request(Request::Place(PlaceOrder {
@@ -925,6 +1275,10 @@ mod tests {
         round_trip_request(Request::Deposit(funding));
         round_trip_request(Request::Withdraw(funding));
         round_trip_request(Request::Health);
+        round_trip_request(Request::Balance(BalanceQuery {
+            account_id: 123,
+            asset_id: 8,
+        }));
     }
 
     #[test]
@@ -979,7 +1333,88 @@ mod tests {
             wal_queue_rejections: 3,
             wal_flushes: 4,
         }));
+        round_trip_response(Response::Balance(BalanceSnapshot {
+            wal_sequence: 99,
+            account_id: 123,
+            asset_id: 8,
+            available: u128::MAX - 1,
+            reserved: 1,
+        }));
         round_trip_response(Response::ProtocolError(ProtocolErrorCode::Malformed));
+    }
+
+    #[test]
+    fn every_private_event_round_trips_under_one_mtu() {
+        round_trip_private_event(AccountEvent::Reserved {
+            account_id: 1,
+            order_client_id: 2,
+            order_sequence: 3,
+            reservation_id: 4,
+            asset_id: 5,
+            amount: u128::MAX,
+        });
+        round_trip_private_event(AccountEvent::Released {
+            account_id: 1,
+            order_client_id: 2,
+            order_sequence: 3,
+            reservation_id: 4,
+            asset_id: 5,
+            amount: 6,
+        });
+        for (side, liquidity) in [
+            (Side::Buy, LiquidityRole::Maker),
+            (Side::Sell, LiquidityRole::Taker),
+        ] {
+            round_trip_private_event(AccountEvent::Fill {
+                account_id: 1,
+                order_client_id: 2,
+                order_sequence: 3,
+                counterparty_client_id: 4,
+                counterparty_order_sequence: 5,
+                market_id: 6,
+                side,
+                liquidity,
+                debited_asset_id: 7,
+                debited_amount: u128::MAX,
+                credited_asset_id: 8,
+                credited_amount: u128::MAX - 1,
+                price: 9,
+                quantity: 10,
+                executed_at_millis: 11,
+            });
+        }
+        for direction in [FundingDirection::Deposit, FundingDirection::Withdrawal] {
+            round_trip_private_event(AccountEvent::Funding {
+                account_id: 1,
+                asset_id: 2,
+                direction,
+                amount: u128::MAX,
+            });
+        }
+    }
+
+    #[test]
+    fn private_event_batch_coordinates_fail_closed() {
+        let frame = PrivateEventFrame {
+            stream_epoch: 1,
+            packet_sequence: 1,
+            wal_sequence: 1,
+            event_index: 0,
+            event_count: 1,
+            event: AccountEvent::Funding {
+                account_id: 1,
+                asset_id: 1,
+                direction: FundingDirection::Deposit,
+                amount: 1,
+            },
+        };
+        let mut bytes = [0; MAX_DATAGRAM_LEN];
+        let len = encode_private_event(&frame, &mut bytes).unwrap();
+        bytes[52..56].copy_from_slice(&0_u32.to_le_bytes());
+        assert_eq!(
+            decode_private_event(&bytes[..len]),
+            Err(CodecError::InvalidField)
+        );
     }
 
     #[test]

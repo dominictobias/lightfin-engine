@@ -18,14 +18,22 @@ use lightfin_protocol as wire;
 use thiserror::Error;
 
 mod market_data;
+mod private_data;
 mod replay;
 
 pub use market_data::{
     MarketDataCounters, MarketDataPublisher, PublishError, PublishResult, visit_public_events,
 };
-pub use replay::{RecoveryCursor, RecoveryEvent, ReplayError, ReplayResult, replay_public_events};
+pub use private_data::{
+    PrivateDataCounters, PrivateDataPublisher, PrivatePublishError, PrivatePublishResult,
+    visit_private_events,
+};
+pub use replay::{
+    PrivateRecoveryEvent, RecoveryCursor, RecoveryEvent, ReplayError, ReplayResult,
+    replay_private_events, replay_public_events,
+};
 
-const RECEIVE_BUFFER_LEN: usize = wire::MAX_DATAGRAM_LEN + 1;
+const RECEIVE_BUFFER_LEN: usize = wire::MAX_COMMAND_DATAGRAM_LEN + 1;
 
 #[derive(Debug, Clone, Copy)]
 pub struct UdpServerConfig {
@@ -78,7 +86,7 @@ struct PendingResponse {
     wal_sequence: u64,
     destination: SocketAddr,
     len: usize,
-    bytes: [u8; wire::MAX_DATAGRAM_LEN],
+    bytes: [u8; wire::MAX_COMMAND_DATAGRAM_LEN],
     record: Option<engine::record::Record>,
 }
 
@@ -89,9 +97,10 @@ pub struct UdpServer {
     config: UdpServerConfig,
     pending: Vec<PendingResponse>,
     receive_buffer: [u8; RECEIVE_BUFFER_LEN],
-    send_buffer: [u8; wire::MAX_DATAGRAM_LEN],
+    send_buffer: [u8; wire::MAX_COMMAND_DATAGRAM_LEN],
     counters: TransportCounters,
     market_data: Option<MarketDataPublisher>,
+    private_data: Option<PrivateDataPublisher>,
 }
 
 impl UdpServer {
@@ -121,14 +130,20 @@ impl UdpServer {
             config,
             pending: Vec::with_capacity(config.pending_capacity),
             receive_buffer: [0; RECEIVE_BUFFER_LEN],
-            send_buffer: [0; wire::MAX_DATAGRAM_LEN],
+            send_buffer: [0; wire::MAX_COMMAND_DATAGRAM_LEN],
             counters: TransportCounters::default(),
             market_data: None,
+            private_data: None,
         })
     }
 
     pub fn with_market_data(mut self, publisher: MarketDataPublisher) -> Self {
         self.market_data = Some(publisher);
+        self
+    }
+
+    pub fn with_private_data(mut self, publisher: PrivateDataPublisher) -> Self {
+        self.private_data = Some(publisher);
         self
     }
 
@@ -157,11 +172,11 @@ impl UdpServer {
                 Ok((len, source)) => {
                     received += 1;
                     self.counters.datagrams_received += 1;
-                    if len > wire::MAX_DATAGRAM_LEN {
+                    if len > wire::MAX_COMMAND_DATAGRAM_LEN {
                         self.counters.oversized_datagrams += 1;
                         continue;
                     }
-                    let mut datagram = [0; wire::MAX_DATAGRAM_LEN];
+                    let mut datagram = [0; wire::MAX_COMMAND_DATAGRAM_LEN];
                     datagram[..len].copy_from_slice(&self.receive_buffer[..len]);
                     self.handle_datagram(&datagram[..len], source, now_millis)?;
                 }
@@ -213,6 +228,31 @@ impl UdpServer {
                     }),
                 },
             );
+        }
+
+        if let wire::Request::Balance(query) = frame.message {
+            return match self
+                .engine
+                .durable_balance(AccountId(query.account_id), AssetId(query.asset_id))
+            {
+                Ok(balance) => self.send_immediate(
+                    source,
+                    wire::Frame {
+                        client_id: frame.client_id,
+                        sequence: frame.sequence,
+                        message: wire::Response::Balance(wire::BalanceSnapshot {
+                            wal_sequence: balance.wal_sequence,
+                            account_id: balance.account.0,
+                            asset_id: balance.asset.0,
+                            available: balance.balance.available,
+                            reserved: balance.balance.reserved,
+                        }),
+                    },
+                ),
+                Err(_) => {
+                    self.protocol_error(source, &frame, wire::ProtocolErrorCode::EngineUnavailable)
+                }
+            };
         }
 
         if frame.client_id == 0 || frame.sequence == 0 {
@@ -331,7 +371,7 @@ impl UdpServer {
             wal_sequence,
             destination,
             len: 0,
-            bytes: [0; wire::MAX_DATAGRAM_LEN],
+            bytes: [0; wire::MAX_COMMAND_DATAGRAM_LEN],
             record,
         };
         pending.len = wire::encode_response(&frame, &mut pending.bytes)
@@ -349,10 +389,13 @@ impl UdpServer {
             .pending
             .partition_point(|pending| pending.wal_sequence <= durable);
         for pending in self.pending.drain(..ready) {
-            if let (Some(publisher), Some(record)) =
-                (&mut self.market_data, pending.record.as_ref())
-            {
-                let _ = publisher.publish_record(pending.wal_sequence, record);
+            if let Some(record) = pending.record.as_ref() {
+                if let Some(publisher) = &mut self.market_data {
+                    let _ = publisher.publish_record(pending.wal_sequence, record);
+                }
+                if let Some(publisher) = &mut self.private_data {
+                    let _ = publisher.publish_record(pending.wal_sequence, record);
+                }
             }
             match self
                 .socket
@@ -369,8 +412,13 @@ impl UdpServer {
     }
 
     fn publish_record(&mut self, wal_sequence: u64, record: Option<&engine::record::Record>) {
-        if let (Some(publisher), Some(record)) = (&mut self.market_data, record) {
-            let _ = publisher.publish_record(wal_sequence, record);
+        if let Some(record) = record {
+            if let Some(publisher) = &mut self.market_data {
+                let _ = publisher.publish_record(wal_sequence, record);
+            }
+            if let Some(publisher) = &mut self.private_data {
+                let _ = publisher.publish_record(wal_sequence, record);
+            }
         }
     }
 
@@ -455,7 +503,9 @@ fn to_engine_command(
                 Command::Withdraw(funding)
             })
         }
-        wire::Request::Health => Err(wire::ProtocolErrorCode::InvalidField),
+        wire::Request::Health | wire::Request::Balance(_) => {
+            Err(wire::ProtocolErrorCode::InvalidField)
+        }
     }
 }
 

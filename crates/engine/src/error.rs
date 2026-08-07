@@ -94,3 +94,21 @@ pub enum EngineError {
     )]
     CommandExpired(CommandId),
 }
+
+/// Why the engine cannot currently serve a durable point-in-time read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ReadError {
+    #[error("engine is poisoned at WAL sequence {sequence}")]
+    Poisoned { sequence: u64 },
+
+    #[error(
+        "engine state is not yet durable: applied through {applied_through}, durable through {durable_through}"
+    )]
+    NotDurable {
+        applied_through: u64,
+        durable_through: u64,
+    },
+
+    #[error("the WAL writer has failed")]
+    WalFailed,
+}

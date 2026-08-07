@@ -57,6 +57,19 @@ impl Ledger {
             .unwrap_or_default()
     }
 
+    /// Every non-default balance held by one account. This is a cold read for
+    /// snapshots and reconciliation; command processing never walks the map.
+    pub fn account_balances(
+        &self,
+        account: AccountId,
+    ) -> impl Iterator<Item = (AssetId, Balance)> + '_ {
+        self.balances
+            .iter()
+            .filter_map(move |((owner, asset), balance)| {
+                (*owner == account && *balance != Balance::default()).then_some((*asset, *balance))
+            })
+    }
+
     pub fn reservation(&self, reservation_id: &ReservationId) -> Option<&Reservation> {
         self.reservations.get(reservation_id)
     }
