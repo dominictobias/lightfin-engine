@@ -110,8 +110,17 @@ pub struct CommandLog {
 struct ClientStream {
     /// Sequences at or below this have been compacted out of the window.
     floor: u64,
-    outcomes: AHashMap<u64, Outcome>,
+    outcomes: AHashMap<u64, RecordedOutcome>,
     order: VecDeque<u64>,
+    /// Highest command sequence applied for this client. Protocol ingress
+    /// uses this to resume strict sequencing after recovery.
+    high_water: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct RecordedOutcome {
+    outcome: Outcome,
+    wal_sequence: u64,
 }
 
 /// Whether a command id can be served without running the command again.
@@ -120,7 +129,7 @@ pub enum Lookup {
     /// Never seen: run it.
     Fresh,
     /// Seen, with this recorded outcome: replay it.
-    Known(Outcome),
+    Known { outcome: Outcome, wal_sequence: u64 },
     /// Older than the retained window: its outcome is gone, so it can neither
     /// be replayed nor safely re-run.
     Expired,
@@ -138,8 +147,11 @@ impl CommandLog {
         let Some(stream) = self.clients.get(&cmd_id.client) else {
             return Lookup::Fresh;
         };
-        if let Some(outcome) = stream.outcomes.get(&cmd_id.sequence) {
-            return Lookup::Known(*outcome);
+        if let Some(recorded) = stream.outcomes.get(&cmd_id.sequence) {
+            return Lookup::Known {
+                outcome: recorded.outcome,
+                wal_sequence: recorded.wal_sequence,
+            };
         }
         if cmd_id.sequence <= stream.floor {
             return Lookup::Expired;
@@ -147,10 +159,21 @@ impl CommandLog {
         Lookup::Fresh
     }
 
-    fn record(&mut self, cmd_id: CommandId, outcome: Outcome) {
+    fn record(&mut self, cmd_id: CommandId, outcome: Outcome, wal_sequence: u64) {
         let window = self.window;
         let stream = self.clients.entry(cmd_id.client).or_default();
-        if stream.outcomes.insert(cmd_id.sequence, outcome).is_none() {
+        stream.high_water = stream.high_water.max(cmd_id.sequence);
+        if stream
+            .outcomes
+            .insert(
+                cmd_id.sequence,
+                RecordedOutcome {
+                    outcome,
+                    wal_sequence,
+                },
+            )
+            .is_none()
+        {
             stream.order.push_back(cmd_id.sequence);
         }
         while stream.order.len() > window {
@@ -162,6 +185,13 @@ impl CommandLog {
 
     pub fn retained(&self) -> usize {
         self.clients.values().map(|stream| stream.order.len()).sum()
+    }
+
+    /// Next sequence a strictly ordered protocol client must send.
+    pub fn next_sequence(&self, client: ClientId) -> u64 {
+        self.clients
+            .get(&client)
+            .map_or(1, |stream| stream.high_water.saturating_add(1))
     }
 }
 
@@ -211,6 +241,10 @@ impl EngineState {
 
     pub fn commands(&self) -> &CommandLog {
         &self.commands
+    }
+
+    pub fn next_sequence(&self, client: ClientId) -> u64 {
+        self.commands.next_sequence(client)
     }
 
     pub fn peek_next_reservation(&self) -> ReservationId {
@@ -286,6 +320,7 @@ impl EngineState {
                         order_id: cancelled.order_id,
                         released_amount: cancelled.released_amount,
                     },
+                    sequence,
                 );
             }
             Record::Deposited(funding) => {
@@ -293,19 +328,26 @@ impl EngineState {
                     .ledger
                     .deposit(funding.account, funding.asset, funding.amount)
                     .map_err(|error| format!("deposit: {error}"))?;
-                self.commands
-                    .record(funding.cmd_id, Outcome::Funded { available_after });
+                self.commands.record(
+                    funding.cmd_id,
+                    Outcome::Funded { available_after },
+                    sequence,
+                );
             }
             Record::Withdrawn(funding) => {
                 let available_after = self
                     .ledger
                     .withdraw(funding.account, funding.asset, funding.amount)
                     .map_err(|error| format!("withdraw: {error}"))?;
-                self.commands
-                    .record(funding.cmd_id, Outcome::Funded { available_after });
+                self.commands.record(
+                    funding.cmd_id,
+                    Outcome::Funded { available_after },
+                    sequence,
+                );
             }
             Record::Rejected { cmd_id, rejection } => {
-                self.commands.record(*cmd_id, Outcome::Rejected(*rejection));
+                self.commands
+                    .record(*cmd_id, Outcome::Rejected(*rejection), sequence);
             }
         }
         self.applied_through = sequence;
@@ -441,6 +483,7 @@ impl EngineState {
                 resting_quantity: placed.resting_quantity,
                 disposition: placed.disposition,
             },
+            sequence,
         );
         Ok(())
     }
@@ -544,21 +587,23 @@ mod tests {
                 Outcome::Funded {
                     available_after: sequence.into(),
                 },
+                sequence,
             );
         }
         assert!(matches!(
             log.lookup(CommandId::new(client, 1)),
-            Lookup::Known(_)
+            Lookup::Known { .. }
         ));
 
         log.record(
             CommandId::new(client, 3),
             Outcome::Funded { available_after: 3 },
+            3,
         );
         assert_eq!(log.lookup(CommandId::new(client, 1)), Lookup::Expired);
         assert!(matches!(
             log.lookup(CommandId::new(client, 2)),
-            Lookup::Known(_)
+            Lookup::Known { .. }
         ));
         assert_eq!(log.retained(), 2);
     }
@@ -569,18 +614,20 @@ mod tests {
         log.record(
             CommandId::new(ClientId(1), 1),
             Outcome::Funded { available_after: 1 },
+            1,
         );
         log.record(
             CommandId::new(ClientId(2), 1),
             Outcome::Funded { available_after: 2 },
+            2,
         );
         assert!(matches!(
             log.lookup(CommandId::new(ClientId(1), 1)),
-            Lookup::Known(_)
+            Lookup::Known { .. }
         ));
         assert!(matches!(
             log.lookup(CommandId::new(ClientId(2), 1)),
-            Lookup::Known(_)
+            Lookup::Known { .. }
         ));
     }
 
@@ -590,8 +637,11 @@ mod tests {
         log.record(
             CommandId::new(ClientId(1), 5),
             Outcome::Funded { available_after: 1 },
+            7,
         );
         assert_eq!(log.lookup(CommandId::new(ClientId(1), 6)), Lookup::Fresh);
         assert_eq!(log.lookup(CommandId::new(ClientId(9), 1)), Lookup::Fresh);
+        assert_eq!(log.next_sequence(ClientId(1)), 6);
+        assert_eq!(log.next_sequence(ClientId(9)), 1);
     }
 }

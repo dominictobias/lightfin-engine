@@ -1,0 +1,503 @@
+//! Trusted UDP ingress for the Lightfin engine.
+//!
+//! The server is deliberately a polling component instead of an async task:
+//! a deployment owns its thread, CPU affinity, idle strategy, and shutdown
+//! policy. [`UdpServer::poll`] drains a bounded receive batch, submits each
+//! in-order command to the single engine writer, and emits responses whose
+//! WAL sequence is durable. All per-command storage is preallocated.
+
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+
+use engine::{
+    AccountId, AssetId, CancelOrder, ClientId, Command, CommandId, Disposition, Engine,
+    EngineError, Funding, MarketId, OrderId, OrderType, Outcome, PlaceOrder, Rejection, Side,
+    TimeInForce,
+};
+use lightfin_protocol as wire;
+use thiserror::Error;
+
+const RECEIVE_BUFFER_LEN: usize = wire::MAX_DATAGRAM_LEN + 1;
+
+#[derive(Debug, Clone, Copy)]
+pub struct UdpServerConfig {
+    /// Maximum durable responses retained while group commit is in flight.
+    pub pending_capacity: usize,
+    /// Maximum datagrams accepted in one poll before durability is checked.
+    pub receive_batch: usize,
+}
+
+impl Default for UdpServerConfig {
+    fn default() -> Self {
+        Self {
+            pending_capacity: 16_384,
+            receive_batch: 256,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransportCounters {
+    pub datagrams_received: u64,
+    pub malformed_datagrams: u64,
+    pub oversized_datagrams: u64,
+    pub commands_submitted: u64,
+    pub duplicate_commands: u64,
+    pub gaps_rejected: u64,
+    pub responses_sent: u64,
+    pub responses_dropped: u64,
+    pub pending_full: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PollResult {
+    pub received: usize,
+    pub sent: usize,
+    pub pending: usize,
+}
+
+#[derive(Debug, Error)]
+pub enum TransportError {
+    #[error("UDP I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("pending capacity must be non-zero")]
+    ZeroPendingCapacity,
+    #[error("receive batch must be non-zero")]
+    ZeroReceiveBatch,
+}
+
+struct PendingResponse {
+    wal_sequence: u64,
+    destination: SocketAddr,
+    len: usize,
+    bytes: [u8; wire::MAX_DATAGRAM_LEN],
+}
+
+/// One trusted UDP endpoint driving one single-writer engine.
+pub struct UdpServer {
+    socket: UdpSocket,
+    engine: Engine,
+    config: UdpServerConfig,
+    pending: Vec<PendingResponse>,
+    receive_buffer: [u8; RECEIVE_BUFFER_LEN],
+    send_buffer: [u8; wire::MAX_DATAGRAM_LEN],
+    counters: TransportCounters,
+}
+
+impl UdpServer {
+    pub fn bind(
+        address: impl ToSocketAddrs,
+        engine: Engine,
+        config: UdpServerConfig,
+    ) -> Result<Self, TransportError> {
+        Self::from_socket(UdpSocket::bind(address)?, engine, config)
+    }
+
+    pub fn from_socket(
+        socket: UdpSocket,
+        engine: Engine,
+        config: UdpServerConfig,
+    ) -> Result<Self, TransportError> {
+        if config.pending_capacity == 0 {
+            return Err(TransportError::ZeroPendingCapacity);
+        }
+        if config.receive_batch == 0 {
+            return Err(TransportError::ZeroReceiveBatch);
+        }
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            engine,
+            config,
+            pending: Vec::with_capacity(config.pending_capacity),
+            receive_buffer: [0; RECEIVE_BUFFER_LEN],
+            send_buffer: [0; wire::MAX_DATAGRAM_LEN],
+            counters: TransportCounters::default(),
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    pub fn counters(&self) -> TransportCounters {
+        self.counters
+    }
+
+    /// Drains one bounded batch and flushes every newly durable response.
+    ///
+    /// `now_millis` is read once by the embedding process and used for every
+    /// place command in this batch. It becomes the durable execution time.
+    pub fn poll(&mut self, now_millis: u64) -> Result<PollResult, TransportError> {
+        let sent_before = self.counters.responses_sent;
+        self.flush_durable()?;
+        let mut received = 0;
+        while received < self.config.receive_batch {
+            match self.socket.recv_from(&mut self.receive_buffer) {
+                Ok((len, source)) => {
+                    received += 1;
+                    self.counters.datagrams_received += 1;
+                    if len > wire::MAX_DATAGRAM_LEN {
+                        self.counters.oversized_datagrams += 1;
+                        continue;
+                    }
+                    let mut datagram = [0; wire::MAX_DATAGRAM_LEN];
+                    datagram[..len].copy_from_slice(&self.receive_buffer[..len]);
+                    self.handle_datagram(&datagram[..len], source, now_millis)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.flush_durable()?;
+        Ok(PollResult {
+            received,
+            sent: (self.counters.responses_sent - sent_before) as usize,
+            pending: self.pending.len(),
+        })
+    }
+
+    fn handle_datagram(
+        &mut self,
+        datagram: &[u8],
+        source: SocketAddr,
+        now_millis: u64,
+    ) -> Result<(), TransportError> {
+        let frame = match wire::decode_request(datagram) {
+            Ok(frame) => frame,
+            Err(_) => {
+                // Without a valid header there is no trustworthy destination
+                // identity or request sequence to echo. The client times out
+                // and retransmits; malformed input never reaches the engine.
+                self.counters.malformed_datagrams += 1;
+                return Ok(());
+            }
+        };
+
+        if matches!(frame.message, wire::Request::Health) {
+            let health = self.engine.health();
+            return self.send_immediate(
+                source,
+                wire::Frame {
+                    client_id: frame.client_id,
+                    sequence: frame.sequence,
+                    message: wire::Response::Health(wire::EngineHealth {
+                        ready: health.ready,
+                        poisoned: health.poisoned_sequence.is_some(),
+                        poisoned_sequence: health.poisoned_sequence.unwrap_or(0),
+                        applied_through: health.applied_through,
+                        durable_through: health.durable_through,
+                        wal_write_failures: health.wal_write_failures,
+                        wal_queue_rejections: health.wal_queue_rejections,
+                        wal_flushes: health.wal_flushes,
+                    }),
+                },
+            );
+        }
+
+        if frame.client_id == 0 || frame.sequence == 0 {
+            return self.protocol_error(source, &frame, wire::ProtocolErrorCode::InvalidField);
+        }
+
+        let client = ClientId(frame.client_id);
+        let expected = self.engine.next_sequence(client);
+        if frame.sequence > expected {
+            self.counters.gaps_rejected += 1;
+            return self.send_immediate(
+                source,
+                wire::Frame {
+                    client_id: frame.client_id,
+                    sequence: frame.sequence,
+                    message: wire::Response::NotApplied {
+                        expected_sequence: expected,
+                    },
+                },
+            );
+        }
+
+        if frame.sequence < expected {
+            return self.replay_duplicate(source, frame, client);
+        }
+
+        if self.pending.len() == self.config.pending_capacity {
+            self.counters.pending_full += 1;
+            return self.protocol_error(source, &frame, wire::ProtocolErrorCode::EngineUnavailable);
+        }
+
+        let command = match to_engine_command(&frame) {
+            Ok(command) => command,
+            Err(error) => return self.protocol_error(source, &frame, error),
+        };
+        match self.engine.submit(command, now_millis) {
+            Ok(commit) => {
+                self.counters.commands_submitted += 1;
+                let response = committed_response(
+                    frame.client_id,
+                    frame.sequence,
+                    commit.sequence,
+                    commit.outcome,
+                );
+                self.queue_or_send(source, response)
+            }
+            Err(EngineError::CommandExpired(_)) => {
+                self.protocol_error(source, &frame, wire::ProtocolErrorCode::OutcomeExpired)
+            }
+            Err(_) => {
+                self.protocol_error(source, &frame, wire::ProtocolErrorCode::EngineUnavailable)
+            }
+        }
+    }
+
+    fn replay_duplicate(
+        &mut self,
+        source: SocketAddr,
+        frame: wire::Frame<wire::Request>,
+        client: ClientId,
+    ) -> Result<(), TransportError> {
+        match self
+            .engine
+            .state()
+            .lookup(CommandId::new(client, frame.sequence))
+        {
+            engine::Lookup::Known {
+                outcome,
+                wal_sequence,
+            } => {
+                self.counters.duplicate_commands += 1;
+                self.queue_or_send(
+                    source,
+                    committed_response(frame.client_id, frame.sequence, wal_sequence, outcome),
+                )
+            }
+            engine::Lookup::Expired => {
+                self.protocol_error(source, &frame, wire::ProtocolErrorCode::OutcomeExpired)
+            }
+            engine::Lookup::Fresh => self.send_immediate(
+                source,
+                wire::Frame {
+                    client_id: frame.client_id,
+                    sequence: frame.sequence,
+                    message: wire::Response::NotApplied {
+                        expected_sequence: self.engine.next_sequence(client),
+                    },
+                },
+            ),
+        }
+    }
+
+    fn queue_or_send(
+        &mut self,
+        destination: SocketAddr,
+        frame: wire::Frame<wire::Response>,
+    ) -> Result<(), TransportError> {
+        let wire::Response::Committed { wal_sequence, .. } = frame.message else {
+            return self.send_immediate(destination, frame);
+        };
+        if wal_sequence <= self.engine.durable_sequence() {
+            return self.send_immediate(destination, frame);
+        }
+        if self.pending.len() == self.config.pending_capacity {
+            self.counters.pending_full += 1;
+            // The durable outcome remains recoverable through an identical
+            // client retry, so dropping this acknowledgement is safe.
+            self.counters.responses_dropped += 1;
+            return Ok(());
+        }
+        let mut pending = PendingResponse {
+            wal_sequence,
+            destination,
+            len: 0,
+            bytes: [0; wire::MAX_DATAGRAM_LEN],
+        };
+        pending.len = wire::encode_response(&frame, &mut pending.bytes)
+            .expect("a typed response always fits the protocol maximum");
+        let index = self
+            .pending
+            .partition_point(|queued| queued.wal_sequence <= wal_sequence);
+        self.pending.insert(index, pending);
+        Ok(())
+    }
+
+    fn flush_durable(&mut self) -> Result<(), TransportError> {
+        let durable = self.engine.durable_sequence();
+        let ready = self
+            .pending
+            .partition_point(|pending| pending.wal_sequence <= durable);
+        for pending in self.pending.drain(..ready) {
+            match self
+                .socket
+                .send_to(&pending.bytes[..pending.len], pending.destination)
+            {
+                Ok(_) => self.counters.responses_sent += 1,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.counters.responses_dropped += 1;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn protocol_error(
+        &mut self,
+        destination: SocketAddr,
+        request: &wire::Frame<wire::Request>,
+        error: wire::ProtocolErrorCode,
+    ) -> Result<(), TransportError> {
+        self.send_immediate(
+            destination,
+            wire::Frame {
+                client_id: request.client_id,
+                sequence: request.sequence,
+                message: wire::Response::ProtocolError(error),
+            },
+        )
+    }
+
+    fn send_immediate(
+        &mut self,
+        destination: SocketAddr,
+        frame: wire::Frame<wire::Response>,
+    ) -> Result<(), TransportError> {
+        let len = wire::encode_response(&frame, &mut self.send_buffer)
+            .expect("a typed response always fits the protocol maximum");
+        match self.socket.send_to(&self.send_buffer[..len], destination) {
+            Ok(_) => self.counters.responses_sent += 1,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                self.counters.responses_dropped += 1;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+}
+
+fn to_engine_command(
+    frame: &wire::Frame<wire::Request>,
+) -> Result<Command, wire::ProtocolErrorCode> {
+    let client = ClientId(frame.client_id);
+    let cmd_id = CommandId::new(client, frame.sequence);
+    match frame.message {
+        wire::Request::Place(order) => Ok(Command::Place(PlaceOrder {
+            cmd_id,
+            order_id: OrderId::new(client, order.order_sequence),
+            account: AccountId(order.account_id),
+            market_id: MarketId(order.market_id),
+            side: match order.side {
+                wire::Side::Buy => Side::Buy,
+                wire::Side::Sell => Side::Sell,
+            },
+            order_type: match order.order_type {
+                wire::OrderType::Market => OrderType::Market,
+                wire::OrderType::Limit => OrderType::Limit,
+            },
+            time_in_force: match order.time_in_force {
+                wire::TimeInForce::GoodTilCancelled => TimeInForce::GoodTilCancelled,
+                wire::TimeInForce::ImmediateOrCancel => TimeInForce::ImmediateOrCancel,
+                wire::TimeInForce::FillOrKill => TimeInForce::FillOrKill,
+            },
+            price: order.price,
+            quantity: order.quantity,
+            post_only: order.post_only,
+            self_trade_prevention: order.self_trade_prevention,
+        })),
+        wire::Request::Cancel(cancel) => Ok(Command::Cancel(CancelOrder {
+            cmd_id,
+            order_id: OrderId::new(client, cancel.order_sequence),
+            account: AccountId(cancel.account_id),
+        })),
+        wire::Request::Deposit(funding) | wire::Request::Withdraw(funding) => {
+            let funding = Funding {
+                cmd_id,
+                account: AccountId(funding.account_id),
+                asset: AssetId(funding.asset_id),
+                amount: funding.amount,
+            };
+            Ok(if matches!(frame.message, wire::Request::Deposit(_)) {
+                Command::Deposit(funding)
+            } else {
+                Command::Withdraw(funding)
+            })
+        }
+        wire::Request::Health => Err(wire::ProtocolErrorCode::InvalidField),
+    }
+}
+
+fn committed_response(
+    client_id: u32,
+    sequence: u64,
+    wal_sequence: u64,
+    outcome: Outcome,
+) -> wire::Frame<wire::Response> {
+    wire::Frame {
+        client_id,
+        sequence,
+        message: wire::Response::Committed {
+            wal_sequence,
+            outcome: match outcome {
+                Outcome::Placed {
+                    order_id,
+                    filled_quantity,
+                    resting_quantity,
+                    disposition,
+                } => wire::Outcome::Placed {
+                    order_sequence: order_id.sequence,
+                    filled_quantity,
+                    resting_quantity,
+                    disposition: match disposition {
+                        Disposition::Filled => wire::Disposition::Filled,
+                        Disposition::Resting => wire::Disposition::Resting,
+                        Disposition::PartiallyFilledResting => {
+                            wire::Disposition::PartiallyFilledResting
+                        }
+                        Disposition::Cancelled => wire::Disposition::Cancelled,
+                        Disposition::PartiallyFilledCancelled => {
+                            wire::Disposition::PartiallyFilledCancelled
+                        }
+                    },
+                },
+                Outcome::Cancelled {
+                    order_id,
+                    released_amount,
+                } => wire::Outcome::Cancelled {
+                    order_sequence: order_id.sequence,
+                    released_amount,
+                },
+                Outcome::Funded { available_after } => wire::Outcome::Funded { available_after },
+                Outcome::Rejected(rejection) => wire::Outcome::Rejected {
+                    reason: rejection_code(rejection),
+                    detail: match rejection {
+                        Rejection::UnknownMarket(market) => market.0,
+                        _ => 0,
+                    },
+                },
+            },
+        },
+    }
+}
+
+fn rejection_code(rejection: Rejection) -> wire::RejectionCode {
+    match rejection {
+        Rejection::UnknownMarket(_) => wire::RejectionCode::UnknownMarket,
+        Rejection::InvalidPrice => wire::RejectionCode::InvalidPrice,
+        Rejection::InvalidQuantity => wire::RejectionCode::InvalidQuantity,
+        Rejection::BelowMinimumSize => wire::RejectionCode::BelowMinimumSize,
+        Rejection::AboveMaximumQuantity => wire::RejectionCode::AboveMaximumQuantity,
+        Rejection::OutsidePriceCollar => wire::RejectionCode::OutsidePriceCollar,
+        Rejection::InsufficientFunds => wire::RejectionCode::InsufficientFunds,
+        Rejection::DuplicateOrder => wire::RejectionCode::DuplicateOrder,
+        Rejection::OrderNotFound => wire::RejectionCode::OrderNotFound,
+        Rejection::NotOrderOwner => wire::RejectionCode::NotOrderOwner,
+        Rejection::OrderCapacity => wire::RejectionCode::OrderCapacity,
+        Rejection::PriceLevelCapacity => wire::RejectionCode::PriceLevelCapacity,
+        Rejection::WouldTakeLiquidity => wire::RejectionCode::WouldTakeLiquidity,
+        Rejection::NotFillable => wire::RejectionCode::NotFillable,
+        Rejection::InvalidOrderOptions => wire::RejectionCode::InvalidOrderOptions,
+        Rejection::InvalidAmount => wire::RejectionCode::InvalidAmount,
+        Rejection::BalanceOverflow => wire::RejectionCode::BalanceOverflow,
+    }
+}

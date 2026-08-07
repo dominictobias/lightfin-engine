@@ -1,0 +1,13 @@
+[package]
+name = "lightfin-transport"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+engine = { path = "../engine" }
+lightfin-protocol = { path = "../protocol" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+

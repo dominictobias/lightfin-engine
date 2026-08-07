@@ -482,6 +482,16 @@ name = "lightfin-protocol"
 version = "0.1.0"
 
 [[package]]
+name = "lightfin-transport"
+version = "0.1.0"
+dependencies = [
+ "engine",
+ "lightfin-protocol",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

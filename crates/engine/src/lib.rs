@@ -76,7 +76,7 @@ use state::{Books, MarketMeta, quote_amount, reservation_amount, reservation_ass
 
 /// Schema identity mixed into the venue fingerprint. Bump it whenever the
 /// meaning of durable state changes in a way old logs must not be read under.
-const STATE_SCHEMA: &str = "lightfin.single-instance.state.v2";
+const STATE_SCHEMA: &str = "lightfin.single-instance.state.v3";
 
 /// A client order-entry request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +208,18 @@ pub struct Engine {
     poisoned: Option<u64>,
 }
 
+/// Allocation-free operational snapshot for an embedding gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineHealth {
+    pub ready: bool,
+    pub poisoned_sequence: Option<u64>,
+    pub applied_through: u64,
+    pub durable_through: u64,
+    pub wal_write_failures: u64,
+    pub wal_queue_rejections: u64,
+    pub wal_flushes: u64,
+}
+
 impl Engine {
     /// Opens (or creates) an engine over `config.dir`, recovering any durable
     /// state it finds.
@@ -331,6 +343,26 @@ impl Engine {
         self.state.applied_through
     }
 
+    pub fn next_sequence(&self, client: ClientId) -> u64 {
+        self.state.next_sequence(client)
+    }
+
+    pub fn health(&self) -> EngineHealth {
+        let wal_write_failures = self.wal.write_failures();
+        let durable_through = self.wal.durable_sequence();
+        EngineHealth {
+            ready: self.poisoned.is_none()
+                && wal_write_failures == 0
+                && durable_through >= self.state.applied_through,
+            poisoned_sequence: self.poisoned,
+            applied_through: self.state.applied_through,
+            durable_through,
+            wal_write_failures,
+            wal_queue_rejections: self.wal.queue_rejections(),
+            wal_flushes: self.wal.flush_count(),
+        }
+    }
+
     /// Submits a command and returns once its record is durable.
     pub async fn submit_durable(&mut self, command: Command) -> Result<Outcome, EngineError> {
         self.submit(command, 0)?.confirm().await
@@ -351,9 +383,12 @@ impl Engine {
         // duplicate can enter it.
         let cmd_id = command.cmd_id();
         match self.state.lookup(cmd_id) {
-            Lookup::Known(outcome) => {
+            Lookup::Known {
+                outcome,
+                wal_sequence,
+            } => {
                 return Ok(Commit {
-                    sequence: self.state.applied_through,
+                    sequence: wal_sequence,
                     outcome,
                     durable: None,
                 });
@@ -395,7 +430,7 @@ impl Engine {
         let outcome = record
             .cmd_id()
             .map(|cmd_id| match self.state.lookup(cmd_id) {
-                Lookup::Known(outcome) => outcome,
+                Lookup::Known { outcome, .. } => outcome,
                 _ => unreachable!("an applied record records its own outcome"),
             })
             .unwrap_or(Outcome::Funded { available_after: 0 });
