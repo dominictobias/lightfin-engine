@@ -12,6 +12,11 @@
 //!
 //! Every field is little-endian and decoded directly from a caller-owned
 //! buffer. Encoding and decoding do not allocate.
+//!
+//! The fixed-layout approach follows the same low-latency design principles
+//! as [FIX Simple Binary Encoding](https://fixprotocol.io/fix-simple-binary-encoding/),
+//! while keeping Lightfin's trusted internal protocol limited to its exact
+//! command and event vocabulary.
 
 use core::fmt;
 

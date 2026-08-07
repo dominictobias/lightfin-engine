@@ -114,6 +114,10 @@ cargo bench -p wal --bench group_commit
 
 On an Apple-silicon laptop, release build, real WAL on a temp directory:
 
+The protocol rows measure Lightfin's fixed 64-byte binary place-command
+codec, whose design follows [FIX Simple Binary Encoding](https://fixprotocol.io/fix-simple-binary-encoding/)
+principles without carrying the full FIX message vocabulary.
+
 | Path | Cost | Throughput |
 | --- | --- | --- |
 | Protocol encode 64-byte place command | ~2.8 ns | ~354 M/s |

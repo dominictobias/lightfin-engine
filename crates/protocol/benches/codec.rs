@@ -4,6 +4,10 @@ use lightfin_protocol::{
     encode_request,
 };
 
+// Benchmarks Lightfin's fixed binary codec. Its layout follows the same
+// low-latency principles as FIX SBE:
+// https://fixprotocol.io/fix-simple-binary-encoding/
+
 fn place() -> Frame<Request> {
     Frame {
         client_id: 7,
