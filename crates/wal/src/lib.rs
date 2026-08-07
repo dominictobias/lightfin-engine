@@ -29,8 +29,8 @@ pub use recovery::{
     replay_after, write_leader_term, write_snapshot,
 };
 pub use writer::{
-    DEFAULT_QUEUE_CAPACITY, DurabilityFuture, FSYNC_LATENCY_BUCKETS_MICROS, FsyncLatencySnapshot,
-    RecyclableDurabilityFuture, Wal, WalConfig,
+    DEFAULT_QUEUE_CAPACITY, DurabilityFuture, DurableWatermark, FSYNC_LATENCY_BUCKETS_MICROS,
+    FsyncLatencySnapshot, RecyclableDurabilityFuture, Wal, WalConfig,
 };
 
 #[cfg(test)]
@@ -174,6 +174,10 @@ mod tests {
         .unwrap();
 
         wal.append_durable(b"first".to_vec()).await.unwrap();
+        let watermark = wal.watermark();
+        assert!(watermark.reached(1));
+        assert!(!watermark.reached(2));
+        assert!(!watermark.failed());
         std::fs::remove_dir_all(dir.path()).unwrap();
 
         let (_, durable) = wal.append(b"second".to_vec()).unwrap();
@@ -186,6 +190,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(wal.write_failures(), 1);
+        assert!(watermark.failed());
+        assert!(!watermark.reached(2));
         assert!(matches!(
             wal.append(b"after-failure".to_vec()),
             Err(WalError::Closed)

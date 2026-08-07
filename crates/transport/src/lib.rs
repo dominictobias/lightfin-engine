@@ -356,7 +356,11 @@ impl UdpServer {
         let wire::Response::Committed { wal_sequence, .. } = frame.message else {
             return self.send_immediate(destination, frame);
         };
-        if wal_sequence <= self.engine.durable_sequence() {
+        // The immediate path also requires an empty pending queue: a
+        // non-empty queue holds earlier records that have not been published
+        // yet, and publishing this one first would put the market and private
+        // feeds out of WAL order with no packet gap for consumers to detect.
+        if self.pending.is_empty() && wal_sequence <= self.engine.durable_sequence() {
             self.publish_record(wal_sequence, record.as_ref());
             return self.send_immediate(destination, frame);
         }
@@ -388,7 +392,13 @@ impl UdpServer {
         let ready = self
             .pending
             .partition_point(|pending| pending.wal_sequence <= durable);
-        for pending in self.pending.drain(..ready) {
+        // Entries are removed only after being processed. Returning mid-drain
+        // would silently discard the rest of the drained range, and with it
+        // the feed publication of records that would then never be published.
+        let mut result = Ok(());
+        let mut processed = 0;
+        while processed < ready {
+            let pending = &self.pending[processed];
             if let Some(record) = pending.record.as_ref() {
                 if let Some(publisher) = &mut self.market_data {
                     let _ = publisher.publish_record(pending.wal_sequence, record);
@@ -397,18 +407,25 @@ impl UdpServer {
                     let _ = publisher.publish_record(pending.wal_sequence, record);
                 }
             }
-            match self
+            let sent = self
                 .socket
-                .send_to(&pending.bytes[..pending.len], pending.destination)
-            {
+                .send_to(&pending.bytes[..pending.len], pending.destination);
+            processed += 1;
+            match sent {
                 Ok(_) => self.counters.responses_sent += 1,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     self.counters.responses_dropped += 1;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    // The outcome stays recoverable through a client retry.
+                    self.counters.responses_dropped += 1;
+                    result = Err(error.into());
+                    break;
+                }
             }
         }
-        Ok(())
+        self.pending.drain(..processed);
+        result
     }
 
     fn publish_record(&mut self, wal_sequence: u64, record: Option<&engine::record::Record>) {

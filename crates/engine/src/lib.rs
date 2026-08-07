@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use ahash::AHashMap;
 use matching::{Fill, IncomingOrder, MatchError, OrderKind, OrderSide};
-use wal::{DurabilityFuture, Wal, WalConfig};
+use wal::{DurabilityFuture, DurableWatermark, Wal, WalConfig};
 
 pub use accounting::{
     AccountId, Amount, AssetId, AssetSummary, AssetTotals, Balance, ClientId, CommandId, CoreError,
@@ -109,17 +109,31 @@ pub struct Funding {
 
 /// A committed command, with the durability handle its acknowledgement owes.
 ///
-/// The engine's in-memory state is updated before `durable` resolves, so that
-/// the next command plans against it. **A client must not be told the command
-/// succeeded until `durable` has resolved** - use [`Commit::confirm`] or
+/// The engine's in-memory state is updated before the record is durable, so
+/// that the next command plans against it. **A client must not be told the
+/// command succeeded until durability resolves** - use [`Commit::confirm`] or
 /// [`Engine::submit_durable`] unless you are deliberately batching
-/// acknowledgements.
+/// acknowledgements against [`Engine::durable_sequence`].
 #[derive(Debug)]
 pub struct Commit {
     pub sequence: u64,
     pub outcome: Outcome,
-    durable: Option<DurabilityFuture>,
+    durability: Durability,
     record: Option<Record>,
+}
+
+/// How a commit's durability is observed. A fresh append owns its own
+/// [`DurabilityFuture`]; a deduplicated retry replays a record whose future
+/// is gone, so it watches the writer's watermark instead - its outcome is
+/// exactly as durable as the original record it replays.
+#[derive(Debug)]
+enum Durability {
+    /// Already fsynced when the commit was created.
+    Reached,
+    /// A fresh append awaiting its group commit.
+    Awaiting(DurabilityFuture),
+    /// A deduplicated retry of a record still queued for fsync.
+    Watermark(DurableWatermark, u64),
 }
 
 impl Commit {
@@ -132,8 +146,19 @@ impl Commit {
 
     /// Waits for this command's record to be fsynced.
     pub async fn confirm(self) -> Result<Outcome, EngineError> {
-        if let Some(durable) = self.durable {
-            durable.await.map_err(|_| wal::WalError::Closed)?;
+        match self.durability {
+            Durability::Reached => {}
+            Durability::Awaiting(durable) => {
+                durable.await.map_err(|_| wal::WalError::Closed)?;
+            }
+            Durability::Watermark(watermark, sequence) => {
+                while !watermark.reached(sequence) {
+                    if watermark.failed() {
+                        return Err(wal::WalError::Closed.into());
+                    }
+                    tokio::time::sleep(Duration::from_micros(200)).await;
+                }
+            }
         }
         Ok(self.outcome)
     }
@@ -475,10 +500,17 @@ impl Engine {
                 outcome,
                 wal_sequence,
             } => {
+                // The original record may still be queued behind group
+                // commit; a retry must not confirm before it does.
+                let durability = if self.wal.durable_sequence() >= wal_sequence {
+                    Durability::Reached
+                } else {
+                    Durability::Watermark(self.wal.watermark(), wal_sequence)
+                };
                 return Ok(Commit {
                     sequence: wal_sequence,
                     outcome,
-                    durable: None,
+                    durability,
                     record: None,
                 });
             }
@@ -527,7 +559,7 @@ impl Engine {
         Ok(Commit {
             sequence,
             outcome,
-            durable: Some(durable),
+            durability: Durability::Awaiting(durable),
             record: Some(record),
         })
     }

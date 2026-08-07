@@ -8,9 +8,10 @@
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 
+use engine::Amount;
 use engine::matching::OrderSide;
 use engine::record::{PlacedRecord, Record};
-use engine::{Amount, SCALE};
+use engine::state::quote_amount;
 use lightfin_protocol::{
     self as wire, AccountEvent, FundingDirection, LiquidityRole, PrivateEventFrame,
 };
@@ -282,10 +283,6 @@ fn settlement(
             quote,
         ),
     }
-}
-
-fn quote_amount(price: u64, quantity: u64) -> Amount {
-    Amount::from(price) * Amount::from(quantity) / Amount::from(SCALE)
 }
 
 fn opposite(side: OrderSide) -> OrderSide {

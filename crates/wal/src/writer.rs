@@ -57,6 +57,31 @@ pub struct WalConfig {
 /// Default for [`WalConfig::queue_capacity`].
 pub const DEFAULT_QUEUE_CAPACITY: usize = 8192;
 
+/// Read-only handle to the writer's durable watermark.
+///
+/// This exists for callers that need to wait on the durability of an entry
+/// whose [`DurabilityFuture`] they no longer hold - a deduplicated command
+/// retry replaying a recorded outcome must still not be acknowledged before
+/// the original record's fsync completes.
+#[derive(Debug, Clone)]
+pub struct DurableWatermark {
+    durable_sequence: Arc<AtomicU64>,
+    write_failures: Arc<AtomicU64>,
+}
+
+impl DurableWatermark {
+    /// True once every entry up to and including `sequence` has been fsynced.
+    pub fn reached(&self, sequence: u64) -> bool {
+        self.durable_sequence.load(Ordering::Acquire) >= sequence
+    }
+
+    /// True once the background writer has failed: entries that were not yet
+    /// durable will never become durable.
+    pub fn failed(&self) -> bool {
+        self.write_failures.load(Ordering::Relaxed) != 0
+    }
+}
+
 /// Upper bounds for the fixed WAL fsync-latency histogram, in
 /// microseconds. The writer records one non-cumulative bucket per flush;
 /// monitoring surfaces turn these into cumulative Prometheus buckets.
@@ -378,6 +403,15 @@ impl Wal {
     /// durable head with its standby's latest durable acknowledgement.
     pub fn durable_sequence(&self) -> u64 {
         self.durable_sequence.load(Ordering::Acquire)
+    }
+
+    /// A cloneable, read-only view of the durable watermark that outlives any
+    /// single append's [`DurabilityFuture`].
+    pub fn watermark(&self) -> DurableWatermark {
+        DurableWatermark {
+            durable_sequence: self.durable_sequence.clone(),
+            write_failures: self.write_failures.clone(),
+        }
     }
 
     /// Number of appends rejected so far because the flusher's queue was
