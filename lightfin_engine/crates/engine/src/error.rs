@@ -98,6 +98,9 @@ pub enum EngineError {
 /// Why the engine cannot currently serve a durable point-in-time read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ReadError {
+    #[error("unknown market {0}")]
+    UnknownMarket(MarketId),
+
     #[error("engine is poisoned at WAL sequence {sequence}")]
     Poisoned { sequence: u64 },
 

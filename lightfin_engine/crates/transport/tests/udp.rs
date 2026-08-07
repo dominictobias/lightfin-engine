@@ -53,6 +53,69 @@ fn server(dir: &std::path::Path) -> UdpServer {
     .unwrap()
 }
 
+#[tokio::test]
+async fn checkpointing_through_the_server_preserves_pending_durable_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = engine_config(dir.path());
+    config.wal.flush_interval = Duration::from_secs(60);
+    let mut server = UdpServer::bind(
+        "127.0.0.1:0",
+        Engine::open(config).unwrap(),
+        UdpServerConfig {
+            pending_capacity: 64,
+            receive_batch: 64,
+        },
+    )
+    .unwrap();
+    let client = client();
+    let mut bytes = [0; lightfin_protocol::MAX_DATAGRAM_LEN];
+    let request = deposit(1, u128::from(engine::SCALE));
+    let len = encode_request(&request, &mut bytes).unwrap();
+    client
+        .send_to(&bytes[..len], server.local_addr().unwrap())
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let polled = loop {
+        let polled = server.poll(1_700_000_000_000).unwrap();
+        if polled.received != 0 {
+            break polled;
+        }
+        assert!(Instant::now() < deadline, "server did not receive command");
+        std::thread::yield_now();
+    };
+    assert_eq!(polled.received, 1);
+    assert_eq!(polled.pending, 1);
+
+    let checkpoint_sequence = server.checkpoint().await.unwrap();
+    assert_eq!(checkpoint_sequence, server.engine().applied_through());
+    assert_eq!(checkpoint_sequence, server.engine().durable_sequence());
+
+    let polled = server.poll(1_700_000_000_000).unwrap();
+    assert_eq!(polled.sent, 1);
+    assert_eq!(polled.pending, 0);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let len = loop {
+        match client.recv_from(&mut bytes) {
+            Ok((len, _)) => break len,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("receive failed: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "client did not receive committed response"
+        );
+        std::thread::yield_now();
+    };
+    assert!(matches!(
+        decode_response(&bytes[..len]).unwrap().message,
+        Response::Committed {
+            wal_sequence,
+            outcome: Outcome::Funded { .. },
+        } if wal_sequence == checkpoint_sequence
+    ));
+}
+
 fn client() -> UdpSocket {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket.set_nonblocking(true).unwrap();

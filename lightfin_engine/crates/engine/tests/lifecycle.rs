@@ -5,8 +5,8 @@ mod common;
 
 use common::*;
 use engine::{
-    Amount, AssetId, Command, Disposition, EngineError, MarketId, Outcome, Rejection, Side,
-    TimeInForce, VenueConfig,
+    Amount, AssetId, Command, Disposition, EngineError, MarketId, MarketSnapshotOrder, Outcome,
+    ReadError, Rejection, Side, TimeInForce, VenueConfig,
 };
 
 /// Deposits enough for a 2 BTC @ 100 trade on both sides.
@@ -585,6 +585,81 @@ async fn a_snapshot_replaces_the_log_without_changing_state() {
     // The resting maker's FIFO position survived the snapshot.
     assert_eq!(engine.open_order(order(1, 1)).unwrap().quantity, qty(1));
     assert!(engine.state().ledger.funding_invariant_holds());
+}
+
+#[tokio::test]
+async fn a_public_market_snapshot_is_durable_and_price_time_ordered() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = funded(dir.path()).await;
+
+    for (command_id, order_id, side, order_price, quantity) in [
+        (cmd(1, 1), order(1, 1), Side::Sell, price(102), qty(1)),
+        (cmd(1, 2), order(1, 2), Side::Sell, price(101), qty(2)),
+        (cmd(1, 3), order(1, 3), Side::Sell, price(101), qty(3)),
+        (cmd(2, 1), order(2, 1), Side::Buy, price(98), qty(1)),
+        (cmd(2, 2), order(2, 2), Side::Buy, price(99), qty(2)),
+        (cmd(2, 3), order(2, 3), Side::Buy, price(99), qty(3)),
+    ] {
+        engine
+            .submit_durable(limit(
+                command_id,
+                order_id,
+                if side == Side::Buy { BUYER } else { SELLER },
+                side,
+                order_price,
+                quantity,
+            ))
+            .await
+            .unwrap();
+    }
+
+    let snapshot = engine.market_snapshot(MARKET).unwrap();
+    assert_eq!(snapshot.wal_sequence, engine.applied_through());
+    assert_eq!(snapshot.market_id, MARKET);
+    assert_eq!(
+        snapshot.bids,
+        vec![
+            MarketSnapshotOrder {
+                order_id: order(2, 2),
+                price: price(99),
+                quantity: qty(2),
+            },
+            MarketSnapshotOrder {
+                order_id: order(2, 3),
+                price: price(99),
+                quantity: qty(3),
+            },
+            MarketSnapshotOrder {
+                order_id: order(2, 1),
+                price: price(98),
+                quantity: qty(1),
+            },
+        ]
+    );
+    assert_eq!(
+        snapshot.asks,
+        vec![
+            MarketSnapshotOrder {
+                order_id: order(1, 2),
+                price: price(101),
+                quantity: qty(2),
+            },
+            MarketSnapshotOrder {
+                order_id: order(1, 3),
+                price: price(101),
+                quantity: qty(3),
+            },
+            MarketSnapshotOrder {
+                order_id: order(1, 1),
+                price: price(102),
+                quantity: qty(1),
+            },
+        ]
+    );
+    assert_eq!(
+        engine.market_snapshot(MarketId(999)).unwrap_err(),
+        ReadError::UnknownMarket(MarketId(999))
+    );
 }
 
 #[tokio::test]

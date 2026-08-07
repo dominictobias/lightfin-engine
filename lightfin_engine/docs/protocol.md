@@ -75,6 +75,13 @@ contains account ids, balances, holds, or private rejection details. UDP
 multicast remains best effort; consumers recover through a separately served
 snapshot and WAL-derived replay stream.
 
+`Engine::market_snapshot(market_id)` supplies that bootstrap snapshot at an
+exact durable WAL sequence. It contains public order ids, prices, and
+remaining quantities, with bids and asks in price/time priority and no account
+or reservation data. Resume public replay with
+`RecoveryCursor::after_record(sequence)`. The embedding venue chooses the
+reliable snapshot and replay transport, such as HTTP or gRPC.
+
 ## Private account state plane
 
 The private feed is the durable source for a venue-owned balance and execution
@@ -120,6 +127,11 @@ socket. The embedding process repeatedly calls `poll(now_millis)` on its
 chosen pinned thread and decides whether to busy-spin, yield, or park when no
 work arrives. A poll drains a bounded receive batch and then releases every
 response whose WAL sequence has become durable.
+
+Long-running processes call `UdpServer::checkpoint` to snapshot the engine and
+compact covered WAL segments without bypassing the server's command and event
+ordering. Any acknowledgements or events made durable by that call remain
+queued until the next `poll`.
 
 The pending-response arena is allocated at startup and bounded. When it is
 full, new commands are not applied and receive `EngineUnavailable`; clients

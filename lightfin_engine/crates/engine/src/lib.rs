@@ -32,6 +32,7 @@ pub mod matching;
 pub mod record;
 pub mod state;
 
+use std::cmp::Reverse;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -263,6 +264,30 @@ pub struct AccountSnapshot {
     pub open_orders: Vec<AccountOpenOrder>,
 }
 
+/// One public resting order in a durable market snapshot.
+///
+/// Account and reservation data are deliberately absent. Position in the
+/// containing side array carries the order's price/time priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarketSnapshotOrder {
+    pub order_id: OrderId,
+    pub price: Price,
+    pub quantity: Quantity,
+}
+
+/// A complete public L3 book at an exact durable WAL position.
+///
+/// Bids are ordered highest price first and asks lowest price first. Orders
+/// at the same price retain FIFO priority. Replay public events strictly
+/// after `wal_sequence` to advance this snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarketSnapshot {
+    pub wal_sequence: u64,
+    pub market_id: MarketId,
+    pub bids: Vec<MarketSnapshotOrder>,
+    pub asks: Vec<MarketSnapshotOrder>,
+}
+
 impl Engine {
     /// Opens (or creates) an engine over `config.dir`, recovering any durable
     /// state it finds.
@@ -416,6 +441,48 @@ impl Engine {
             account,
             balances,
             open_orders,
+        })
+    }
+
+    /// Builds a deterministic public order-book snapshot without exposing
+    /// account ownership or collateral. This is a cold bootstrap/gap-repair
+    /// path and deliberately allocates.
+    pub fn market_snapshot(&self, market_id: MarketId) -> Result<MarketSnapshot, ReadError> {
+        if self.venue.market(market_id).is_none() {
+            return Err(ReadError::UnknownMarket(market_id));
+        }
+        let wal_sequence = self.durable_read_sequence()?;
+        let mut bids: Vec<&OpenOrder> = Vec::new();
+        let mut asks: Vec<&OpenOrder> = Vec::new();
+        for order in self
+            .state
+            .open_orders()
+            .filter(|order| order.market_id == market_id)
+        {
+            match order.side {
+                OrderSide::Buy => bids.push(order),
+                OrderSide::Sell => asks.push(order),
+            }
+        }
+        bids.sort_unstable_by_key(|order| {
+            (
+                Reverse(order.price),
+                order.priority_sequence,
+                order.order_id,
+            )
+        });
+        asks.sort_unstable_by_key(|order| (order.price, order.priority_sequence, order.order_id));
+
+        let public_order = |order: &OpenOrder| MarketSnapshotOrder {
+            order_id: order.order_id,
+            price: order.price,
+            quantity: order.quantity,
+        };
+        Ok(MarketSnapshot {
+            wal_sequence,
+            market_id,
+            bids: bids.into_iter().map(public_order).collect(),
+            asks: asks.into_iter().map(public_order).collect(),
         })
     }
 

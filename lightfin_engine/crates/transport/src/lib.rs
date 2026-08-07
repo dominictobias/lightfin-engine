@@ -155,6 +155,17 @@ impl UdpServer {
         &self.engine
     }
 
+    /// Waits for all submitted commands to become durable, snapshots the
+    /// engine at that boundary, and reclaims covered WAL segments.
+    ///
+    /// Pending acknowledgements and feed events remain queued and are sent
+    /// by the next [`Self::poll`]. Keeping mutation behind this method avoids
+    /// letting an embedding process submit commands around the transport's
+    /// durability and publication ordering.
+    pub async fn checkpoint(&mut self) -> Result<u64, EngineError> {
+        self.engine.checkpoint().await
+    }
+
     pub fn counters(&self) -> TransportCounters {
         self.counters
     }

@@ -492,6 +492,7 @@ dependencies = [
  "lightfin-protocol",
  "tempfile",
  "thiserror",
+ "tokio",
  "wal",
 ]
 

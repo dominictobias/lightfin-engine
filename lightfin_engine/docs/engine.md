@@ -91,6 +91,31 @@ a self-trade-prevented cancellation.
 Recovery is one ordered replay pass through the same apply function used by
 the live engine.
 
+## Network integration and projections
+
+`lightfin-transport::UdpServer` implements the trusted, sequenced UDP command
+plane. It owns the engine so commands cannot bypass durable acknowledgement or
+event-publication ordering. The embedding process owns the polling thread,
+CPU-affinity and idle policy, socket configuration, shutdown, and any public
+REST/WebSocket/FIX API.
+
+Committed records produce sequenced public market-data and private account
+events only after their WAL sequence is durable. Both live publication and
+cold replay use the same record visitors. UDP consumers detect packet gaps
+and obtain replay over a venue-supplied reliable connection.
+
+Public recovery starts from `Engine::market_snapshot(market_id)`, a complete
+L3 book tagged with its durable WAL sequence, then resumes
+`replay_public_events` after that record. The snapshot contains only public
+order ids, prices, and remaining quantities; bids and asks are in exact
+price/time priority. Private recovery similarly starts from
+`Engine::account_snapshot(account)` and resumes `replay_private_events`.
+
+The server exposes `UdpServer::checkpoint` so a long-running embedding process
+can establish a durable snapshot boundary and compact covered WAL segments
+without taking mutable ownership of the engine. A checkpoint does not publish
+or send pending durable output; the next `poll` preserves normal WAL order.
+
 ## Durable state identity
 
 The WAL directory is bound to a BLAKE3 fingerprint of a schema tag, the
@@ -135,4 +160,5 @@ Both are checked in tests after every operation and at every crash boundary:
 - Amend / cancel-replace.
 - Auction uncrossing.
 - Replication to a warm standby.
-- Any network transport.
+- A public REST/WebSocket/FIX API or a reliable replay/snapshot server; these
+  belong to the venue-facing process.
