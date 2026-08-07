@@ -117,10 +117,10 @@ On an Apple-silicon laptop, release build, real WAL on a temp directory:
 | --- | --- | --- |
 | `matching` add resting limit (no I/O) | ~21 ns | ~46 M/s |
 | `matching` add then fully take (no I/O) | ~48 ns / 2 ops | ~41 M/s |
-| `engine` place resting limit (full durable path) | ~417 ns | ~2.4 M/s |
-| `engine` rest then fully fill (full durable path) | ~854 ns / 2 cmds | ~2.3 M/s |
+| `engine` place resting limit (full durable path) | ~366 ns | ~2.7 M/s |
+| `engine` rest then fully fill (full durable path) | ~706 ns / 2 cmds | ~2.8 M/s |
 
-The matching core is roughly 2% of the engine's per-command cost. The rest is
+The matching core is roughly 6% of the engine's per-command cost. The rest is
 record encoding, the WAL queue, the ledger, and backpressure from group
 commit's `fsync`. Durability is not awaited per command - group commit batches
 it, and a caller awaits its own record before acking a client - so these are
