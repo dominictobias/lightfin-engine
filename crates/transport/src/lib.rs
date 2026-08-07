@@ -176,9 +176,20 @@ impl UdpServer {
                         self.counters.oversized_datagrams += 1;
                         continue;
                     }
-                    let mut datagram = [0; wire::MAX_COMMAND_DATAGRAM_LEN];
-                    datagram[..len].copy_from_slice(&self.receive_buffer[..len]);
-                    self.handle_datagram(&datagram[..len], source, now_millis)?;
+                    // Decoding to an owned frame here ends the receive
+                    // buffer's borrow, so dispatch needs no datagram copy.
+                    let frame = match wire::decode_request(&self.receive_buffer[..len]) {
+                        Ok(frame) => frame,
+                        Err(_) => {
+                            // Without a valid header there is no trustworthy
+                            // destination identity or request sequence to
+                            // echo. The client times out and retransmits;
+                            // malformed input never reaches the engine.
+                            self.counters.malformed_datagrams += 1;
+                            continue;
+                        }
+                    };
+                    self.handle_frame(frame, source, now_millis)?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error.into()),
@@ -192,23 +203,12 @@ impl UdpServer {
         })
     }
 
-    fn handle_datagram(
+    fn handle_frame(
         &mut self,
-        datagram: &[u8],
+        frame: wire::Frame<wire::Request>,
         source: SocketAddr,
         now_millis: u64,
     ) -> Result<(), TransportError> {
-        let frame = match wire::decode_request(datagram) {
-            Ok(frame) => frame,
-            Err(_) => {
-                // Without a valid header there is no trustworthy destination
-                // identity or request sequence to echo. The client times out
-                // and retransmits; malformed input never reaches the engine.
-                self.counters.malformed_datagrams += 1;
-                return Ok(());
-            }
-        };
-
         if matches!(frame.message, wire::Request::Health) {
             let health = self.engine.health();
             return self.send_immediate(
