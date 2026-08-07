@@ -1,0 +1,7 @@
+[package]
+name = "lightfin-protocol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+
