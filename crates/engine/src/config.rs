@@ -9,7 +9,7 @@
 use std::fmt;
 use std::path::Path;
 
-use accounting_core::{AssetId, MarketId};
+use crate::accounting::{AssetId, MarketId, SCALE};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
@@ -134,12 +134,11 @@ impl VenueConfig {
             // maker reservations and a sub-unit maker remainder can wedge its
             // price level (every crossing taker computes a zero-value fill).
             let quote_unit = u128::from(market.tick_size) * u128::from(market.lot_size);
-            if quote_unit % u128::from(accounting_core::SCALE) != 0 {
+            if quote_unit % u128::from(SCALE) != 0 {
                 return Err(ConfigError::InvalidMarket(format!(
                     "{}: tick_size * lot_size ({quote_unit}) must be a multiple of the fixed-point \
                      scale {}, so every fill settles to an exact, non-zero quote amount",
-                    market.symbol,
-                    accounting_core::SCALE
+                    market.symbol, SCALE
                 )));
             }
             if !market.min_order_size.is_multiple_of(market.lot_size) {
@@ -214,7 +213,7 @@ pub fn parse_scaled(value: &str) -> Result<u64, String> {
     };
     let factor = 10_u64.pow(8 - fraction_len as u32);
     whole
-        .checked_mul(accounting_core::SCALE)
+        .checked_mul(SCALE)
         .and_then(|v| v.checked_add(fraction * factor))
         .ok_or_else(|| format!("scaled decimal {value:?} overflows u64"))
 }

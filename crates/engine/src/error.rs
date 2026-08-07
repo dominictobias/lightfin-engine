@@ -1,4 +1,4 @@
-use accounting_core::{CommandId, MarketId};
+use crate::accounting::{CommandId, MarketId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

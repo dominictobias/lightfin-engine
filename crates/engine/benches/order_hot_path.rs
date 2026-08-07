@@ -16,12 +16,11 @@
 
 use std::time::Duration;
 
-use accounting_core::{AccountId, AssetId, ClientId, CommandId, MarketId, OrderId, SCALE};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use engine::{
-    Command, Engine, EngineConfig, Funding, OrderType, PlaceOrder, Side, TimeInForce, WalTuning,
+    AccountId, AssetId, ClientId, Command, CommandId, Engine, EngineConfig, Funding, MarketId,
+    OrderId, OrderType, PlaceOrder, SCALE, Side, TimeInForce, VenueConfig, WalTuning,
 };
-use venue_config::VenueConfig;
 
 const BTC: AssetId = AssetId(1);
 const USD: AssetId = AssetId(2);

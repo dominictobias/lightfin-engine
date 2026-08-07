@@ -3,16 +3,6 @@
 version = 4
 
 [[package]]
-name = "accounting-core"
-version = "0.1.0"
-dependencies = [
- "ahash",
- "postcard",
- "serde",
- "thiserror",
-]
-
-[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -311,18 +301,16 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 name = "engine"
 version = "0.1.0"
 dependencies = [
- "accounting-core",
  "ahash",
  "blake3",
  "criterion",
- "matching",
  "postcard",
  "serde",
  "tempfile",
  "thiserror",
  "tokio",
+ "toml",
  "tracing",
- "venue-config",
  "wal",
 ]
 
@@ -517,16 +505,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
 dependencies = [
  "regex-automata",
-]
-
-[[package]]
-name = "matching"
-version = "0.1.0"
-dependencies = [
- "accounting-core",
- "ahash",
- "criterion",
- "serde",
 ]
 
 [[package]]
@@ -1041,17 +1019,6 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "venue-config"
-version = "0.1.0"
-dependencies = [
- "accounting-core",
- "serde",
- "tempfile",
- "thiserror",
- "toml",
-]
 
 [[package]]
 name = "version_check"

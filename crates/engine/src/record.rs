@@ -13,10 +13,10 @@
 //! own recovery path. Here a trade is one boundary: it either survived or it
 //! did not.
 
-use accounting_core::{
+use crate::accounting::{
     AccountId, Amount, AssetId, CommandId, MarketId, OrderId, Price, Quantity, ReservationId,
 };
-use matching::OrderSide;
+use crate::matching::OrderSide;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, Rejection};

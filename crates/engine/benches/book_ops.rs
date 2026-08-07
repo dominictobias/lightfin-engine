@@ -4,9 +4,11 @@
 //! this costs is the floor a single-writer design can ever reach, because
 //! determinism means exactly one thread does it.
 
-use accounting_core::{AccountId, OrderId, SCALE};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use matching::{Fill, IncomingOrder, MatchingConfig, OrderBook, OrderKind, OrderSide, TimeInForce};
+use engine::matching::{
+    Fill, IncomingOrder, MatchingConfig, OrderBook, OrderKind, OrderSide, TimeInForce,
+};
+use engine::{AccountId, OrderId, SCALE};
 
 fn book() -> OrderBook {
     OrderBook::new(MatchingConfig {

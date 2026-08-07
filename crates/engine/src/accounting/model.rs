@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AccountId, Amount, AssetId};
+use super::ids::{AccountId, Amount, AssetId};
 
 /// An account's holding of a single asset. `available` can be freely
 /// withdrawn or reserved; `reserved` is held against in-flight orders and

@@ -1,9 +1,9 @@
 //! Pure, IO-free accounting state machine for every account in the venue.
 //!
-//! This crate has no notion of network, disk, or partitioning - it only knows
+//! This module has no notion of network, disk, or partitioning - it only knows
 //! how to move value between balances and report what happened. Everything
-//! about durability (WAL), recovery, and matching lives in `engine`, which
-//! wraps this crate.
+//! about durability (WAL), recovery, and matching lives in the parent engine
+//! module.
 //!
 //! Because every method is a pure function of `(state, arguments) -> (state,
 //! Result<_, CoreError>)`, replaying the same durable records from the same

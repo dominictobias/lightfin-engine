@@ -55,14 +55,10 @@ place a retry can actually enter the system.
 - `crates/wal` - append-only, group-commit write-ahead log with
   snapshot/replay recovery. Carried over unchanged; it was already
   single-shard and standalone.
-- `crates/accounting-core` - IO-free balance state machine (deposit,
-  withdraw, reserve, release, capture-and-credit). No sharding, no producer
-  epochs, no idempotency cache.
-- `crates/matching` - allocation-free deterministic price/time-priority
-  matching. Limit and market orders, GTC/IOC/FOK, post-only, self-trade
-  prevention.
-- `crates/venue-config` - venue TOML: markets and their exact parameters.
-- `crates/engine` - the fused engine: books, ledger, WAL, recovery, snapshots.
+- `crates/engine` - the fused venue domain: configuration, shared types,
+  allocation-free price/time-priority matching, accounting, durable records,
+  recovery, and snapshots. Matching and accounting remain isolated internal
+  modules behind the engine's single transition boundary.
 - `config/venue.example.toml` - example venue configuration.
 
 ## Order types
@@ -105,7 +101,7 @@ Benchmarks:
 
 ```sh
 cargo bench -p engine --bench order_hot_path
-cargo bench -p matching --bench book_ops
+cargo bench -p engine --bench book_ops
 cargo bench -p wal --bench group_commit
 ```
 

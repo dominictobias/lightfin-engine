@@ -8,14 +8,14 @@
 
 use std::collections::VecDeque;
 
-use accounting_core::{
+use crate::accounting::{
     AccountId, Amount, AssetId, ClientId, CommandId, Ledger, MarketId, OrderId, Price, Quantity,
     ReservationId, SCALE,
 };
+use crate::config::VenueConfig;
+use crate::matching::{MatchingConfig, OrderBook, OrderSide};
 use ahash::{AHashMap, AHashSet};
-use matching::{MatchingConfig, OrderBook, OrderSide};
 use serde::{Deserialize, Serialize};
-use venue_config::VenueConfig;
 
 use crate::error::Rejection;
 use crate::record::{Disposition, PlacedRecord, Record};

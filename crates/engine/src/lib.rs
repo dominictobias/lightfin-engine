@@ -46,22 +46,26 @@
 //! day orders can have its clients cancel at the close, and a venue that
 //! wants stops can trigger them from a gateway watching the trade feed.
 
+mod accounting;
+mod config;
 pub mod error;
+pub mod matching;
 pub mod record;
 pub mod state;
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use accounting_core::{
-    AccountId, Amount, AssetId, Balance, CommandId, MarketId, OrderId, Price, Quantity,
-    ReservationId,
-};
 use ahash::AHashMap;
 use matching::{Fill, IncomingOrder, MatchError, OrderKind, OrderSide};
-use venue_config::{Market, VenueConfig};
 use wal::{DurabilityFuture, Wal, WalConfig};
 
+pub use accounting::{
+    AccountId, Amount, AssetId, AssetSummary, AssetTotals, Balance, ClientId, CommandId, CoreError,
+    FundingTotals, Ledger, LevelQuantity, MarketId, OrderId, Price, Quantity, Reservation,
+    ReservationId, SCALE,
+};
+pub use config::{ConfigError, Market, VenueConfig, parse_scaled};
 pub use error::{EngineError, Rejection};
 pub use matching::OrderSide as Side;
 pub use record::{Disposition, OrderType, Record, TimeInForce};
@@ -734,6 +738,5 @@ fn hex(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Re-exported so callers can name a hold without depending on
-/// `accounting-core` directly.
+/// A stable identifier for a balance hold.
 pub type Hold = ReservationId;

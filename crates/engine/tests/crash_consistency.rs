@@ -13,9 +13,8 @@ mod common;
 use std::path::Path;
 use std::time::Duration;
 
-use accounting_core::Balance;
 use common::*;
-use engine::{Command, Engine, Side};
+use engine::{Balance, Command, Engine, SCALE, Side};
 
 /// What a client can actually observe. Raw snapshot bytes are not canonical
 /// (the state's `AHashMap`s seed their iteration order per process), so
@@ -68,10 +67,7 @@ fn assert_every_hold_is_backed(engine: &Engine) {
             .unwrap_or_else(|| panic!("open order {} has no hold", open.order_id));
         let expected = match open.side {
             Side::Sell => u128::from(open.quantity),
-            Side::Buy => {
-                u128::from(open.price) * u128::from(open.quantity)
-                    / u128::from(accounting_core::SCALE)
-            }
+            Side::Buy => u128::from(open.price) * u128::from(open.quantity) / u128::from(SCALE),
         };
         assert_eq!(
             reservation.remaining, expected,

@@ -4,7 +4,10 @@
 mod common;
 
 use common::*;
-use engine::{Command, Disposition, EngineError, Outcome, Rejection, Side, TimeInForce};
+use engine::{
+    Amount, AssetId, Command, Disposition, EngineError, MarketId, Outcome, Rejection, Side,
+    TimeInForce, VenueConfig,
+};
 
 /// Deposits enough for a 2 BTC @ 100 trade on both sides.
 async fn funded(dir: &std::path::Path) -> engine::Engine {
@@ -604,10 +607,9 @@ async fn a_log_bound_to_another_market_configuration_fails_closed() {
 
     // Changing a market's tick size changes what every recorded price means.
     let mut config = config(dir.path());
-    config.venue = venue_config::VenueConfig::parse(
-        &VENUE_TOML.replace("tick_size = \"0.01\"", "tick_size = \"0.05\""),
-    )
-    .unwrap();
+    config.venue =
+        VenueConfig::parse(&VENUE_TOML.replace("tick_size = \"0.01\"", "tick_size = \"0.05\""))
+            .unwrap();
 
     match engine::Engine::open(config) {
         Err(EngineError::FingerprintMismatch { .. }) => {}
@@ -621,8 +623,8 @@ async fn an_open_order_id_cannot_be_reused_in_another_market() {
     // The book only detects duplicates within its own market; the engine must
     // refuse a reuse venue-wide, or the second order would overwrite the
     // first's open-order state and orphan its hold.
-    const ETH: accounting_core::AssetId = accounting_core::AssetId(3);
-    const ETH_MARKET: accounting_core::MarketId = accounting_core::MarketId(2);
+    const ETH: AssetId = AssetId(3);
+    const ETH_MARKET: MarketId = MarketId(2);
     let two_markets = format!(
         r#"{VENUE_TOML}
 [[market]]
@@ -642,7 +644,7 @@ max_price_levels = 16
 
     let dir = tempfile::tempdir().unwrap();
     let mut config = config(dir.path());
-    config.venue = venue_config::VenueConfig::parse(&two_markets).unwrap();
+    config.venue = VenueConfig::parse(&two_markets).unwrap();
     let mut engine = engine::Engine::open(config).unwrap();
     engine
         .submit_durable(deposit(cmd(0, 1), SELLER, BTC, qty(10)))
@@ -698,12 +700,7 @@ async fn a_deposit_overflowing_the_total_balance_is_rejected_without_poisoning()
     let dir = tempfile::tempdir().unwrap();
     let mut engine = open(dir.path());
     engine
-        .submit_durable(deposit(
-            cmd(0, 1),
-            SELLER,
-            BTC,
-            accounting_core::Amount::MAX,
-        ))
+        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, Amount::MAX))
         .await
         .unwrap();
     engine

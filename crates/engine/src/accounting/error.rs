@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::ids::{AccountId, Amount, AssetId, ReservationId};
+use super::ids::{AccountId, Amount, AssetId, ReservationId};
 
 /// Every way a ledger mutation can be refused.
 ///

@@ -6,11 +6,10 @@
 use std::path::Path;
 use std::time::Duration;
 
-use accounting_core::{AccountId, Amount, AssetId, ClientId, CommandId, MarketId, OrderId, SCALE};
 use engine::{
-    Command, Engine, EngineConfig, Funding, OrderType, PlaceOrder, Side, TimeInForce, WalTuning,
+    AccountId, Amount, AssetId, ClientId, Command, CommandId, Engine, EngineConfig, Funding,
+    MarketId, OrderId, OrderType, PlaceOrder, SCALE, Side, TimeInForce, VenueConfig, WalTuning,
 };
-use venue_config::VenueConfig;
 
 pub const BTC: AssetId = AssetId(1);
 pub const USD: AssetId = AssetId(2);
