@@ -1,9 +1,7 @@
 # Engine design
 
 This document fixes the implemented durability boundary for the
-single-instance engine. It is the counterpart to `lightfin_scaled`'s
-`docs/matching-engine.md` and `docs/sequencer-pipeline.md`, and it is
-deliberately much shorter than both - that is the point.
+single-instance engine.
 
 ## The state machine
 
@@ -44,13 +42,6 @@ The only durable boundary is the single record append. Therefore:
   to reclaim.
 - **After the append lands:** the entire transition exists, because apply is
   total with respect to a record the engine itself produced.
-
-Compare the sharded design, which had four boundaries per trade (allocation,
-match batch, settlement legs, completion marker) and a genuine intermediate
-state - "durable batch, no completion marker" - that required resending
-settlement legs on startup, with accounting-side idempotency to make the
-resend safe, and per-market quarantine for when a resent leg deterministically
-rejected.
 
 ### In-memory state advances before fsync
 
@@ -97,8 +88,8 @@ a self-trade-prevented cancellation.
 4. Replay every record after the snapshot through `apply`.
 5. Open the WAL writer and, on a fresh directory, write the binding record.
 
-There are no recovery *passes* beyond this. Nothing to resend, nothing to
-compensate, nothing to retire, no watermark to advance.
+Recovery is one ordered replay pass through the same apply function used by
+the live engine.
 
 ## Durable state identity
 
@@ -123,12 +114,9 @@ the window replays its outcome; a retry at or below the evicted floor returns
 `CommandExpired` rather than being re-run, because re-running it could
 double-apply.
 
-This replaces the sharded design's producer-epoch registration, per-shard
-acknowledgement watermarks, durable watermark journaling, and epoch
-retirement/tombstones. The reason the simpler scheme suffices is that a single
-instance has exactly one place a duplicate can enter - the client boundary -
-whereas the sharded design had to dedupe internally generated commands too,
-across a lossy link, from a producer that might have crashed.
+The engine has exactly one place a duplicate can enter: the client boundary.
+One `(client, sequence)` lookup therefore covers the complete command and all
+of its balance effects.
 
 ## Invariants worth asserting
 
@@ -140,8 +128,6 @@ Both are checked in tests after every operation and at every crash boundary:
 - **Hold backing.** The number of open holds equals the number of open
   orders, and each order's hold is exactly what its remaining quantity owes
   (base for a sell, `price * quantity / SCALE` for a buy).
-
-Neither was locally checkable in the sharded design.
 
 ## Not implemented
 

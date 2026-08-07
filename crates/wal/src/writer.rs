@@ -161,7 +161,7 @@ enum WriterMessage {
     },
 }
 
-/// A single-shard append-only log with batched (group-commit) durability.
+/// A single-writer append-only log with batched (group-commit) durability.
 pub struct Wal {
     tx: mpsc::SyncSender<WriterMessage>,
     queue_capacity: usize,

@@ -4,15 +4,6 @@ A single-instance trading engine. Every market's order book and every
 account's balance live in one process, behind one write-ahead log and one
 writer.
 
-This is a deliberate simplification of the horizontally-scaled design in
-`lightfin_scaled`, which split matching and accounting into separate processes
-communicating over UDP, with accounts sharded by hash across accounting
-instances. That split bought horizontal scale and fault isolation; it cost a
-large, subtle distributed state machine to keep a trade atomic across a
-network hop. Collapsing it into one process removes that machine entirely -
-not by weakening the guarantee, but by removing the failure mode it defended
-against.
-
 ## The core property
 
 **One command produces exactly one durable record, and that record describes
@@ -26,35 +17,14 @@ have to be proven equivalent. So after a crash there are exactly two possible
 states: the record reached the log and the entire transition is present, or it
 did not and none of it is.
 
-There is no third state, because there is no longer any moment where a trade
-is durable on one side of a network hop and not yet on the other.
-
-### What that replaced
-
-The sharded design needed all of the following to make a trade atomic across
-two processes:
-
-| Mechanism | Why it existed |
-| --- | --- |
-| Durable allocation record before any accounting RPC | So a lost reply could be re-driven against a known identity |
-| Match batch with per-fill settlement leg ids | So each cross-shard leg was idempotent and replayable |
-| Cross-shard capture/credit/release RPCs | Settlement itself, retried with backoff |
-| Settlement-complete marker | A client could not be told `confirmed` without it |
-| `recover_settlements` / `recover_compensations` | Resend unfinished legs; finish interrupted compensations |
-| Per-market quarantine | Survive a replayed leg that deterministically rejects |
-| Producer epochs + acknowledgement watermarks | Fence a crashed producer; bound the identity state |
-| Allocation janitor | Reclaim holds whose command died between reserve and record |
-
-None of it exists here. Four durable boundaries per trade became one, and the
-ledger's per-command idempotency cache, retry watermark, and epoch
-registration became a single bounded per-client dedupe window at the only
-place a retry can actually enter the system.
+There is no intermediate durable state: reservation, matching, settlement,
+collateral release, and any resting remainder are one transition. Client
+retries are handled by a bounded per-client dedupe window at command ingress.
 
 ## Layout
 
 - `crates/wal` - append-only, group-commit write-ahead log with
-  snapshot/replay recovery. Carried over unchanged; it was already
-  single-shard and standalone.
+  snapshot/replay recovery.
 - `crates/engine` - the fused venue domain: configuration, shared types,
   allocation-free price/time-priority matching, accounting, durable records,
   recovery, and snapshots. Matching and accounting remain isolated internal
@@ -191,20 +161,16 @@ snapshotting preserves state, and that appending the records which never made
 it converges on the exact uninterrupted terminal state. It also covers a
 physically torn final write and a full command replay after a crash.
 
-The value-conservation and hold-backing checks are worth calling out: in the
-sharded design neither could be evaluated locally. A hold lived on an
-accounting shard while the order owning it lived on a market-service, so "is
-this hold backed?" was a distributed question answerable only by the
-allocation janitor and producer retirement. Here both are exact assertions
-over one process's state, cheap enough to run after every single operation.
+Value conservation and hold backing are exact assertions over the engine's
+state, cheap enough for the crash-consistency suite to run after every single
+operation.
 
 ## Trade-offs taken
 
-- **No horizontal scale.** One process is the whole venue.
+- **Single instance.** One process is the whole venue.
 - **Blast radius.** A crash or a pathological book stalls every market and
-  account at once, not one shard's worth.
-- **No warm standby.** The sharded design shipped WAL to a standby;
-  replication is not carried over here.
+  account at once.
+- **No warm standby.** Replication is not implemented.
 - **No public network API.** The partner-facing REST/WebSocket/FIX gateway owns
   authentication, entitlement checks, and rate limits. It sends trusted,
   sequenced binary commands to Lightfin over the narrow protocol documented in

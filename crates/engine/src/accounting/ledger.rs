@@ -14,22 +14,11 @@ use super::model::{AssetSummary, AssetTotals, Balance, FundingTotals, Reservatio
 /// serializing this whole struct out as a snapshot (it derives
 /// `Serialize`/`Deserialize` for exactly that purpose).
 ///
-/// ## What is deliberately absent
-///
-/// The sharded design carried an idempotency cache (`cmd_id -> cached
-/// result`), a per-producer acknowledgement watermark, and producer epoch
-/// registration/retirement. All three existed for one reason: accounting was
-/// a *separate process* reached over a lossy network, so it had to recognise
-/// a retried command, bound the memory that recognition cost, and fence off a
-/// market-service that crashed mid-flight.
-///
 /// A single instance calls these methods inline, inside the same critical
 /// section that already appended one durable record covering the whole
-/// transition. There is no retry to recognise here, because there is no
-/// network hop to lose. Dedupe still exists - it has to, clients retry - but
-/// it belongs at the client boundary (`engine::CommandLog`), where one
-/// `(client, sequence)` check covers the entire command rather than each of
-/// its individual balance movements.
+/// transition. Dedupe belongs at the client boundary (`engine::CommandLog`),
+/// where one `(client, sequence)` check covers the entire command rather than
+/// each of its individual balance movements.
 ///
 /// The practical consequence is that every method below either succeeds or
 /// leaves the ledger byte-for-byte untouched. That is what lets the engine
@@ -121,11 +110,8 @@ impl Ledger {
     /// The venue-wide conservation check: for every asset, net external
     /// funding must exactly equal current holdings.
     ///
-    /// In the sharded design this could only be evaluated by collecting
-    /// summaries from every shard and summing them, which meant it was only
-    /// point-in-time-consistent if every shard was quiesced at the same
-    /// sequence. Here it is a local, exact assertion over one map - cheap
-    /// enough that tests run it after every single operation.
+    /// This is a local, exact assertion over one map, cheap enough that tests
+    /// run it after every single operation.
     pub fn funding_invariant_holds(&self) -> bool {
         self.asset_summaries().values().all(|summary| {
             let held = summary
@@ -187,11 +173,9 @@ impl Ledger {
     /// Atomically moves `amount` from `available` to `reserved`, iff
     /// `available` covers it.
     ///
-    /// This is the no-double-spend primitive. In the sharded design its
-    /// guarantee came from an account living on exactly one shard; here it
-    /// comes from the whole ledger having exactly one writer. Two orders
-    /// against the same balance are still serialized through this single
-    /// check-and-move.
+    /// This is the no-double-spend primitive. The whole ledger has exactly one
+    /// writer, so two orders against the same balance are serialized through
+    /// this single check-and-move.
     pub fn reserve(
         &mut self,
         reservation_id: ReservationId,

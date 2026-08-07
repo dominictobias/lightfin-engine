@@ -39,12 +39,10 @@ pub struct AssetTotals {
 /// deliberately excluded, so `gross_deposited - gross_withdrawn` is the net
 /// external funding this venue has ever recorded for the asset.
 ///
-/// With a single instance this identity is checkable directly rather than by
-/// summing across shards: for every asset, `gross_deposited -
-/// gross_withdrawn` must equal total holdings ([`AssetTotals`]), because
-/// settlement only moves value between accounts and never creates or
-/// destroys it. [`crate::Ledger::funding_invariant_holds`] asserts exactly
-/// that.
+/// For every asset, `gross_deposited - gross_withdrawn` must equal total
+/// holdings ([`AssetTotals`]), because settlement only moves value between
+/// accounts and never creates or destroys it.
+/// [`crate::Ledger::funding_invariant_holds`] asserts exactly that.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundingTotals {
     pub gross_deposited: Amount,
@@ -66,11 +64,8 @@ pub struct AssetSummary {
 /// `available`) or one-or-more captures (permanently removes some/all of
 /// `remaining` from `reserved`).
 ///
-/// Unlike the sharded design there is no `expires_at_millis`: a hold was only
-/// ever given a TTL so a *remote* accounting shard could reap holds belonging
-/// to a market-service that died mid-flight. Here the owner of the hold and
-/// the owner of the balance are the same process and the same durable record,
-/// so a hold cannot be orphaned and needs no wall-clock reaper.
+/// A reservation has no wall-clock expiry. Its lifetime is determined only by
+/// durable order transitions, so replay never depends on elapsed time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reservation {
     pub account: AccountId,

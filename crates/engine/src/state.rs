@@ -93,13 +93,8 @@ pub enum Outcome {
 
 /// Bounded per-client dedupe.
 ///
-/// This is all that survives of the sharded design's idempotency machinery.
-/// There, every accounting command carried a `(producer, epoch, sequence)`
-/// identity, the ledger cached each one's exact result, and a durable
-/// acknowledgement watermark had to be journalled and replayed to compact
-/// them. Here dedupe happens once, at the only place a retry can actually
-/// enter the system, and it is bounded by a fixed per-client window instead
-/// of a distributed watermark protocol.
+/// Dedupe happens once at command ingress and is bounded by a fixed
+/// per-client window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandLog {
     window: usize,

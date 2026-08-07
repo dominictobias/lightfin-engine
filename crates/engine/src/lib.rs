@@ -12,30 +12,9 @@
 //! record reached the log and the whole transition is present, or it did not
 //! and none of it is.
 //!
-//! That is the entire crash-consistency story. It is worth spelling out what
-//! it replaces, because the sharded design needed all of the following for
-//! the same guarantee across a network:
-//!
-//! - a durable *allocation* record before any accounting RPC could be sent,
-//!   so a reply lost in flight could be re-driven against a known identity;
-//! - a match batch carrying deterministic per-fill settlement leg ids;
-//! - cross-shard capture/credit/release RPCs, each idempotent, each retried
-//!   with backoff;
-//! - a settlement-complete marker, without which a client could not be told
-//!   `confirmed`;
-//! - recovery passes that resent unfinished settlement legs, finished
-//!   interrupted compensations, and quarantined a market whose replayed leg
-//!   was deterministically rejected;
-//! - producer epoch registration/retirement plus acknowledgement watermarks
-//!   to fence a crashed producer and bound the identity state all of the
-//!   above accumulated;
-//! - an allocation janitor for holds whose command was abandoned between the
-//!   reserve completing and its market record landing.
-//!
-//! None of that exists here. Not because the guarantee was weakened, but
-//! because collapsing two processes into one removes the only thing those
-//! mechanisms defended against: a settlement that is durable on one side of a
-//! network hop and not yet on the other.
+//! Reservation, matching, settlement, collateral release, and any resting
+//! remainder share this one durable boundary. There is no partially settled
+//! state and no compensating mutation path.
 //!
 //! # What is not supported
 //!

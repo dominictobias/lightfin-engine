@@ -6,12 +6,8 @@
 //! and where the taker ended up. Replaying it reproduces the books and the
 //! ledger together, without rerunning price discovery.
 //!
-//! This is the single biggest structural difference from the sharded design.
-//! There, a trade needed an allocation record, then a match batch, then
-//! cross-shard settlement RPCs, then a settlement-complete marker - four
-//! durable boundaries, three of which could be interrupted, each needing its
-//! own recovery path. Here a trade is one boundary: it either survived or it
-//! did not.
+//! A trade has one durable boundary: the complete transition either survived
+//! or it did not.
 
 use crate::accounting::{
     AccountId, Amount, AssetId, CommandId, MarketId, OrderId, Price, Quantity, ReservationId,
@@ -109,10 +105,8 @@ pub struct PlacedRecord {
 
 /// A cancellation, which both removes the order and returns its hold.
 ///
-/// In the sharded design these were two durable steps with a release RPC in
-/// between, precisely so a lost release could not leave an unbacked order
-/// resting. Here removing the order and releasing its hold are the same
-/// transition, so that failure mode does not exist.
+/// Removing the order and releasing its hold are the same transition, so a
+/// cancellation cannot leave an unbacked order resting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelledRecord {
     pub cmd_id: CommandId,

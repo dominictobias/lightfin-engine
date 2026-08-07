@@ -1,10 +1,8 @@
 //! Venue topology: which markets exist and the exact parameters that define
 //! them.
 //!
-//! A single instance owns every market and every account, so unlike the
-//! sharded design there are no `[[instance]]` sections, no market-to-instance
-//! assignment, no accounting shard count, and no producer/epoch identity to
-//! configure. The file is just a venue id and its markets.
+//! A single instance owns every market and every account. The file contains a
+//! venue id and its market definitions.
 
 use std::fmt;
 use std::path::Path;

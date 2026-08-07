@@ -1,12 +1,8 @@
 //! Crash consistency at every durable boundary.
 //!
-//! The sharded design's equivalent test had to reason about four durable
-//! records per trade (allocation, match batch, settlement legs, completion
-//! marker) and about a settlement that could be durable on the market side
-//! while still in flight to accounting. Here a trade is one record, so the
-//! matrix below is stronger *and* simpler: at every truncation point the
-//! engine must recover to a state where value is exactly conserved and every
-//! hold is backed by a resting order.
+//! A trade is one record. At every truncation point the engine must recover to
+//! a state where value is exactly conserved and every hold is backed by a
+//! resting order.
 
 mod common;
 
@@ -49,10 +45,6 @@ fn observe(engine: &Engine) -> Observed {
 /// Every hold in the ledger must be backed by an open order, and every open
 /// order's hold must cover exactly what its remainder owes.
 ///
-/// This is the invariant the sharded design could not check locally at all:
-/// a hold lived on an accounting shard while the order that owned it lived on
-/// a market-service, so "is this hold backed?" was a distributed question
-/// that only the allocation janitor and producer retirement could answer.
 fn assert_every_hold_is_backed(engine: &Engine) {
     let state = engine.state();
     assert_eq!(

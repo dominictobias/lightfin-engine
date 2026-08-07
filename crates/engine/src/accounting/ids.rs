@@ -41,11 +41,8 @@ impl fmt::Display for MarketId {
 
 /// The owner of a balance.
 ///
-/// In the sharded design this was also the routing key, because a balance
-/// could only be mutated by the one shard that owned the account. A single
-/// instance owns every account under one writer, so this is now nothing more
-/// than a balance's name - double-spend is excluded by there being exactly
-/// one writer for the whole venue, not by a hash partition.
+/// A single instance owns every account under one writer, so this is the
+/// stable name of a balance owner.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
@@ -60,9 +57,8 @@ impl fmt::Display for AccountId {
 
 /// A connected order-entry session.
 ///
-/// Client identity is what makes command dedupe possible without a
-/// distributed producer/epoch scheme: each session owns one monotonic
-/// sequence, so a retry is recognised by `(client, sequence)` alone.
+/// Each session owns one monotonic sequence, so a retry is recognised by
+/// `(client, sequence)` alone.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
@@ -132,11 +128,7 @@ impl fmt::Display for OrderId {
 
 /// A hold on a balance.
 ///
-/// The sharded design needed a `(producer, epoch, sequence)` triple here so a
-/// crashed market-service could be fenced off and its orphaned holds
-/// reclaimed. A single instance allocates reservations from its own durable
-/// counter, and a hold cannot outlive the process that owns it, so a plain
-/// monotonic integer is sufficient.
+/// The engine allocates reservations from its durable monotonic counter.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]

@@ -10,14 +10,9 @@
 //! starting snapshot always reproduces the same state - that is what makes
 //! crash recovery deterministic.
 //!
-//! ## Differences from the sharded design
-//!
-//! There is no `shard_for_account` routing, no producer epoch registration or
-//! retirement, no acknowledgement watermark, and no per-command idempotency
-//! cache. Those existed to make a *remote* accounting service safe to retry
-//! against and to bound the memory that safety cost. A single instance
-//! settles inline under one durable record, so the only dedupe that remains
-//! is at the client boundary in `engine`.
+//! Accounting settles inline under the engine's durable record. Command
+//! idempotency belongs at the client boundary in `engine`, where one identity
+//! covers the complete transition.
 
 mod error;
 mod ids;
