@@ -6,8 +6,8 @@ edition.workspace = true
 [dependencies]
 engine = { path = "../engine" }
 lightfin-protocol = { path = "../protocol" }
+wal = { path = "../wal" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-

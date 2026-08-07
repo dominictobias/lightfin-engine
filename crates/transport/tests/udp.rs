@@ -3,9 +3,12 @@ use std::time::{Duration, Instant};
 
 use engine::{AccountId, AssetId, Engine, EngineConfig, VenueConfig, WalTuning};
 use lightfin_protocol::{
-    Frame, Funding, Outcome, ProtocolErrorCode, Request, Response, decode_response, encode_request,
+    EventFrame, Frame, Funding, MarketEvent, OrderType, Outcome, PlaceOrder, ProtocolErrorCode,
+    Request, Response, Side, TimeInForce, decode_event, decode_response, encode_request,
 };
-use lightfin_transport::{UdpServer, UdpServerConfig};
+use lightfin_transport::{
+    MarketDataPublisher, RecoveryCursor, UdpServer, UdpServerConfig, replay_public_events,
+};
 
 const VENUE: &str = r#"
 venue_id = "transport-test"
@@ -85,6 +88,25 @@ fn deposit(sequence: u64, amount: u128) -> Frame<Request> {
             account_id: 44,
             asset_id: 1,
             amount,
+        }),
+    }
+}
+
+fn resting_sell(sequence: u64, order_sequence: u64) -> Frame<Request> {
+    Frame {
+        client_id: 7,
+        sequence,
+        message: Request::Place(PlaceOrder {
+            order_sequence,
+            account_id: 44,
+            market_id: 1,
+            side: Side::Sell,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::GoodTilCancelled,
+            post_only: false,
+            self_trade_prevention: false,
+            price: 100 * engine::SCALE,
+            quantity: engine::SCALE,
         }),
     }
 }
@@ -220,4 +242,109 @@ fn zero_client_and_sequence_are_refused_without_touching_state() {
         Response::ProtocolError(ProtocolErrorCode::InvalidField)
     );
     assert_eq!(server.engine().state().open_order_count(), 0);
+}
+
+#[test]
+fn public_events_are_sequenced_and_sent_only_for_durable_market_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver.set_nonblocking(true).unwrap();
+    let publisher_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let publisher =
+        MarketDataPublisher::new(publisher_socket, receiver.local_addr().unwrap(), 91).unwrap();
+    let mut server = server(dir.path()).with_market_data(publisher);
+    let client = client();
+
+    assert!(matches!(
+        exchange(
+            &mut server,
+            &client,
+            deposit(1, u128::from(10 * engine::SCALE))
+        )
+        .message,
+        Response::Committed { .. }
+    ));
+    let mut bytes = [0; lightfin_protocol::MAX_DATAGRAM_LEN];
+    assert_eq!(
+        receiver.recv_from(&mut bytes).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "private funding leaked onto the public feed"
+    );
+
+    let placed = exchange(&mut server, &client, resting_sell(2, 10));
+    let placed_wal = match placed.message {
+        Response::Committed { wal_sequence, .. } => wal_sequence,
+        response => panic!("unexpected response: {response:?}"),
+    };
+    let (len, _) = receiver.recv_from(&mut bytes).unwrap();
+    assert_eq!(
+        decode_event(&bytes[..len]).unwrap(),
+        EventFrame {
+            stream_epoch: 91,
+            packet_sequence: 1,
+            wal_sequence: placed_wal,
+            event_index: 0,
+            event: MarketEvent::OrderRested {
+                market_id: 1,
+                side: Side::Sell,
+                order_client_id: 7,
+                order_sequence: 10,
+                price: 100 * engine::SCALE,
+                quantity: engine::SCALE,
+            },
+        }
+    );
+
+    let cancelled = exchange(
+        &mut server,
+        &client,
+        Frame {
+            client_id: 7,
+            sequence: 3,
+            message: Request::Cancel(lightfin_protocol::CancelOrder {
+                order_sequence: 10,
+                account_id: 44,
+            }),
+        },
+    );
+    let cancelled_wal = match cancelled.message {
+        Response::Committed { wal_sequence, .. } => wal_sequence,
+        response => panic!("unexpected response: {response:?}"),
+    };
+    let (len, _) = receiver.recv_from(&mut bytes).unwrap();
+    assert_eq!(
+        decode_event(&bytes[..len]).unwrap(),
+        EventFrame {
+            stream_epoch: 91,
+            packet_sequence: 2,
+            wal_sequence: cancelled_wal,
+            event_index: 0,
+            event: MarketEvent::OrderCancelled {
+                market_id: 1,
+                order_client_id: 7,
+                order_sequence: 10,
+                cancelled_quantity: engine::SCALE,
+            },
+        }
+    );
+
+    let mut replayed = Vec::new();
+    let replay = replay_public_events(dir.path(), None, |event| replayed.push(event)).unwrap();
+    assert_eq!(replay.events_visited, 2);
+    assert_eq!(replayed[0].wal_sequence, placed_wal);
+    assert_eq!(replayed[0].event_index, 0);
+    assert_eq!(replayed[1].wal_sequence, cancelled_wal);
+
+    let mut after_place = Vec::new();
+    replay_public_events(
+        dir.path(),
+        Some(RecoveryCursor {
+            wal_sequence: placed_wal,
+            event_index: 0,
+        }),
+        |event| after_place.push(event),
+    )
+    .unwrap();
+    assert_eq!(after_place.len(), 1);
+    assert_eq!(after_place[0].wal_sequence, cancelled_wal);
 }

@@ -140,9 +140,17 @@ pub struct Commit {
     pub sequence: u64,
     pub outcome: Outcome,
     durable: Option<DurabilityFuture>,
+    record: Option<Record>,
 }
 
 impl Commit {
+    /// Takes the newly written durable record for downstream event
+    /// publication. A deduplicated command returns no record because its
+    /// public effects were already emitted by the original submission.
+    pub fn take_record(&mut self) -> Option<Record> {
+        self.record.take()
+    }
+
     /// Waits for this command's record to be fsynced.
     pub async fn confirm(self) -> Result<Outcome, EngineError> {
         if let Some(durable) = self.durable {
@@ -391,6 +399,7 @@ impl Engine {
                     sequence: wal_sequence,
                     outcome,
                     durable: None,
+                    record: None,
                 });
             }
             Lookup::Expired => return Err(EngineError::CommandExpired(cmd_id)),
@@ -439,6 +448,7 @@ impl Engine {
             sequence,
             outcome,
             durable: Some(durable),
+            record: Some(record),
         })
     }
 

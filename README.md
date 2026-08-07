@@ -59,6 +59,10 @@ place a retry can actually enter the system.
   allocation-free price/time-priority matching, accounting, durable records,
   recovery, and snapshots. Matching and accounting remain isolated internal
   modules behind the engine's single transition boundary.
+- `crates/protocol` - dependency-free, allocation-free fixed binary messages
+  for trusted venue gateways and public market-data consumers.
+- `crates/transport` - polling UDP order ingress, durable acknowledgements,
+  health responses, sequenced public event publication, and WAL-derived replay.
 - `config/venue.example.toml` - example venue configuration.
 
 ## Order types
@@ -102,6 +106,7 @@ Benchmarks:
 ```sh
 cargo bench -p engine --bench order_hot_path
 cargo bench -p engine --bench book_ops
+cargo bench -p lightfin-protocol --bench codec
 cargo bench -p wal --bench group_commit
 ```
 
@@ -111,16 +116,19 @@ On an Apple-silicon laptop, release build, real WAL on a temp directory:
 
 | Path | Cost | Throughput |
 | --- | --- | --- |
+| Protocol encode 64-byte place command | ~2.8 ns | ~354 M/s |
+| Protocol decode 64-byte place command | ~3.8 ns | ~265 M/s |
 | `matching` add resting limit (no I/O) | ~21 ns | ~46 M/s |
 | `matching` add then fully take (no I/O) | ~48 ns / 2 ops | ~41 M/s |
 | `engine` place resting limit (full durable path) | ~366 ns | ~2.7 M/s |
 | `engine` rest then fully fill (full durable path) | ~706 ns / 2 cmds | ~2.8 M/s |
 
-The matching core is roughly 6% of the engine's per-command cost. The rest is
-record encoding, the WAL queue, the ledger, and backpressure from group
-commit's `fsync`. Durability is not awaited per command - group commit batches
-it, and a caller awaits its own record before acking a client - so these are
-sustained ingest numbers, not per-command fsync latency.
+Wire decoding is below 1% of the full command path, and the matching core is
+roughly 6%. The rest is record encoding, the WAL queue, the ledger, and
+backpressure from group commit's `fsync`. Durability is not awaited per
+command - group commit batches it, and a caller awaits its own record before
+acking a client - so these are sustained ingest numbers, not per-command fsync
+latency.
 
 The practical conclusion for a 1M TPS target: the single-writer serial path is
 comfortably inside budget on one core. The binding constraint is `fsync`
@@ -192,8 +200,10 @@ over one process's state, cheap enough to run after every single operation.
   account at once, not one shard's worth.
 - **No warm standby.** The sharded design shipped WAL to a standby;
   replication is not carried over here.
-- **No network transport.** This is a library plus its durable state machine.
-  The partner-facing API (REST/WebSocket/FIX) sits in front of it.
+- **No public network API.** The partner-facing REST/WebSocket/FIX gateway owns
+  authentication, entitlement checks, and rate limits. It sends trusted,
+  sequenced binary commands to Lightfin over the narrow protocol documented in
+  `docs/protocol.md`.
 - **Terminal order ids are not retained.** Open orders are the authority. A
   client that reuses a terminal order id gets a fresh order rather than an
   `orderExpired` rejection.

@@ -55,3 +55,39 @@ before the corresponding record becomes durable.
 
 Transport receipt, socket writability, and an absent response carry no
 business meaning.
+
+## Public market-data exhaust
+
+Public events use the same fixed header followed by a stream epoch, packet
+sequence, WAL sequence, and event index. The packet sequence is contiguous
+within one publisher epoch and makes multicast loss immediately visible. A
+new epoch means the publisher restarted; consumers obtain a new snapshot and
+resume rather than comparing packet sequences across epochs.
+
+`(wal_sequence, event_index)` is the stable recovery coordinate. It avoids
+false gaps when a private funding command or rejection produces no public
+event. Events are emitted only after their source WAL record is durable.
+
+The feed contains trades, newly resting orders, and cancellations. It never
+contains account ids, balances, holds, or private rejection details. UDP
+multicast remains best effort; consumers recover through a separately served
+snapshot and WAL-derived replay stream.
+
+## Runtime integration
+
+`lightfin-transport::UdpServer` owns one engine and one non-blocking UDP
+socket. The embedding process repeatedly calls `poll(now_millis)` on its
+chosen pinned thread and decides whether to busy-spin, yield, or park when no
+work arrives. A poll drains a bounded receive batch and then releases every
+response whose WAL sequence has become durable.
+
+The pending-response arena is allocated at startup and bounded. When it is
+full, new commands are not applied and receive `EngineUnavailable`; clients
+retry them unchanged. A UDP send failure may drop an acknowledgement because
+the identical retry recovers the durable outcome.
+
+`MarketDataPublisher` accepts either a multicast or unicast destination. Its
+stream epoch must change on publisher restart. Both live publication and
+`replay_public_events` derive events through the same canonical record visitor;
+replay therefore cannot reinterpret a durable transition differently from the
+live feed. WAL replay is intentionally cold-path and allocation-tolerant.

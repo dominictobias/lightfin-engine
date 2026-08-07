@@ -1,0 +1,204 @@
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+
+use engine::matching::OrderSide;
+use engine::record::Record;
+use lightfin_protocol::{self as wire, EventFrame, MarketEvent};
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MarketDataCounters {
+    pub records_seen: u64,
+    pub events_attempted: u64,
+    pub events_sent: u64,
+    pub events_dropped: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PublishResult {
+    pub events: usize,
+    pub sent: usize,
+}
+
+#[derive(Debug, Error)]
+pub enum PublishError {
+    #[error("a single durable record produced more than u32::MAX public events")]
+    TooManyEvents,
+    #[error("market-data packet sequence exhausted")]
+    SequenceExhausted,
+}
+
+/// Best-effort sequenced UDP publisher. `destination` may be a multicast or
+/// unicast address; multicast interface and TTL are configured on `socket`
+/// by the embedding process.
+pub struct MarketDataPublisher {
+    socket: UdpSocket,
+    destination: SocketAddr,
+    stream_epoch: u64,
+    next_packet_sequence: u64,
+    buffer: [u8; wire::MAX_DATAGRAM_LEN],
+    counters: MarketDataCounters,
+}
+
+impl MarketDataPublisher {
+    pub fn new(socket: UdpSocket, destination: SocketAddr, stream_epoch: u64) -> io::Result<Self> {
+        if stream_epoch == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "market-data stream epoch must be non-zero",
+            ));
+        }
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            destination,
+            stream_epoch,
+            next_packet_sequence: 1,
+            buffer: [0; wire::MAX_DATAGRAM_LEN],
+            counters: MarketDataCounters::default(),
+        })
+    }
+
+    pub fn stream_epoch(&self) -> u64 {
+        self.stream_epoch
+    }
+
+    pub fn next_packet_sequence(&self) -> u64 {
+        self.next_packet_sequence
+    }
+
+    pub fn counters(&self) -> MarketDataCounters {
+        self.counters
+    }
+
+    /// Publishes every public event derived from one durable record.
+    /// Funding, rejections, and the venue binding produce no public output.
+    /// The same method can drive live multicast or a unicast replay stream.
+    pub fn publish_record(
+        &mut self,
+        wal_sequence: u64,
+        record: &Record,
+    ) -> Result<PublishResult, PublishError> {
+        self.counters.records_seen += 1;
+        let sent_before = self.counters.events_sent;
+        let attempted_before = self.counters.events_attempted;
+        let mut publish_error = None;
+        visit_public_events(record, |event_index, event| {
+            if publish_error.is_none()
+                && let Err(error) = self.publish(wal_sequence, event_index, event)
+            {
+                publish_error = Some(error);
+            }
+        })?;
+        if let Some(error) = publish_error {
+            return Err(error);
+        }
+        Ok(PublishResult {
+            events: (self.counters.events_attempted - attempted_before) as usize,
+            sent: (self.counters.events_sent - sent_before) as usize,
+        })
+    }
+
+    fn publish(
+        &mut self,
+        wal_sequence: u64,
+        event_index: u32,
+        event: MarketEvent,
+    ) -> Result<(), PublishError> {
+        let packet_sequence = self.next_packet_sequence;
+        self.next_packet_sequence = self
+            .next_packet_sequence
+            .checked_add(1)
+            .ok_or(PublishError::SequenceExhausted)?;
+        self.counters.events_attempted += 1;
+        let len = wire::encode_event(
+            &EventFrame {
+                stream_epoch: self.stream_epoch,
+                packet_sequence,
+                wal_sequence,
+                event_index,
+                event,
+            },
+            &mut self.buffer,
+        )
+        .expect("typed market event fits protocol maximum");
+        match self.socket.send_to(&self.buffer[..len], self.destination) {
+            Ok(_) => self.counters.events_sent += 1,
+            Err(_) => self.counters.events_dropped += 1,
+        }
+        Ok(())
+    }
+}
+
+/// Visits public events in their canonical order without allocating. Live
+/// multicast and WAL recovery both call this function, so they cannot drift
+/// into different interpretations of a durable record.
+pub fn visit_public_events(
+    record: &Record,
+    mut visitor: impl FnMut(u32, MarketEvent),
+) -> Result<usize, PublishError> {
+    let mut count = 0;
+    match record {
+        Record::Placed(placed) => {
+            for (index, fill) in placed.fills.iter().enumerate() {
+                let event_index = u32::try_from(index).map_err(|_| PublishError::TooManyEvents)?;
+                visitor(
+                    event_index,
+                    MarketEvent::Trade {
+                        market_id: placed.market_id.0,
+                        aggressor_side: side(placed.side),
+                        maker_client_id: fill.maker_order_id.client.0,
+                        maker_order_sequence: fill.maker_order_id.sequence,
+                        taker_client_id: placed.order_id.client.0,
+                        taker_order_sequence: placed.order_id.sequence,
+                        price: fill.price,
+                        quantity: fill.quantity,
+                        maker_remaining_quantity: fill.maker_remaining_quantity,
+                        executed_at_millis: placed.executed_at_millis,
+                    },
+                );
+                count += 1;
+            }
+            if placed.resting_quantity != 0 {
+                let event_index =
+                    u32::try_from(placed.fills.len()).map_err(|_| PublishError::TooManyEvents)?;
+                visitor(
+                    event_index,
+                    MarketEvent::OrderRested {
+                        market_id: placed.market_id.0,
+                        side: side(placed.side),
+                        order_client_id: placed.order_id.client.0,
+                        order_sequence: placed.order_id.sequence,
+                        price: placed.price,
+                        quantity: placed.resting_quantity,
+                    },
+                );
+                count += 1;
+            }
+        }
+        Record::Cancelled(cancelled) => {
+            visitor(
+                0,
+                MarketEvent::OrderCancelled {
+                    market_id: cancelled.market_id.0,
+                    order_client_id: cancelled.order_id.client.0,
+                    order_sequence: cancelled.order_id.sequence,
+                    cancelled_quantity: cancelled.cancelled_quantity,
+                },
+            );
+            count = 1;
+        }
+        Record::Binding { .. }
+        | Record::Deposited(_)
+        | Record::Withdrawn(_)
+        | Record::Rejected { .. } => {}
+    }
+    Ok(count)
+}
+
+fn side(side: OrderSide) -> wire::Side {
+    match side {
+        OrderSide::Buy => wire::Side::Buy,
+        OrderSide::Sell => wire::Side::Sell,
+    }
+}

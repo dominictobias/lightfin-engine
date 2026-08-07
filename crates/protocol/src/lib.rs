@@ -25,6 +25,9 @@ const CANCEL: u16 = 2;
 const DEPOSIT: u16 = 3;
 const WITHDRAW: u16 = 4;
 const HEALTH_REQUEST: u16 = 5;
+const TRADE_EVENT: u16 = 0x4001;
+const ORDER_RESTED_EVENT: u16 = 0x4002;
+const ORDER_CANCELLED_EVENT: u16 = 0x4003;
 const COMMITTED: u16 = 0x8001;
 const NOT_APPLIED: u16 = 0x8002;
 const HEALTH_RESPONSE: u16 = 0x8003;
@@ -187,6 +190,51 @@ pub enum Response {
     },
     Health(EngineHealth),
     ProtocolError(ProtocolErrorCode),
+}
+
+/// One public market-data event. Account and balance information is never
+/// present on this feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketEvent {
+    Trade {
+        market_id: u16,
+        aggressor_side: Side,
+        maker_client_id: u32,
+        maker_order_sequence: u64,
+        taker_client_id: u32,
+        taker_order_sequence: u64,
+        price: u64,
+        quantity: u64,
+        maker_remaining_quantity: u64,
+        executed_at_millis: u64,
+    },
+    OrderRested {
+        market_id: u16,
+        side: Side,
+        order_client_id: u32,
+        order_sequence: u64,
+        price: u64,
+        quantity: u64,
+    },
+    OrderCancelled {
+        market_id: u16,
+        order_client_id: u32,
+        order_sequence: u64,
+        cancelled_quantity: u64,
+    },
+}
+
+/// Multicast sequence plus its exact durable source coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventFrame {
+    /// Changes whenever the publisher restarts. Consumers must obtain a new
+    /// snapshot rather than comparing packet sequences across epochs.
+    pub stream_epoch: u64,
+    /// Contiguous within one stream epoch; gaps indicate dropped datagrams.
+    pub packet_sequence: u64,
+    pub wal_sequence: u64,
+    pub event_index: u32,
+    pub event: MarketEvent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +442,151 @@ pub fn decode_response(input: &[u8]) -> Result<Frame<Response>, CodecError> {
         client_id: header.client_id,
         sequence: header.sequence,
         message,
+    })
+}
+
+pub fn encode_event(frame: &EventFrame, output: &mut [u8]) -> Result<usize, CodecError> {
+    let (kind, event_len) = match frame.event {
+        MarketEvent::Trade { .. } => (TRADE_EVENT, 60),
+        MarketEvent::OrderRested { .. } => (ORDER_RESTED_EVENT, 32),
+        MarketEvent::OrderCancelled { .. } => (ORDER_CANCELLED_EVENT, 24),
+    };
+    let payload_len = 28 + event_len;
+    let total = HEADER_LEN + payload_len;
+    let bytes = output.get_mut(..total).ok_or(CodecError::BufferTooSmall)?;
+    // Event streams do not have a command client/sequence. Those header
+    // fields stay zero; the payload begins with the feed coordinates.
+    encode_header(bytes, kind, payload_len, 0, 0);
+    let mut writer = Writer::new(&mut bytes[HEADER_LEN..]);
+    writer.u64(frame.stream_epoch);
+    writer.u64(frame.packet_sequence);
+    writer.u64(frame.wal_sequence);
+    writer.u32(frame.event_index);
+    match frame.event {
+        MarketEvent::Trade {
+            market_id,
+            aggressor_side,
+            maker_client_id,
+            maker_order_sequence,
+            taker_client_id,
+            taker_order_sequence,
+            price,
+            quantity,
+            maker_remaining_quantity,
+            executed_at_millis,
+        } => {
+            writer.u16(market_id);
+            writer.u8(aggressor_side as u8);
+            writer.u8(0);
+            writer.u32(maker_client_id);
+            writer.u64(maker_order_sequence);
+            writer.u32(taker_client_id);
+            writer.u64(taker_order_sequence);
+            writer.u64(price);
+            writer.u64(quantity);
+            writer.u64(maker_remaining_quantity);
+            writer.u64(executed_at_millis);
+        }
+        MarketEvent::OrderRested {
+            market_id,
+            side,
+            order_client_id,
+            order_sequence,
+            price,
+            quantity,
+        } => {
+            writer.u16(market_id);
+            writer.u8(side as u8);
+            writer.u8(0);
+            writer.u32(order_client_id);
+            writer.u64(order_sequence);
+            writer.u64(price);
+            writer.u64(quantity);
+        }
+        MarketEvent::OrderCancelled {
+            market_id,
+            order_client_id,
+            order_sequence,
+            cancelled_quantity,
+        } => {
+            writer.u16(market_id);
+            writer.u16(0);
+            writer.u32(order_client_id);
+            writer.u64(order_sequence);
+            writer.u64(cancelled_quantity);
+        }
+    }
+    Ok(total)
+}
+
+pub fn decode_event(input: &[u8]) -> Result<EventFrame, CodecError> {
+    let header = decode_header(input)?;
+    if header.client_id != 0 || header.sequence != 0 || header.payload_len < 28 {
+        return Err(CodecError::InvalidField);
+    }
+    let mut reader = Reader::new(&input[HEADER_LEN..]);
+    let stream_epoch = reader.u64()?;
+    let packet_sequence = reader.u64()?;
+    let wal_sequence = reader.u64()?;
+    let event_index = reader.u32()?;
+    let event = match header.kind {
+        TRADE_EVENT if header.payload_len == 88 => {
+            let market_id = reader.u16()?;
+            let aggressor_side = Side::try_from(reader.u8()?)?;
+            if reader.u8()? != 0 {
+                return Err(CodecError::InvalidField);
+            }
+            MarketEvent::Trade {
+                market_id,
+                aggressor_side,
+                maker_client_id: reader.u32()?,
+                maker_order_sequence: reader.u64()?,
+                taker_client_id: reader.u32()?,
+                taker_order_sequence: reader.u64()?,
+                price: reader.u64()?,
+                quantity: reader.u64()?,
+                maker_remaining_quantity: reader.u64()?,
+                executed_at_millis: reader.u64()?,
+            }
+        }
+        ORDER_RESTED_EVENT if header.payload_len == 60 => {
+            let market_id = reader.u16()?;
+            let side = Side::try_from(reader.u8()?)?;
+            if reader.u8()? != 0 {
+                return Err(CodecError::InvalidField);
+            }
+            MarketEvent::OrderRested {
+                market_id,
+                side,
+                order_client_id: reader.u32()?,
+                order_sequence: reader.u64()?,
+                price: reader.u64()?,
+                quantity: reader.u64()?,
+            }
+        }
+        ORDER_CANCELLED_EVENT if header.payload_len == 52 => {
+            let market_id = reader.u16()?;
+            if reader.u16()? != 0 {
+                return Err(CodecError::InvalidField);
+            }
+            MarketEvent::OrderCancelled {
+                market_id,
+                order_client_id: reader.u32()?,
+                order_sequence: reader.u64()?,
+                cancelled_quantity: reader.u64()?,
+            }
+        }
+        TRADE_EVENT | ORDER_RESTED_EVENT | ORDER_CANCELLED_EVENT => {
+            return Err(CodecError::InvalidLength);
+        }
+        kind => return Err(CodecError::UnsupportedMessage(kind)),
+    };
+    Ok(EventFrame {
+        stream_epoch,
+        packet_sequence,
+        wal_sequence,
+        event_index,
+        event,
     })
 }
 
@@ -812,6 +1005,51 @@ mod tests {
         let mut corrupt = bytes[..len].to_vec();
         corrupt.push(0);
         assert_eq!(decode_request(&corrupt), Err(CodecError::InvalidLength));
+    }
+
+    #[test]
+    fn every_market_event_round_trips_under_one_mtu() {
+        let events = [
+            MarketEvent::Trade {
+                market_id: 1,
+                aggressor_side: Side::Buy,
+                maker_client_id: 2,
+                maker_order_sequence: 3,
+                taker_client_id: 4,
+                taker_order_sequence: 5,
+                price: 6,
+                quantity: 7,
+                maker_remaining_quantity: 8,
+                executed_at_millis: 9,
+            },
+            MarketEvent::OrderRested {
+                market_id: 1,
+                side: Side::Sell,
+                order_client_id: 2,
+                order_sequence: 3,
+                price: 4,
+                quantity: 5,
+            },
+            MarketEvent::OrderCancelled {
+                market_id: 1,
+                order_client_id: 2,
+                order_sequence: 3,
+                cancelled_quantity: 4,
+            },
+        ];
+        for (event_index, event) in events.into_iter().enumerate() {
+            let frame = EventFrame {
+                stream_epoch: 10,
+                packet_sequence: 11 + event_index as u64,
+                wal_sequence: 12,
+                event_index: event_index as u32,
+                event,
+            };
+            let mut bytes = [0; MAX_DATAGRAM_LEN];
+            let len = encode_event(&frame, &mut bytes).unwrap();
+            assert!(len <= MAX_DATAGRAM_LEN);
+            assert_eq!(decode_event(&bytes[..len]).unwrap(), frame);
+        }
     }
 
     #[test]

@@ -17,6 +17,14 @@ use engine::{
 use lightfin_protocol as wire;
 use thiserror::Error;
 
+mod market_data;
+mod replay;
+
+pub use market_data::{
+    MarketDataCounters, MarketDataPublisher, PublishError, PublishResult, visit_public_events,
+};
+pub use replay::{RecoveryCursor, RecoveryEvent, ReplayError, ReplayResult, replay_public_events};
+
 const RECEIVE_BUFFER_LEN: usize = wire::MAX_DATAGRAM_LEN + 1;
 
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +79,7 @@ struct PendingResponse {
     destination: SocketAddr,
     len: usize,
     bytes: [u8; wire::MAX_DATAGRAM_LEN],
+    record: Option<engine::record::Record>,
 }
 
 /// One trusted UDP endpoint driving one single-writer engine.
@@ -82,6 +91,7 @@ pub struct UdpServer {
     receive_buffer: [u8; RECEIVE_BUFFER_LEN],
     send_buffer: [u8; wire::MAX_DATAGRAM_LEN],
     counters: TransportCounters,
+    market_data: Option<MarketDataPublisher>,
 }
 
 impl UdpServer {
@@ -113,7 +123,13 @@ impl UdpServer {
             receive_buffer: [0; RECEIVE_BUFFER_LEN],
             send_buffer: [0; wire::MAX_DATAGRAM_LEN],
             counters: TransportCounters::default(),
+            market_data: None,
         })
+    }
+
+    pub fn with_market_data(mut self, publisher: MarketDataPublisher) -> Self {
+        self.market_data = Some(publisher);
+        self
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -233,15 +249,16 @@ impl UdpServer {
             Err(error) => return self.protocol_error(source, &frame, error),
         };
         match self.engine.submit(command, now_millis) {
-            Ok(commit) => {
+            Ok(mut commit) => {
                 self.counters.commands_submitted += 1;
+                let record = commit.take_record();
                 let response = committed_response(
                     frame.client_id,
                     frame.sequence,
                     commit.sequence,
                     commit.outcome,
                 );
-                self.queue_or_send(source, response)
+                self.queue_or_send(source, response, record)
             }
             Err(EngineError::CommandExpired(_)) => {
                 self.protocol_error(source, &frame, wire::ProtocolErrorCode::OutcomeExpired)
@@ -271,6 +288,7 @@ impl UdpServer {
                 self.queue_or_send(
                     source,
                     committed_response(frame.client_id, frame.sequence, wal_sequence, outcome),
+                    None,
                 )
             }
             engine::Lookup::Expired => {
@@ -293,11 +311,13 @@ impl UdpServer {
         &mut self,
         destination: SocketAddr,
         frame: wire::Frame<wire::Response>,
+        record: Option<engine::record::Record>,
     ) -> Result<(), TransportError> {
         let wire::Response::Committed { wal_sequence, .. } = frame.message else {
             return self.send_immediate(destination, frame);
         };
         if wal_sequence <= self.engine.durable_sequence() {
+            self.publish_record(wal_sequence, record.as_ref());
             return self.send_immediate(destination, frame);
         }
         if self.pending.len() == self.config.pending_capacity {
@@ -312,6 +332,7 @@ impl UdpServer {
             destination,
             len: 0,
             bytes: [0; wire::MAX_DATAGRAM_LEN],
+            record,
         };
         pending.len = wire::encode_response(&frame, &mut pending.bytes)
             .expect("a typed response always fits the protocol maximum");
@@ -328,6 +349,11 @@ impl UdpServer {
             .pending
             .partition_point(|pending| pending.wal_sequence <= durable);
         for pending in self.pending.drain(..ready) {
+            if let (Some(publisher), Some(record)) =
+                (&mut self.market_data, pending.record.as_ref())
+            {
+                let _ = publisher.publish_record(pending.wal_sequence, record);
+            }
             match self
                 .socket
                 .send_to(&pending.bytes[..pending.len], pending.destination)
@@ -340,6 +366,12 @@ impl UdpServer {
             }
         }
         Ok(())
+    }
+
+    fn publish_record(&mut self, wal_sequence: u64, record: Option<&engine::record::Record>) {
+        if let (Some(publisher), Some(record)) = (&mut self.market_data, record) {
+            let _ = publisher.publish_record(wal_sequence, record);
+        }
     }
 
     fn protocol_error(
