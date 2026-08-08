@@ -5,6 +5,9 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "Proprietary: free for educational/personal use; commercial use requires a paid license"
+repository = "https://github.com/USER/lightfin"
+description = "A low-latency financial order matching engine"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive", "rc"] }
@@ -14,7 +17,12 @@ thiserror = "2"
 anyhow = "1"
 blake3 = "1"
 ahash = { version = "0.8", features = ["serde"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util"] }
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "macros",
+  "time",
+  "io-util",
+] }
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

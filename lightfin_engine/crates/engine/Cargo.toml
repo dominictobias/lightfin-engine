@@ -1,10 +1,17 @@
 [package]
-name = "engine"
+name = "lightfin-engine"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+# Published as `lightfin-engine`, but embedded and tested under the short name.
+[lib]
+name = "engine"
 
 [dependencies]
-wal = { path = "../wal" }
+wal = { package = "lightfin-wal", path = "../wal" }
 ahash = { workspace = true }
 blake3 = { workspace = true }
 postcard = { workspace = true }

@@ -1,7 +1,14 @@
 [package]
-name = "wal"
+name = "lightfin-wal"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Write-ahead log for Lightfin order matching engine"
+
+# Published as `lightfin-wal`, but embedded and tested under the short name.
+[lib]
+name = "wal"
 
 [dependencies]
 thiserror = { workspace = true }

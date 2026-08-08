@@ -1,0 +1,20 @@
+[package]
+name = "lightfin-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Official Lightfin engine server: UDP order entry plus public and private feeds"
+
+[[bin]]
+name = "lightfin"
+path = "src/main.rs"
+
+[dependencies]
+engine = { package = "lightfin-engine", path = "../engine" }
+lightfin-transport = { path = "../transport" }
+anyhow = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

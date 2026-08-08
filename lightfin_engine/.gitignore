@@ -4,4 +4,7 @@
 # Local venue config (copy from config/*.example.toml)
 /config/venue.toml
 
+# Engine data directory (WAL + snapshots) written by `lightfin --data-dir`.
+/data/
+
 .claude/

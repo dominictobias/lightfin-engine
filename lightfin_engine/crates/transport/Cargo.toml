@@ -2,11 +2,14 @@
 name = "lightfin-transport"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "UDP transport layer for the Lightfin order matching engine"
 
 [dependencies]
-engine = { path = "../engine" }
+engine = { package = "lightfin-engine", path = "../engine" }
 lightfin-protocol = { path = "../protocol" }
-wal = { path = "../wal" }
+wal = { package = "lightfin-wal", path = "../wal" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
