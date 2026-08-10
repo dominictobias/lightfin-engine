@@ -13,11 +13,11 @@ use engine::{
 async fn funded(dir: &std::path::Path) -> engine::Engine {
     let mut engine = open(dir);
     engine
-        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, qty(10)))
+        .submit_committed(deposit(cmd(0, 1), SELLER, BTC, qty(10)))
         .await
         .unwrap();
     engine
-        .submit_durable(deposit(cmd(0, 2), BUYER, USD, price(10_000)))
+        .submit_committed(deposit(cmd(0, 2), BUYER, USD, price(10_000)))
         .await
         .unwrap();
     engine
@@ -29,7 +29,7 @@ async fn a_deposit_credits_available_balance_and_conserves_funding() {
     let mut engine = open(dir.path());
 
     let outcome = engine
-        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, qty(3)))
+        .submit_committed(deposit(cmd(0, 1), SELLER, BTC, qty(3)))
         .await
         .unwrap();
     assert_eq!(
@@ -48,7 +48,7 @@ async fn a_resting_order_holds_exactly_its_collateral() {
     let mut engine = funded(dir.path()).await;
 
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -72,7 +72,7 @@ async fn a_trade_settles_both_sides_atomically_and_conserves_value() {
     let mut engine = funded(dir.path()).await;
 
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -83,7 +83,7 @@ async fn a_trade_settles_both_sides_atomically_and_conserves_value() {
         .await
         .unwrap();
     let outcome = engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(2, 1),
             order(2, 1),
             BUYER,
@@ -126,7 +126,7 @@ async fn a_buy_that_improves_on_its_limit_gets_the_difference_straight_back() {
 
     // Resting ask is cheaper than the buyer's limit.
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -137,7 +137,7 @@ async fn a_buy_that_improves_on_its_limit_gets_the_difference_straight_back() {
         .await
         .unwrap();
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(2, 1),
             order(2, 1),
             BUYER,
@@ -163,7 +163,7 @@ async fn a_partial_fill_keeps_exactly_the_hold_its_remainder_needs() {
     let mut engine = funded(dir.path()).await;
 
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -174,7 +174,7 @@ async fn a_partial_fill_keeps_exactly_the_hold_its_remainder_needs() {
         .await
         .unwrap();
     let outcome = engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(2, 1),
             order(2, 1),
             BUYER,
@@ -206,7 +206,7 @@ async fn an_ioc_remainder_is_cancelled_and_its_hold_returned() {
     let mut engine = funded(dir.path()).await;
 
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -220,7 +220,7 @@ async fn an_ioc_remainder_is_cancelled_and_its_hold_returned() {
         limit(cmd(2, 1), order(2, 1), BUYER, Side::Buy, price(100), qty(3)),
         TimeInForce::ImmediateOrCancel,
     );
-    let outcome = engine.submit_durable(ioc).await.unwrap();
+    let outcome = engine.submit_committed(ioc).await.unwrap();
 
     assert_eq!(
         outcome,
@@ -243,7 +243,7 @@ async fn cancelling_removes_the_order_and_returns_its_hold_in_one_step() {
     let mut engine = funded(dir.path()).await;
 
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -254,7 +254,7 @@ async fn cancelling_removes_the_order_and_returns_its_hold_in_one_step() {
         .await
         .unwrap();
     let outcome = engine
-        .submit_durable(Command::Cancel(engine::CancelOrder {
+        .submit_committed(Command::Cancel(engine::CancelOrder {
             cmd_id: cmd(1, 2),
             order_id: order(1, 1),
             account: SELLER,
@@ -282,7 +282,7 @@ async fn cancelling_someone_elses_order_is_refused_without_touching_it() {
     let mut engine = funded(dir.path()).await;
 
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -293,7 +293,7 @@ async fn cancelling_someone_elses_order_is_refused_without_touching_it() {
         .await
         .unwrap();
     let outcome = engine
-        .submit_durable(Command::Cancel(engine::CancelOrder {
+        .submit_committed(Command::Cancel(engine::CancelOrder {
             cmd_id: cmd(2, 1),
             order_id: order(1, 1),
             account: BUYER,
@@ -311,12 +311,12 @@ async fn an_underfunded_order_is_rejected_without_reserving_anything() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = open(dir.path());
     engine
-        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, qty(1)))
+        .submit_committed(deposit(cmd(0, 1), SELLER, BTC, qty(1)))
         .await
         .unwrap();
 
     let outcome = engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -339,7 +339,7 @@ async fn a_withdrawal_cannot_reach_funds_held_against_an_open_order() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = funded(dir.path()).await;
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -351,13 +351,13 @@ async fn a_withdrawal_cannot_reach_funds_held_against_an_open_order() {
         .unwrap();
 
     let outcome = engine
-        .submit_durable(withdraw(cmd(0, 3), SELLER, BTC, qty(5)))
+        .submit_committed(withdraw(cmd(0, 3), SELLER, BTC, qty(5)))
         .await
         .unwrap();
     assert_eq!(outcome, Outcome::Rejected(Rejection::InsufficientFunds));
 
     let outcome = engine
-        .submit_durable(withdraw(cmd(0, 4), SELLER, BTC, qty(4)))
+        .submit_committed(withdraw(cmd(0, 4), SELLER, BTC, qty(4)))
         .await
         .unwrap();
     assert_eq!(outcome, Outcome::Funded { available_after: 0 });
@@ -371,7 +371,7 @@ async fn retrying_a_command_replays_its_outcome_instead_of_matching_again() {
     let mut engine = funded(dir.path()).await;
 
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -383,11 +383,11 @@ async fn retrying_a_command_replays_its_outcome_instead_of_matching_again() {
         .unwrap();
 
     let taker = limit(cmd(2, 1), order(2, 1), BUYER, Side::Buy, price(100), qty(2));
-    let first = engine.submit_durable(taker).await.unwrap();
+    let first = engine.submit_committed(taker).await.unwrap();
     let sequence_after_first = engine.applied_through();
 
     // The identical retry a client would send after a timeout.
-    let second = engine.submit_durable(taker).await.unwrap();
+    let second = engine.submit_committed(taker).await.unwrap();
 
     assert_eq!(first, second);
     // Nothing new was journalled, and balances did not move twice.
@@ -406,7 +406,7 @@ async fn a_command_older_than_the_retained_window_is_refused_not_reprocessed() {
 
     for sequence in 1..=3 {
         engine
-            .submit_durable(deposit(cmd(0, sequence), SELLER, BTC, qty(1)))
+            .submit_committed(deposit(cmd(0, sequence), SELLER, BTC, qty(1)))
             .await
             .unwrap();
     }
@@ -414,7 +414,7 @@ async fn a_command_older_than_the_retained_window_is_refused_not_reprocessed() {
     // The first command's outcome has been evicted; replaying the deposit
     // would double-credit, so it is refused instead.
     let error = engine
-        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, qty(1)))
+        .submit_committed(deposit(cmd(0, 1), SELLER, BTC, qty(1)))
         .await
         .unwrap_err();
     assert!(matches!(error, EngineError::CommandExpired(_)));
@@ -426,7 +426,7 @@ async fn a_post_only_order_that_would_cross_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = funded(dir.path()).await;
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -443,7 +443,10 @@ async fn a_post_only_order_that_would_cross_is_refused() {
     };
     place.post_only = true;
 
-    let outcome = engine.submit_durable(Command::Place(place)).await.unwrap();
+    let outcome = engine
+        .submit_committed(Command::Place(place))
+        .await
+        .unwrap();
     assert_eq!(outcome, Outcome::Rejected(Rejection::WouldTakeLiquidity));
     assert_eq!(engine.balance(BUYER, USD).reserved, 0);
 }
@@ -454,7 +457,7 @@ async fn an_order_off_the_lot_or_tick_grid_is_rejected() {
     let mut engine = funded(dir.path()).await;
 
     let outcome = engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -467,7 +470,7 @@ async fn an_order_off_the_lot_or_tick_grid_is_rejected() {
     assert_eq!(outcome, Outcome::Rejected(Rejection::InvalidPrice));
 
     let outcome = engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 2),
             order(1, 2),
             SELLER,
@@ -486,7 +489,7 @@ async fn state_survives_a_clean_restart_exactly() {
     let (before_seller, before_buyer, applied) = {
         let mut engine = funded(dir.path()).await;
         engine
-            .submit_durable(limit(
+            .submit_committed(limit(
                 cmd(1, 1),
                 order(1, 1),
                 SELLER,
@@ -497,7 +500,7 @@ async fn state_survives_a_clean_restart_exactly() {
             .await
             .unwrap();
         engine
-            .submit_durable(limit(
+            .submit_committed(limit(
                 cmd(1, 2),
                 order(1, 2),
                 SELLER,
@@ -508,7 +511,7 @@ async fn state_survives_a_clean_restart_exactly() {
             .await
             .unwrap();
         engine
-            .submit_durable(limit(
+            .submit_committed(limit(
                 cmd(2, 1),
                 order(2, 1),
                 BUYER,
@@ -541,7 +544,7 @@ async fn a_snapshot_replaces_the_log_without_changing_state() {
     let expected = {
         let mut engine = funded(dir.path()).await;
         engine
-            .submit_durable(limit(
+            .submit_committed(limit(
                 cmd(1, 1),
                 order(1, 1),
                 SELLER,
@@ -552,7 +555,7 @@ async fn a_snapshot_replaces_the_log_without_changing_state() {
             .await
             .unwrap();
         engine
-            .submit_durable(limit(
+            .submit_committed(limit(
                 cmd(2, 1),
                 order(2, 1),
                 BUYER,
@@ -601,7 +604,7 @@ async fn a_public_market_snapshot_is_durable_and_price_time_ordered() {
         (cmd(2, 3), order(2, 3), Side::Buy, price(99), qty(3)),
     ] {
         engine
-            .submit_durable(limit(
+            .submit_committed(limit(
                 command_id,
                 order_id,
                 if side == Side::Buy { BUYER } else { SELLER },
@@ -668,7 +671,7 @@ async fn a_log_bound_to_another_market_configuration_fails_closed() {
     {
         let mut engine = funded(dir.path()).await;
         engine
-            .submit_durable(limit(
+            .submit_committed(limit(
                 cmd(1, 1),
                 order(1, 1),
                 SELLER,
@@ -722,16 +725,16 @@ max_price_levels = 16
     config.venue = VenueConfig::parse(&two_markets).unwrap();
     let mut engine = engine::Engine::open(config).unwrap();
     engine
-        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, qty(10)))
+        .submit_committed(deposit(cmd(0, 1), SELLER, BTC, qty(10)))
         .await
         .unwrap();
     engine
-        .submit_durable(deposit(cmd(0, 2), SELLER, ETH, qty(10)))
+        .submit_committed(deposit(cmd(0, 2), SELLER, ETH, qty(10)))
         .await
         .unwrap();
 
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -754,7 +757,10 @@ max_price_levels = 16
         _ => unreachable!(),
     };
     reuse.market_id = ETH_MARKET;
-    let outcome = engine.submit_durable(Command::Place(reuse)).await.unwrap();
+    let outcome = engine
+        .submit_committed(Command::Place(reuse))
+        .await
+        .unwrap();
 
     assert_eq!(outcome, Outcome::Rejected(Rejection::DuplicateOrder));
     // The original order and its hold are untouched, and nothing rests in
@@ -775,11 +781,11 @@ async fn a_deposit_overflowing_the_total_balance_is_rejected_without_poisoning()
     let dir = tempfile::tempdir().unwrap();
     let mut engine = open(dir.path());
     engine
-        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, Amount::MAX))
+        .submit_committed(deposit(cmd(0, 1), SELLER, BTC, Amount::MAX))
         .await
         .unwrap();
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -792,7 +798,7 @@ async fn a_deposit_overflowing_the_total_balance_is_rejected_without_poisoning()
     assert_eq!(engine.balance(SELLER, BTC).reserved, amt(1));
 
     let outcome = engine
-        .submit_durable(deposit(cmd(0, 2), SELLER, BTC, qty(1)))
+        .submit_committed(deposit(cmd(0, 2), SELLER, BTC, qty(1)))
         .await
         .unwrap();
     assert_eq!(outcome, Outcome::Rejected(Rejection::BalanceOverflow));
@@ -800,7 +806,7 @@ async fn a_deposit_overflowing_the_total_balance_is_rejected_without_poisoning()
 
     // The engine still serves work afterwards.
     engine
-        .submit_durable(withdraw(cmd(0, 3), SELLER, BTC, qty(1)))
+        .submit_committed(withdraw(cmd(0, 3), SELLER, BTC, qty(1)))
         .await
         .unwrap();
 }
@@ -810,16 +816,16 @@ async fn self_trade_prevention_halts_the_walk_and_returns_the_whole_hold() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = open(dir.path());
     engine
-        .submit_durable(deposit(cmd(0, 1), SELLER, BTC, qty(10)))
+        .submit_committed(deposit(cmd(0, 1), SELLER, BTC, qty(10)))
         .await
         .unwrap();
     engine
-        .submit_durable(deposit(cmd(0, 2), SELLER, USD, price(10_000)))
+        .submit_committed(deposit(cmd(0, 2), SELLER, USD, price(10_000)))
         .await
         .unwrap();
 
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(1, 1),
             order(1, 1),
             SELLER,
@@ -842,7 +848,10 @@ async fn self_trade_prevention_halts_the_walk_and_returns_the_whole_hold() {
         _ => unreachable!(),
     };
     place.self_trade_prevention = true;
-    let outcome = engine.submit_durable(Command::Place(place)).await.unwrap();
+    let outcome = engine
+        .submit_committed(Command::Place(place))
+        .await
+        .unwrap();
 
     assert_eq!(
         outcome,

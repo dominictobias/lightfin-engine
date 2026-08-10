@@ -16,6 +16,26 @@
 //! remainder share this one durable boundary. There is no partially settled
 //! state and no compensating mutation path.
 //!
+//! # Record lifecycle
+//!
+//! A record moves through distinct stages, and only one of them permits
+//! external effects (see `docs/replication.md`):
+//!
+//! - **proposed** - accepted by the WAL queue and applied to in-memory state
+//!   so the next command plans against it;
+//! - **durable** - fsynced by the local WAL writer;
+//! - **committed** - safe to expose externally. Acknowledgements, feed
+//!   events, and point-in-time reads all gate on [`Engine::commit_sequence`],
+//!   never on applied or merely-durable state;
+//! - **published** - acknowledged to the client and emitted to the feeds, in
+//!   WAL order.
+//!
+//! In the single-instance configuration a record is committed exactly when it
+//! is locally durable, so `commit_sequence() == durable_sequence()`. Under
+//! replication, commitment additionally requires quorum durability and the
+//! two watermarks diverge; every visibility gate below already reads the
+//! commit watermark so that change lands in one place.
+//!
 //! # What is not supported
 //!
 //! Stop-limit, stop-market, and good-til-date orders are deliberately absent.
@@ -108,33 +128,56 @@ pub struct Funding {
     pub amount: Amount,
 }
 
-/// A committed command, with the durability handle its acknowledgement owes.
+/// A journaled command, with the commitment its acknowledgement owes.
 ///
-/// The engine's in-memory state is updated before the record is durable, so
+/// The engine's in-memory state is updated before the record commits, so
 /// that the next command plans against it. **A client must not be told the
-/// command succeeded until durability resolves** - use [`Commit::confirm`] or
-/// [`Engine::submit_durable`] unless you are deliberately batching
-/// acknowledgements against [`Engine::durable_sequence`].
+/// command succeeded until commitment resolves** - use [`Commit::confirm`] or
+/// [`Engine::submit_committed`] unless you are deliberately batching
+/// acknowledgements against [`Engine::commit_sequence`].
 #[derive(Debug)]
 pub struct Commit {
     pub sequence: u64,
     pub outcome: Outcome,
-    durability: Durability,
+    progress: CommitProgress,
     record: Option<Record>,
 }
 
-/// How a commit's durability is observed. A fresh append owns its own
-/// [`DurabilityFuture`]; a deduplicated retry replays a record whose future
-/// is gone, so it watches the writer's watermark instead - its outcome is
-/// exactly as durable as the original record it replays.
+/// Read-only view of the engine's commit watermark: the boundary below which
+/// records may become externally visible.
+///
+/// Single-instance, this wraps the local WAL writer's durable watermark.
+/// Replication replaces the interior with a quorum commit index without
+/// changing this surface.
+#[derive(Debug, Clone)]
+pub struct CommitWatermark(DurableWatermark);
+
+impl CommitWatermark {
+    /// True once every record up to and including `sequence` is committed.
+    pub fn reached(&self, sequence: u64) -> bool {
+        self.0.reached(sequence)
+    }
+
+    /// True once records that are not yet committed can never commit.
+    pub fn failed(&self) -> bool {
+        self.0.failed()
+    }
+}
+
+/// How a commit's progress toward commitment is observed. A fresh append
+/// owns its own [`DurabilityFuture`]; a deduplicated retry replays a record
+/// whose future is gone, so it watches the commit watermark instead - its
+/// outcome is exactly as committed as the original record it replays.
 #[derive(Debug)]
-enum Durability {
-    /// Already fsynced when the commit was created.
+enum CommitProgress {
+    /// Already committed when the commit handle was created.
     Reached,
-    /// A fresh append awaiting its group commit.
-    Awaiting(DurabilityFuture),
-    /// A deduplicated retry of a record still queued for fsync.
-    Watermark(DurableWatermark, u64),
+    /// A fresh append awaiting its group commit. Single-instance, local
+    /// fsync *is* commitment; the replication phases resolve this only at
+    /// quorum commit.
+    AwaitingLocalFsync(DurabilityFuture),
+    /// A deduplicated retry of a record that has not yet committed.
+    Watermark(CommitWatermark, u64),
 }
 
 impl Commit {
@@ -145,14 +188,14 @@ impl Commit {
         self.record.take()
     }
 
-    /// Waits for this command's record to be fsynced.
+    /// Waits for this command's record to commit.
     pub async fn confirm(self) -> Result<Outcome, EngineError> {
-        match self.durability {
-            Durability::Reached => {}
-            Durability::Awaiting(durable) => {
+        match self.progress {
+            CommitProgress::Reached => {}
+            CommitProgress::AwaitingLocalFsync(durable) => {
                 durable.await.map_err(|_| wal::WalError::Closed)?;
             }
-            Durability::Watermark(watermark, sequence) => {
+            CommitProgress::Watermark(watermark, sequence) => {
                 while !watermark.reached(sequence) {
                     if watermark.failed() {
                         return Err(wal::WalError::Closed.into());
@@ -227,15 +270,19 @@ pub struct EngineHealth {
     pub ready: bool,
     pub poisoned_sequence: Option<u64>,
     pub applied_through: u64,
+    /// Highest sequence that may be externally visible. Single-instance this
+    /// equals `durable_through`; under replication it is the quorum commit
+    /// index and may trail local durability.
+    pub committed_through: u64,
     pub durable_through: u64,
     pub wal_write_failures: u64,
     pub wal_queue_rejections: u64,
     pub wal_flushes: u64,
 }
 
-/// One balance at an exact durable WAL position.
+/// One balance at an exact committed WAL position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DurableBalance {
+pub struct CommittedBalance {
     pub wal_sequence: u64,
     pub account: AccountId,
     pub asset: AssetId,
@@ -255,7 +302,7 @@ pub struct AccountOpenOrder {
     pub reserved_amount: Amount,
 }
 
-/// All non-zero balances for one account at an exact durable WAL position.
+/// All non-zero balances for one account at an exact committed WAL position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSnapshot {
     pub wal_sequence: u64,
@@ -275,7 +322,7 @@ pub struct MarketSnapshotOrder {
     pub quantity: Quantity,
 }
 
-/// A complete public L3 book at an exact durable WAL position.
+/// A complete public L3 book at an exact committed WAL position.
 ///
 /// Bids are ordered highest price first and asks lowest price first. Orders
 /// at the same price retain FIFO priority. Replay public events strictly
@@ -391,14 +438,14 @@ impl Engine {
         self.state.ledger.balance(&account, &asset)
     }
 
-    /// Reads one balance only when every applied transition is durable.
-    pub fn durable_balance(
+    /// Reads one balance only when every applied transition is committed.
+    pub fn committed_balance(
         &self,
         account: AccountId,
         asset: AssetId,
-    ) -> Result<DurableBalance, ReadError> {
-        let wal_sequence = self.durable_read_sequence()?;
-        Ok(DurableBalance {
+    ) -> Result<CommittedBalance, ReadError> {
+        let wal_sequence = self.committed_read_sequence()?;
+        Ok(CommittedBalance {
             wal_sequence,
             account,
             asset,
@@ -409,7 +456,7 @@ impl Engine {
     /// Builds a deterministic, asset-sorted account snapshot. This is a cold
     /// bootstrap/reconciliation path and deliberately allocates.
     pub fn account_snapshot(&self, account: AccountId) -> Result<AccountSnapshot, ReadError> {
-        let wal_sequence = self.durable_read_sequence()?;
+        let wal_sequence = self.committed_read_sequence()?;
         let mut balances: Vec<AccountBalance> = self
             .state
             .ledger
@@ -451,7 +498,7 @@ impl Engine {
         if self.venue.market(market_id).is_none() {
             return Err(ReadError::UnknownMarket(market_id));
         }
-        let wal_sequence = self.durable_read_sequence()?;
+        let wal_sequence = self.committed_read_sequence()?;
         let mut bids: Vec<&OpenOrder> = Vec::new();
         let mut asks: Vec<&OpenOrder> = Vec::new();
         for order in self
@@ -486,18 +533,21 @@ impl Engine {
         })
     }
 
-    fn durable_read_sequence(&self) -> Result<u64, ReadError> {
+    /// The applied sequence, but only when every applied transition is
+    /// committed - a point-in-time read must never observe the speculative
+    /// suffix between `commit_sequence` and `applied_through`.
+    fn committed_read_sequence(&self) -> Result<u64, ReadError> {
         if let Some(sequence) = self.poisoned {
             return Err(ReadError::Poisoned { sequence });
         }
         if self.wal.write_failures() != 0 {
             return Err(ReadError::WalFailed);
         }
-        let durable_through = self.wal.durable_sequence();
-        if durable_through < self.state.applied_through {
-            return Err(ReadError::NotDurable {
+        let committed_through = self.commit_sequence();
+        if committed_through < self.state.applied_through {
+            return Err(ReadError::NotCommitted {
                 applied_through: self.state.applied_through,
-                durable_through,
+                committed_through,
             });
         }
         Ok(self.state.applied_through)
@@ -515,6 +565,22 @@ impl Engine {
         self.books.get(market_id).and_then(|book| book.best_ask())
     }
 
+    /// Highest sequence that may be externally visible: the gate for every
+    /// acknowledgement, feed event, and point-in-time read. Single-instance
+    /// this is the local durable watermark; under replication it becomes the
+    /// quorum commit index.
+    pub fn commit_sequence(&self) -> u64 {
+        self.wal.durable_sequence()
+    }
+
+    /// Cloneable view of the commit watermark for callers that outlive a
+    /// single [`Commit`].
+    pub fn commit_watermark(&self) -> CommitWatermark {
+        CommitWatermark(self.wal.watermark())
+    }
+
+    /// Highest locally fsynced sequence. An operational metric; visibility
+    /// decisions belong to [`Self::commit_sequence`].
     pub fn durable_sequence(&self) -> u64 {
         self.wal.durable_sequence()
     }
@@ -529,22 +595,23 @@ impl Engine {
 
     pub fn health(&self) -> EngineHealth {
         let wal_write_failures = self.wal.write_failures();
-        let durable_through = self.wal.durable_sequence();
+        let committed_through = self.commit_sequence();
         EngineHealth {
             ready: self.poisoned.is_none()
                 && wal_write_failures == 0
-                && durable_through >= self.state.applied_through,
+                && committed_through >= self.state.applied_through,
             poisoned_sequence: self.poisoned,
             applied_through: self.state.applied_through,
-            durable_through,
+            committed_through,
+            durable_through: self.wal.durable_sequence(),
             wal_write_failures,
             wal_queue_rejections: self.wal.queue_rejections(),
             wal_flushes: self.wal.flush_count(),
         }
     }
 
-    /// Submits a command and returns once its record is durable.
-    pub async fn submit_durable(&mut self, command: Command) -> Result<Outcome, EngineError> {
+    /// Submits a command and returns once its record is committed.
+    pub async fn submit_committed(&mut self, command: Command) -> Result<Outcome, EngineError> {
         self.submit(command, 0)?.confirm().await
     }
 
@@ -567,17 +634,17 @@ impl Engine {
                 outcome,
                 wal_sequence,
             } => {
-                // The original record may still be queued behind group
-                // commit; a retry must not confirm before it does.
-                let durability = if self.wal.durable_sequence() >= wal_sequence {
-                    Durability::Reached
+                // The original record may still be short of commitment; a
+                // retry must not confirm before it commits.
+                let progress = if self.commit_sequence() >= wal_sequence {
+                    CommitProgress::Reached
                 } else {
-                    Durability::Watermark(self.wal.watermark(), wal_sequence)
+                    CommitProgress::Watermark(self.commit_watermark(), wal_sequence)
                 };
                 return Ok(Commit {
                     sequence: wal_sequence,
                     outcome,
-                    durability,
+                    progress,
                     record: None,
                 });
             }
@@ -603,7 +670,7 @@ impl Engine {
         let bytes = record::encode(&record)?;
         let (sequence, durable) = self.wal.append(bytes)?;
 
-        // State advances before the fsync resolves so the next command plans
+        // State advances before the record commits so the next command plans
         // against it; the caller owes the client a `confirm()` before acking.
         // If applying our own record fails, the log and this process disagree
         // about what the record means - refuse to serve rather than continue.
@@ -626,7 +693,7 @@ impl Engine {
         Ok(Commit {
             sequence,
             outcome,
-            durability: Durability::Awaiting(durable),
+            progress: CommitProgress::AwaitingLocalFsync(durable),
             record: Some(record),
         })
     }

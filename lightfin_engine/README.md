@@ -135,9 +135,12 @@ WAL directory, and start with a fresh one.
   batch, so throughput is bounded by disk bandwidth and batch size rather than
   per-entry `fsync` latency.
 - **Acknowledgement.** `Engine::submit` returns a `Commit` carrying a
-  durability handle. In-memory state advances immediately so the next command
+  commitment handle. In-memory state advances immediately so the next command
   plans against it, but **a client must not be told the command succeeded
-  until that handle resolves**. `submit_durable` does both.
+  until that handle resolves**. `submit_committed` does both. Single-instance,
+  a record commits when it is locally fsynced; under replication (see
+  `docs/replication.md`) commitment additionally requires quorum durability,
+  and every visibility gate already reads the commit watermark.
 - **Poisoning.** If applying the engine's own record fails, the log and the
   process disagree about what that record means. The engine refuses all
   further work rather than serving state the log does not back; a restart
@@ -170,7 +173,8 @@ operation.
 - **Single instance.** One process is the whole venue.
 - **Blast radius.** A crash or a pathological book stalls every market and
   account at once.
-- **No warm standby.** Replication is not implemented.
+- **No warm standby.** Replication is not implemented yet; the plan is
+  `docs/replication.md`.
 - **No public network API.** The partner-facing REST/WebSocket/FIX gateway owns
   authentication, entitlement checks, and rate limits. It sends trusted,
   sequenced binary commands to Lightfin over the narrow protocol documented in

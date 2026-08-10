@@ -159,6 +159,6 @@ Both are checked in tests after every operation and at every crash boundary:
 - Stop-limit / stop-market, and good-til-date. See the README for why.
 - Amend / cancel-replace.
 - Auction uncrossing.
-- Replication to a warm standby.
+- Replication and automatic failover (planned; see `replication.md`).
 - A public REST/WebSocket/FIX API or a reliable replay/snapshot server; these
   belong to the venue-facing process.

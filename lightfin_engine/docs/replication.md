@@ -111,15 +111,15 @@ lag.
 Rename and re-point every external-visibility gate from "locally durable" to
 "committed", with committed == locally durable in single-instance mode.
 
-- [ ] Engine: `commit_sequence()` as the external gate; `durable_sequence()`
+- [x] Engine: `commit_sequence()` as the external gate; `durable_sequence()`
       remains the local-fsync metric (equal in local mode).
-- [ ] `Commit::confirm` awaits *commitment*; `CommitWatermark` wraps the WAL
+- [x] `Commit::confirm` awaits *commitment*; `CommitWatermark` wraps the WAL
       durable watermark so quorum mode later swaps internals, not call sites.
-- [ ] Reads: `durable_balance`/snapshot gates become committed-read gates
+- [x] Reads: `durable_balance`/snapshot gates become committed-read gates
       (`committed_read_sequence`, `CommittedBalance`).
-- [ ] Health: `committed_through` added; `ready` gates on committed ≥ applied.
-- [ ] Transport: ack + feed publication gate on `commit_sequence()`.
-- [ ] Docs updated; full test suite green with unchanged semantics.
+- [x] Health: `committed_through` added; `ready` gates on committed ≥ applied.
+- [x] Transport: ack + feed publication gate on `commit_sequence()`.
+- [x] Docs updated; full test suite green with unchanged semantics.
 
 ### Phase 2 — WAL as Raft storage
 

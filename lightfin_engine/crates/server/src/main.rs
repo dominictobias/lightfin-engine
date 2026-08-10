@@ -24,9 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use clap::Parser;
 use engine::{Engine, EngineConfig, VenueConfig};
-use lightfin_transport::{
-    MarketDataPublisher, PrivateDataPublisher, UdpServer, UdpServerConfig,
-};
+use lightfin_transport::{MarketDataPublisher, PrivateDataPublisher, UdpServer, UdpServerConfig};
 
 /// Run a single Lightfin engine instance over UDP.
 #[derive(Debug, Parser)]
@@ -79,8 +77,7 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -94,8 +91,8 @@ fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&args.data_dir)
         .with_context(|| format!("creating data dir {}", args.data_dir.display()))?;
 
-    let engine = Engine::open(EngineConfig::new(&args.data_dir, venue))
-        .context("opening engine")?;
+    let engine =
+        Engine::open(EngineConfig::new(&args.data_dir, venue)).context("opening engine")?;
 
     let mut server = UdpServer::bind(args.bind, engine, UdpServerConfig::default())
         .context("binding command socket")?;
@@ -103,15 +100,15 @@ fn main() -> anyhow::Result<()> {
 
     let epoch = args.stream_epoch.unwrap_or_else(start_epoch);
     if let Some(destination) = args.market_data {
-        let socket = UdpSocket::bind(args.market_data_bind).context("binding market-data socket")?;
-        server = server
-            .with_market_data(MarketDataPublisher::new(socket, destination, epoch)?);
+        let socket =
+            UdpSocket::bind(args.market_data_bind).context("binding market-data socket")?;
+        server = server.with_market_data(MarketDataPublisher::new(socket, destination, epoch)?);
         tracing::info!(%destination, epoch, "public market-data feed enabled");
     }
     if let Some(destination) = args.private_data {
-        let socket = UdpSocket::bind(args.private_data_bind).context("binding private-data socket")?;
-        server = server
-            .with_private_data(PrivateDataPublisher::new(socket, destination, epoch)?);
+        let socket =
+            UdpSocket::bind(args.private_data_bind).context("binding private-data socket")?;
+        server = server.with_private_data(PrivateDataPublisher::new(socket, destination, epoch)?);
         tracing::info!(%destination, epoch, "private account feed enabled");
     }
 

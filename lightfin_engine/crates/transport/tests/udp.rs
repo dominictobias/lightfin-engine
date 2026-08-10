@@ -244,7 +244,7 @@ fn commands_are_acknowledged_only_after_durability_and_gaps_are_not_applied() {
             outcome: Outcome::Funded { available_after },
         } => {
             assert_eq!(available_after, 100);
-            assert!(wal_sequence <= server.engine().durable_sequence());
+            assert!(wal_sequence <= server.engine().commit_sequence());
             wal_sequence
         }
         response => panic!("unexpected response: {response:?}"),
@@ -342,7 +342,8 @@ fn health_is_unsequenced_and_reports_the_durable_engine_head() {
         };
         if health.ready {
             assert!(!health.poisoned);
-            assert!(health.durable_through >= health.applied_through);
+            assert!(health.committed_through >= health.applied_through);
+            assert!(health.durable_through >= health.committed_through);
             break;
         }
         assert!(Instant::now() < deadline, "engine did not become ready");

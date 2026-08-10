@@ -60,6 +60,7 @@ type Health struct {
 	Poisoned         bool
 	PoisonedSequence uint64
 	AppliedThrough   uint64
+	CommittedThrough uint64
 	DurableThrough   uint64
 	WALWriteFailures uint64
 	WALQueueRejects  uint64
@@ -128,6 +129,7 @@ func DecodeResponse(buf []byte) (ResponseFrame, error) {
 			Ready: ready, Poisoned: poisoned,
 			PoisonedSequence: r.u64(),
 			AppliedThrough:   r.u64(),
+			CommittedThrough: r.u64(),
 			DurableThrough:   r.u64(),
 			WALWriteFailures: r.u64(),
 			WALQueueRejects:  r.u64(),

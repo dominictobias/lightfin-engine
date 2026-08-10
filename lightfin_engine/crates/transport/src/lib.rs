@@ -4,7 +4,7 @@
 //! a deployment owns its thread, CPU affinity, idle strategy, and shutdown
 //! policy. [`UdpServer::poll`] drains a bounded receive batch, submits each
 //! in-order command to the single engine writer, and emits responses whose
-//! WAL sequence is durable. All per-command storage is preallocated.
+//! WAL sequence is committed. All per-command storage is preallocated.
 
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -37,9 +37,9 @@ const RECEIVE_BUFFER_LEN: usize = wire::MAX_COMMAND_DATAGRAM_LEN + 1;
 
 #[derive(Debug, Clone, Copy)]
 pub struct UdpServerConfig {
-    /// Maximum durable responses retained while group commit is in flight.
+    /// Maximum responses retained while their records await commitment.
     pub pending_capacity: usize,
-    /// Maximum datagrams accepted in one poll before durability is checked.
+    /// Maximum datagrams accepted in one poll before commitment is checked.
     pub receive_batch: usize,
 }
 
@@ -170,13 +170,13 @@ impl UdpServer {
         self.counters
     }
 
-    /// Drains one bounded batch and flushes every newly durable response.
+    /// Drains one bounded batch and flushes every newly committed response.
     ///
     /// `now_millis` is read once by the embedding process and used for every
     /// place command in this batch. It becomes the durable execution time.
     pub fn poll(&mut self, now_millis: u64) -> Result<PollResult, TransportError> {
         let sent_before = self.counters.responses_sent;
-        self.flush_durable()?;
+        self.flush_committed()?;
         let mut received = 0;
         while received < self.config.receive_batch {
             match self.socket.recv_from(&mut self.receive_buffer) {
@@ -206,7 +206,7 @@ impl UdpServer {
                 Err(error) => return Err(error.into()),
             }
         }
-        self.flush_durable()?;
+        self.flush_committed()?;
         Ok(PollResult {
             received,
             sent: (self.counters.responses_sent - sent_before) as usize,
@@ -232,6 +232,7 @@ impl UdpServer {
                         poisoned: health.poisoned_sequence.is_some(),
                         poisoned_sequence: health.poisoned_sequence.unwrap_or(0),
                         applied_through: health.applied_through,
+                        committed_through: health.committed_through,
                         durable_through: health.durable_through,
                         wal_write_failures: health.wal_write_failures,
                         wal_queue_rejections: health.wal_queue_rejections,
@@ -244,7 +245,7 @@ impl UdpServer {
         if let wire::Request::Balance(query) = frame.message {
             return match self
                 .engine
-                .durable_balance(AccountId(query.account_id), AssetId(query.asset_id))
+                .committed_balance(AccountId(query.account_id), AssetId(query.asset_id))
             {
                 Ok(balance) => self.send_immediate(
                     source,
@@ -371,7 +372,7 @@ impl UdpServer {
         // non-empty queue holds earlier records that have not been published
         // yet, and publishing this one first would put the market and private
         // feeds out of WAL order with no packet gap for consumers to detect.
-        if self.pending.is_empty() && wal_sequence <= self.engine.durable_sequence() {
+        if self.pending.is_empty() && wal_sequence <= self.engine.commit_sequence() {
             self.publish_record(wal_sequence, record.as_ref());
             return self.send_immediate(destination, frame);
         }
@@ -398,11 +399,11 @@ impl UdpServer {
         Ok(())
     }
 
-    fn flush_durable(&mut self) -> Result<(), TransportError> {
-        let durable = self.engine.durable_sequence();
+    fn flush_committed(&mut self) -> Result<(), TransportError> {
+        let committed = self.engine.commit_sequence();
         let ready = self
             .pending
-            .partition_point(|pending| pending.wal_sequence <= durable);
+            .partition_point(|pending| pending.wal_sequence <= committed);
         // Entries are removed only after being processed. Returning mid-drain
         // would silently discard the rest of the drained range, and with it
         // the feed publication of records that would then never be published.

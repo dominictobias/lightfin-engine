@@ -186,6 +186,10 @@ pub struct EngineHealth {
     pub poisoned: bool,
     pub poisoned_sequence: u64,
     pub applied_through: u64,
+    /// Highest sequence that may be externally visible. Single-instance this
+    /// equals `durable_through`; under replication it is the quorum commit
+    /// index.
+    pub committed_through: u64,
     pub durable_through: u64,
     pub wal_write_failures: u64,
     pub wal_queue_rejections: u64,
@@ -512,6 +516,7 @@ pub fn encode_response(frame: &Frame<Response>, output: &mut [u8]) -> Result<usi
             writer.zeros(6);
             writer.u64(health.poisoned_sequence);
             writer.u64(health.applied_through);
+            writer.u64(health.committed_through);
             writer.u64(health.durable_through);
             writer.u64(health.wal_write_failures);
             writer.u64(health.wal_queue_rejections);
@@ -559,6 +564,7 @@ pub fn decode_response(input: &[u8]) -> Result<Frame<Response>, CodecError> {
                 poisoned,
                 poisoned_sequence: reader.u64()?,
                 applied_through: reader.u64()?,
+                committed_through: reader.u64()?,
                 durable_through: reader.u64()?,
                 wal_write_failures: reader.u64()?,
                 wal_queue_rejections: reader.u64()?,
@@ -1328,6 +1334,7 @@ mod tests {
             poisoned: false,
             poisoned_sequence: 0,
             applied_through: 20,
+            committed_through: 18,
             durable_through: 18,
             wal_write_failures: 0,
             wal_queue_rejections: 3,

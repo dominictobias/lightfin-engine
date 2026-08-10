@@ -116,21 +116,21 @@ func main() {
 	if health, err := seller.Health(); err != nil {
 		log.Printf("health query failed: %v", err)
 	} else {
-		log.Printf("engine health: ready=%v applied_through=%d durable_through=%d flushes=%d",
-			health.Ready, health.AppliedThrough, health.DurableThrough, health.WALFlushes)
+		log.Printf("engine health: ready=%v applied_through=%d committed_through=%d flushes=%d",
+			health.Ready, health.AppliedThrough, health.CommittedThrough, health.WALFlushes)
 	}
 
 	time.Sleep(200 * time.Millisecond)
 	log.Printf("done")
 }
 
-// waitForReady polls health until the engine reports its initial state durable.
+// waitForReady polls health until the engine reports its initial state committed.
 func waitForReady(c *gateway.Client) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		health, err := c.Health()
 		if err == nil && health.Ready {
-			log.Printf("engine ready (durable_through=%d)", health.DurableThrough)
+			log.Printf("engine ready (committed_through=%d)", health.CommittedThrough)
 			return
 		}
 		if time.Now().After(deadline) {

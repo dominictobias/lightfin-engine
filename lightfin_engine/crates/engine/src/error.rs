@@ -95,7 +95,7 @@ pub enum EngineError {
     CommandExpired(CommandId),
 }
 
-/// Why the engine cannot currently serve a durable point-in-time read.
+/// Why the engine cannot currently serve a committed point-in-time read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ReadError {
     #[error("unknown market {0}")]
@@ -105,11 +105,11 @@ pub enum ReadError {
     Poisoned { sequence: u64 },
 
     #[error(
-        "engine state is not yet durable: applied through {applied_through}, durable through {durable_through}"
+        "engine state is not yet committed: applied through {applied_through}, committed through {committed_through}"
     )]
-    NotDurable {
+    NotCommitted {
         applied_through: u64,
-        durable_through: u64,
+        committed_through: u64,
     },
 
     #[error("the WAL writer has failed")]

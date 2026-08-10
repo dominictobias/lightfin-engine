@@ -74,7 +74,7 @@ async fn record_lifecycle(dir: &Path) -> Vec<Vec<u8>> {
     {
         let mut engine = open(dir);
         for command in lifecycle() {
-            engine.submit_durable(command).await.unwrap();
+            engine.submit_committed(command).await.unwrap();
         }
     }
     wal::replay(dir)
@@ -253,7 +253,7 @@ async fn a_crash_mid_lifecycle_lets_the_same_commands_be_retried_cleanly() {
         // Replay every command from the start, exactly as a reconnecting set
         // of clients would.
         for command in lifecycle() {
-            engine.submit_durable(command).await.unwrap();
+            engine.submit_committed(command).await.unwrap();
         }
 
         assert_eq!(
@@ -311,7 +311,7 @@ async fn a_torn_final_write_is_dropped_rather_than_half_applied() {
     // prefix rather than from the torn entry.
     let mut engine = engine;
     engine
-        .submit_durable(limit(
+        .submit_committed(limit(
             cmd(2, 1),
             order(2, 1),
             BUYER,
@@ -331,18 +331,18 @@ async fn many_interleaved_trades_conserve_value_across_a_restart() {
     {
         let mut engine = open(dir.path());
         engine
-            .submit_durable(deposit(cmd(0, 1), SELLER, BTC, qty(1_000)))
+            .submit_committed(deposit(cmd(0, 1), SELLER, BTC, qty(1_000)))
             .await
             .unwrap();
         engine
-            .submit_durable(deposit(cmd(0, 2), BUYER, USD, price(1_000_000)))
+            .submit_committed(deposit(cmd(0, 2), BUYER, USD, price(1_000_000)))
             .await
             .unwrap();
 
         // Rest a ladder of asks, then sweep it with crossing buys.
         for step in 0..10_u64 {
             engine
-                .submit_durable(limit(
+                .submit_committed(limit(
                     cmd(1, step + 1),
                     order(1, step + 1),
                     SELLER,
@@ -355,7 +355,7 @@ async fn many_interleaved_trades_conserve_value_across_a_restart() {
         }
         for step in 0..10_u64 {
             engine
-                .submit_durable(limit(
+                .submit_committed(limit(
                     cmd(2, step + 1),
                     order(2, step + 1),
                     BUYER,
