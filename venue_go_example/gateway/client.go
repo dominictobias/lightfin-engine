@@ -10,7 +10,6 @@
 package gateway
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -157,14 +156,12 @@ func (c *Client) commit(encode func(seq uint64) []byte) (protocol.Committed, err
 		}
 		resp, err := c.await(c.clientID, seq)
 		if err != nil {
-			if isTimeout(err) {
-				// The ack may have been lost, or this node may be down or no
-				// longer the leader. Try another node and resend the same
-				// sequence; dedupe makes the retry safe.
-				c.rotate()
-				continue
-			}
-			return protocol.Committed{}, err
+			// A timeout (lost ack, or a silent non-leader), or a hard error
+			// like connection-refused from a node that has died: move to
+			// another node and resend the same sequence. Dedupe makes the
+			// retry safe.
+			c.rotate()
+			continue
 		}
 		switch m := resp.(type) {
 		case protocol.Committed:
@@ -234,11 +231,9 @@ func (c *Client) exchangeUnsequenced(datagram []byte, echoClientID uint32, echoS
 		}
 		resp, err := c.await(echoClientID, echoSeq)
 		if err != nil {
-			if isTimeout(err) {
-				c.rotate()
-				continue
-			}
-			return nil, err
+			// Timeout or a hard error from a dead node: try another node.
+			c.rotate()
+			continue
 		}
 		// A leader-only read (balance) reached a non-leader: follow the
 		// redirect. Health is answered everywhere and never lands here.
@@ -272,9 +267,4 @@ func (c *Client) await(clientID uint32, seq uint64) (protocol.Response, error) {
 		}
 		return frame.Response, nil
 	}
-}
-
-func isTimeout(err error) bool {
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
 }
