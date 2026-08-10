@@ -1,21 +1,22 @@
 # Replication and automatic failover
 
-Working plan. Phases are ordered; each lands green and committable on its own.
-Checkboxes track progress.
+Lightfin provides high availability through a three-node Raft cluster. This
+document describes its safety guarantees, replication model, failover
+behavior, and deployment requirements.
 
-## Goal
+## Guarantees
 
-Make high availability an engine guarantee instead of a deployment suggestion:
+High availability is an engine guarantee rather than a deployment suggestion:
 
 > Whenever a client has received `Committed`, that command survives every
 > permitted single-node failure, partition, election, and restart — and no
 > externally visible effect ever comes from an uncommitted record.
 
-Targets: RPO = 0 for acknowledged commands under any single failure; RTO in
-low single-digit seconds (election + term barrier + gateway rediscovery +
-feed resnapshot).
+The design provides RPO = 0 for acknowledged commands under any single-node
+failure. Expected RTO is in the low single-digit seconds and consists of the
+election, term barrier, gateway rediscovery, and feed resnapshot.
 
-## Architecture decision
+## Architecture
 
 Three full Lightfin replicas on separate failure domains form one
 single-leader replicated state machine using Raft. Lightfin is unusually well
@@ -23,25 +24,25 @@ suited: each command is already one complete deterministic WAL transition, so
 the Raft log entry _is_ the existing WAL record in a consensus envelope, and
 followers never re-match — they persist and apply recorded decisions.
 
-The crucial semantic change:
+Commitment has the following meaning throughout the engine:
 
 > A command is **committed** only once its record is durable on a quorum
 > (leader fsync + at least one follower fsync) — not merely fsynced locally.
 > Every external effect (acknowledgement, market-data event, private effect,
 > committed read) gates on the commit index.
 
-Decisions, with rationale:
+The cluster uses the following components and policies:
 
 - **Consensus core: `raft-rs` (tikv).** It is a pure, I/O-free state machine
   driven by `tick()` / `step()` / `ready()` / `advance()` — exactly the shape
   of the existing synchronous polling loop. Storage, transport, fsync
   ordering, and snapshotting stay in Lightfin, where the correctness actually
-  lives. OpenRaft rejected: async-centric and owns too much of the
-  storage/commit lifecycle. Hand-rolled election rejected: indefensible risk
-  for a venue core. Gate: a short spike implementing `raft::Storage` over the
-  WAL (phase 2); OpenRaft is the fallback if that fights us.
+  lives. `crates/consensus` drives a `RawNode` over `WalStorage` from the
+  synchronous loop. `protoc` is required at build time for the Raft prost
+  codec.
 - **Static membership: exactly three voters.** No automatic reconfiguration
-  initially; learner-based membership change is a later, separate project.
+  or learner catch-up mode is supported. Replacing a voter is a manual
+  operational procedure.
 - **Leader keeps speculative apply.** The leader appends proposals, applies
   them to memory immediately so the next command plans against current state,
   and releases acks/events as the commit index advances. On leadership loss,
@@ -50,10 +51,10 @@ Decisions, with rationale:
   This matches the existing poison/fail-stop philosophy.
 - **Replica transport: TCP.** Persistent connections between the three nodes,
   length-prefixed frames carrying Raft messages. UDP remains for the client
-  planes only. In-flight replication window is bounded (cap + shed); never
-  race framed reads inside `select!`.
-- **Followers redirect, not proxy.** The wire protocol gains
-  `NotLeader { term, leader_addr }`. The gateway already retries with the
+  planes only. The in-flight replication window is bounded with a cap-and-shed
+  policy, and framed reads are serialized.
+- **Followers redirect, not proxy.** The wire protocol uses
+  `NotLeader { term, leader }`. The gateway retries with the
   same `(client_id, sequence)`, and dedupe makes retry-after-failover return
   the original durable outcome, so redirection is clean and latency honest.
 - **Feed epochs come from the Raft term**, not wall clock. A new leader means
@@ -66,10 +67,10 @@ Decisions, with rationale:
   index; the commit index advances in batches. Commit latency becomes roughly
   max(local fsync, RTT + fastest follower fsync); throughput is preserved by
   pipelining.
-- **Reused primitives.** The durable leader-term file grows into Raft
-  HardState; `Wal::install_snapshot` becomes consensus snapshot install; the
-  checkpoint barrier keeps its role. Snapshots additionally record last
-  included (index, term) and membership.
+- **Durable consensus state.** Raft HardState is persisted alongside the WAL,
+  `Wal::install_snapshot` installs consensus snapshots, and the checkpoint
+  barrier prevents snapshots beyond the commit index. Snapshots record the
+  last included index and term as well as membership.
 - **Supervision: systemd per host, not a scheduler.** Membership is static —
   three voters whose ids are bound to their WAL on a named host's local NVMe —
   so there is nothing for a scheduler to place or reschedule: a node cannot
@@ -94,8 +95,7 @@ Decisions, with rationale:
 | published | Ack sent; market-data and private effects emitted, in WAL order |
 
 Single-instance mode is the degenerate case: committed == locally durable.
-That equivalence is the phase 1 refactor and keeps the crash suite meaningful
-throughout.
+The same commitment gates are used in both modes.
 
 ### Ready to serve commands
 
@@ -112,106 +112,91 @@ Health/status additionally reports: node_id, cluster_id, role, term,
 leader_id, last_log_index, commit_index, applied_index, per-peer replication
 lag.
 
-## Delivery phases
+## Replication and storage
 
-### Phase 1 — commit-gate refactor (no behavior change)
+The WAL is the Raft storage layer. Segments begin with a magic/version header
+and contain term-tagged entries in the form
+`[len][index][term][crc][payload]`. The WAL supports suffix truncation through
+`truncate_from(index)` so a follower can discard entries that conflict with a
+new leader's log.
 
-Rename and re-point every external-visibility gate from "locally durable" to
-"committed", with committed == locally durable in single-instance mode.
+Raft HardState `(term, vote, commit)` is stored durably. Snapshot metadata
+records the last included index and term together with cluster membership.
+Checkpoints and snapshots are created only at or below the commit index. A
+checkpoint that requires `applied_index == commit_index` is deferred while the
+leader is busy; reclamation waits, but correctness does not.
 
-- [x] Engine: `commit_sequence()` as the external gate; `durable_sequence()`
-      remains the local-fsync metric (equal in local mode).
-- [x] `Commit::confirm` awaits _commitment_; `CommitWatermark` wraps the WAL
-      durable watermark so quorum mode later swaps internals, not call sites.
-- [x] Reads: `durable_balance`/snapshot gates become committed-read gates
-      (`committed_read_sequence`, `CommittedBalance`).
-- [x] Health: `committed_through` added; `ready` gates on committed ≥ applied.
-- [x] Transport: ack + feed publication gate on `commit_sequence()`.
-- [x] Docs updated; full test suite green with unchanged semantics.
+Replicas communicate over persistent TCP connections using length-prefixed
+Raft messages and a bounded in-flight window. The leader writes a batch to its
+WAL while streaming it to followers. Followers group-fsync received entries
+and acknowledge their highest durable index. Once a quorum has persisted an
+entry, Raft advances the commit index and `commit_sequence()` allows its
+effects to become visible. Followers apply committed records through the same
+`EngineState::apply` path used by the leader.
 
-### Phase 2 — WAL as Raft storage
+## Elections and failover
 
-- [x] Segment format: header (magic, version) + term-tagged entries
-      `[len][index][term][crc][payload]`. Breaking format change, no
-      migration (pre-alpha).
-- [x] Suffix truncation: `truncate_from(index)` for leader-change conflicts —
-      the one operation the append-only WAL never needed.
-- [x] HardState `(term, vote, commit)` durably stored, replacing
-      `leader-term.bin`; snapshot metadata gains last included (index, term)
-      and membership.
-- [x] Spike: implement `raft::Storage` (`initial_state`, `entries`, `term`,
-      `first_index`, `last_index`, `snapshot`) over the WAL. Decision gate:
-      raft-rs confirmed or fall back to OpenRaft. **Outcome: raft-rs
-      confirmed** - `crates/consensus` drives a RawNode over `WalStorage`
-      from a synchronous loop; note `protoc` is now a build prerequisite.
+Randomized election timeouts are driven by the server polling loop. Pre-vote
+reduces disruptive term changes, and `check_quorum` makes a leader step down
+when it is partitioned into a minority. `bootstrap_campaign` is an optional,
+one-shot accelerator for the first election of a new cluster; it has no role
+in later failovers.
 
-### Phase 3 — replication live, elections off
+A newly elected leader does not serve commands until it commits a no-op entry
+in its current term. The server loop then opens the leader engine. When a
+leader is deposed, the server rebuilds a follower engine from the committed
+prefix, which discards any speculative suffix that could not be committed.
 
-- [x] TCP replication plane: persistent peer connections, length-prefixed
-      Raft messages, bounded in-flight window.
-- [x] Quorum commit drives `commit_sequence()`; follower append + group fsync + ack; leader advances commit index in batches.
-- [x] Forced-leader configuration (elections disabled); manual failover by
-      restarting with a promoted config.
-- [x] Checkpoint/snapshot only at or below the commit index (quiesced:
-      applied == commit; a busy leader defers reclamation, never correctness).
-- [x] Follower applies committed records through the same
-      `EngineState::apply`.
+A follower responds to commands with `NotLeader { term, leader }`, where
+`leader` is the current leader's command-plane address. Gateways follow this
+redirect and rotate through configured nodes on timeout. Peer configuration
+uses `id=replication_addr@command_addr`, allowing a Raft node id to resolve to
+the corresponding redirect target.
 
-### Phase 4 — automatic failover
+Health responses expose `is_leader`, `term`, and `leader_id` in addition to
+the replication indexes and readiness state. The feed `stream_epoch` is the
+Raft term. When leadership changes, the new leader sets both feeds to the new
+term and restarts their packet sequences, causing consumers to resnapshot
+before resuming.
 
-- [x] Elections on: real randomized election timeouts ticked from the poll
-      loop, pre-vote enabled, and `check_quorum` so a leader partitioned into a
-      minority steps down. `bootstrap_campaign` is a one-shot accelerator for a
-      fresh cluster's first election and has no bearing on failover. The
-      forced-leader wiring and its manual-promotion test become automatic
-      failover.
-- [x] New-term no-op barrier before `ready` (a node serves only once
-      `leader_ready` - its term barrier committed); the server loop follows the
-      consensus role, opening a leader engine on promotion and rebuilding a
-      follower engine from the committed prefix when deposed, discarding the
-      speculative suffix it can no longer commit.
-- [x] Wire protocol: `NotLeader { term, leader }` carrying the leader's
-      command-plane address; extended health (`is_leader`, `term`,
-      `leader_id`); the gateway follows redirects and rotates on timeout. Peers
-      are configured as `id=replication_addr@command_addr` so the leader id
-      maps to a redirect target.
-- [x] `stream_epoch` = Raft term: a new leader retunes both feeds to its term
-      and restarts their packet sequences, so consumers resnapshot and resume.
-- [x] ReadIndex-confirmed committed reads: a balance read is queued and served
-      only after a quorum round trip confirms this node still leads, so a
-      deposed or partitioned leader never answers stale.
+Committed balance reads use Raft ReadIndex. A read remains queued until a
+quorum round trip confirms that the node is still the leader, preventing a
+deposed or partitioned leader from answering with stale state.
 
-### Phase 5 — snapshot transfer and rejoin
+## Snapshot transfer and replica rejoin
 
-- [x] Lagging/rebuilt replica: snapshot install (`Wal::install_snapshot`) +
-      WAL suffix stream. When a follower falls behind the leader's compacted
-      log, raft ships the leader's snapshot; the receiver resets its WAL to the
-      snapshot boundary (discarding every superseded segment), rebuilds its
-      engine from the CRC-verified snapshot payload, and resumes applying the
-      streamed suffix. The driver surfaces the install through
-      `take_installed_snapshot`; the server loop rebuilds the follower engine.
-- [ ] Learner (non-voting) catch-up mode; membership change stays manual.
+When a follower falls behind the leader's compacted log, Raft transfers the
+leader's snapshot before streaming the remaining WAL suffix. The receiver
+installs it with `Wal::install_snapshot`, resets its WAL to the snapshot
+boundary, and discards superseded segments. It then rebuilds its engine from
+the CRC-verified snapshot payload and resumes applying committed suffix
+entries. The consensus driver exposes a completed installation through
+`take_installed_snapshot`, which prompts the server loop to rebuild the
+follower engine.
 
-### Phase 6 — torture testing
+Cluster membership remains static during this process. All members are
+voters; learner nodes and automatic membership changes are not supported.
 
-- [x] Partition matrix (leader isolated, follower isolated, full mesh loss),
-      driven through bidirectional peer cuts on the real TCP replication plane.
-- [x] Process pause (SIGSTOP) and resume — the deposed-leader case; the test
-      stops polling the leader while its peers elect, then verifies resume
-      drains stale proposals and rebuilds from the committed prefix.
-- [x] Disk stall and disk-full on each role. A deterministic WAL fault
-      controller blocks immediately before `fsync` or returns `ENOSPC`;
-      watermarks and acknowledgements remain closed, and a healthy pair keeps
-      quorum when the failed role is a follower.
-- [x] Crash matrix at every stage boundary (proposed/durable/committed/
-      applied/published), single-node and rolling.
-- [x] The defining invariant test, automated: acknowledged ⇒ survives every
-      permitted single failure; uncommitted ⇒ never externally visible. The
-      consensus suite exercises recovery and retries; the transport suite
-      independently proves an applied-but-uncommitted record emits neither an
-      acknowledgement nor a private feed event and is dropped on demotion.
+## Failure testing
 
-## Deployment sketch (systemd)
+The automated consensus and transport suites cover:
+
+- Leader isolation, follower isolation, and full-mesh partition loss using
+  bidirectional cuts on the TCP replication plane.
+- Process pause and resume, including a paused leader that returns after its
+  peers have elected a replacement. On resume, stale proposals are drained and
+  state is rebuilt from the committed prefix.
+- Disk stalls and `ENOSPC` on leaders and followers. A deterministic WAL fault
+  controller blocks immediately before `fsync` or returns `ENOSPC`, ensuring
+  commitment watermarks and acknowledgements remain closed. A healthy pair
+  retains quorum when the failed node is a follower.
+- Crashes at each record lifecycle boundary — proposed, durable, committed,
+  applied, and published — both on a single node and during rolling failures.
+- The defining invariant: every acknowledged command survives each permitted
+  single failure, while an uncommitted command produces neither an
+  acknowledgement nor a private feed event and is discarded on demotion.
+
+## Deployment with systemd
 
 Three machines, independent local NVMe. Each host runs one Lightfin process
 under a `Restart=always` systemd unit — its whole job is to keep the process
@@ -253,7 +238,7 @@ raft prost codec). A fleet already on Nomad/k8s can run these same three units
 under it, treating each as pinned to its host and volume — but nothing here
 requires a scheduler.
 
-## Costs accepted
+## Tradeoffs
 
 - Commit latency rises from one local group fsync to a LAN round trip plus
   the fastest follower's fsync. That is the price of RPO = 0 with safe
