@@ -55,6 +55,11 @@ go run . \
     --private-data-listen 127.0.0.1:9102
 ```
 
+Against a replicated cluster, pass every node's command address, comma
+separated (`--engine N1:9000,N2:9000,N3:9000`). The client sends to any node,
+follows `NotLeader` redirects to the current leader, and rotates on timeout,
+so it keeps working across an automatic failover without being told who leads.
+
 Expected output (timestamps aside): a resting sell, a crossing buy that trades
 against it, the matching public trade and private fills, and the settled
 balances — buyer −30 USD / +0.001 BTC, seller +30 USD / −0.001 BTC.

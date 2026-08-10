@@ -152,13 +152,27 @@ Rename and re-point every external-visibility gate from "locally durable" to
 
 ### Phase 4 — automatic failover
 
-- [ ] Elections on (pre-vote enabled); tick from the poll loop.
-- [ ] New-term no-op barrier before `ready`; deposed leader rebuilds from the
-      committed prefix.
-- [ ] Wire protocol: `NotLeader { term, leader_addr }`; extended health;
-      gateway rediscovery.
-- [ ] `stream_epoch` = Raft term; consumers resnapshot on epoch change.
-- [ ] ReadIndex-confirmed committed reads.
+- [x] Elections on: real randomized election timeouts ticked from the poll
+      loop, pre-vote enabled, and `check_quorum` so a leader partitioned into a
+      minority steps down. `bootstrap_campaign` is a one-shot accelerator for a
+      fresh cluster's first election and has no bearing on failover. The
+      forced-leader wiring and its manual-promotion test become automatic
+      failover.
+- [x] New-term no-op barrier before `ready` (a node serves only once
+      `leader_ready` - its term barrier committed); the server loop follows the
+      consensus role, opening a leader engine on promotion and rebuilding a
+      follower engine from the committed prefix when deposed, discarding the
+      speculative suffix it can no longer commit.
+- [x] Wire protocol: `NotLeader { term, leader }` carrying the leader's
+      command-plane address; extended health (`is_leader`, `term`,
+      `leader_id`); the gateway follows redirects and rotates on timeout. Peers
+      are configured as `id=replication_addr@command_addr` so the leader id
+      maps to a redirect target.
+- [x] `stream_epoch` = Raft term: a new leader retunes both feeds to its term
+      and restarts their packet sequences, so consumers resnapshot and resume.
+- [x] ReadIndex-confirmed committed reads: a balance read is queued and served
+      only after a quorum round trip confirms this node still leads, so a
+      deposed or partitioned leader never answers stale.
 
 ### Phase 5 — snapshot transfer and rejoin
 
@@ -181,9 +195,29 @@ Rename and re-point every external-visibility gate from "locally durable" to
 Three machines, independent local NVMe. One Nomad server + client per
 machine (Nomad's own Raft quorum is separate from Lightfin's). Lightfin runs
 as a `raw_exec` job: three instances, `distinct_hosts`, host volume per node
-for the WAL directory, static ports for command/replication planes. Nomad
-restarts crashed processes and rolls upgrades; Lightfin elects its own
+for the WAL directory, static ports for the command and replication planes.
+Nomad restarts crashed processes and rolls upgrades; Lightfin elects its own
 leader. The gateway follows `NotLeader` redirects and health.
+
+Each instance is told its own id and replication bind, and every peer as
+`--peer id=replication_addr@command_addr` — the command address is what a
+`NotLeader` redirect points a client at. One node may carry `--force-leader`
+as a `bootstrap_campaign` hint so a fresh cluster elects promptly; it is not
+required and does not affect failover. A three-node job then looks like:
+
+```
+lightfin --node-id 1 --repl-bind N1:7001 --bind N1:9000 \
+         --peer 2=N2:7001@N2:9000 --peer 3=N3:7001@N3:9000 --force-leader
+lightfin --node-id 2 --repl-bind N2:7001 --bind N2:9000 \
+         --peer 1=N1:7001@N1:9000 --peer 3=N3:7001@N3:9000
+lightfin --node-id 3 --repl-bind N3:7001 --bind N3:9000 \
+         --peer 1=N1:7001@N1:9000 --peer 2=N2:7001@N2:9000
+```
+
+Nomad never chooses the leader — consensus does. Discovery is in-protocol
+(`NotLeader` plus health), so no Consul dependency: a gateway is configured
+with all three command addresses, sends to any, and is redirected to the
+current leader. `protoc` is a build prerequisite (the raft prost codec).
 
 ## Costs accepted
 
