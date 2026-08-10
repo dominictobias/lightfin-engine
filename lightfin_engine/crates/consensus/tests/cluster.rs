@@ -147,6 +147,7 @@ struct Node {
     failed: Arc<AtomicU64>,
     proposal_tx: SyncSender<Proposal>,
     engine: Option<Engine>,
+    confirmed_reads: Vec<(u64, u64)>,
 }
 
 impl Node {
@@ -214,7 +215,15 @@ impl Node {
             failed,
             proposal_tx,
             engine: None,
+            confirmed_reads: Vec::new(),
         }
+    }
+
+    fn confirmed_read(&self, token: u64) -> Option<u64> {
+        self.confirmed_reads
+            .iter()
+            .find(|(t, _)| *t == token)
+            .map(|(_, index)| *index)
     }
 
     fn replicated_log(&self, next_sequence: u64) -> ReplicatedLog {
@@ -269,6 +278,7 @@ impl Node {
                 engine.apply_committed(entry.index, &entry.payload).unwrap();
             }
         }
+        self.confirmed_reads.extend(self.driver.take_confirmed_reads());
     }
 
     async fn stop(self) -> PathBuf {
@@ -648,5 +658,43 @@ async fn automatic_failover_preserves_committed_state_and_dedupe() {
     assert_eq!(
         cluster.node(follower).engine().balance(SELLER, USD).available,
         amt(400)
+    );
+}
+
+#[tokio::test]
+async fn a_read_index_confirms_under_quorum_and_stalls_without_it() {
+    let root = tempfile::tempdir().unwrap();
+    let addresses: Vec<(u64, SocketAddr)> =
+        [1u64, 2, 3].into_iter().zip(free_addresses(3)).collect();
+    let mut cluster = boot_cluster(root.path(), &addresses).await;
+
+    let commit = cluster
+        .commit_on_leader(1, deposit(cmd(1, 1), SELLER, BTC, 10))
+        .await;
+    let committed_sequence = commit.sequence;
+
+    // A read index confirms via a quorum round trip; it lands at or beyond
+    // the committed sequence, which is exactly the linearizable-read barrier.
+    cluster.node_mut(1).driver.request_read_index(1);
+    cluster
+        .drive_until("read index confirmed under quorum", |cluster| {
+            cluster.node(1).confirmed_read(1).is_some()
+        })
+        .await;
+    assert!(cluster.node(1).confirmed_read(1).unwrap() >= committed_sequence);
+
+    // Lose the quorum: a read index can no longer be confirmed, so a minority
+    // leader cannot serve a linearizable read even though it still thinks it
+    // leads (check_quorum is off in these pinned-leader tests).
+    cluster.remove(2).await;
+    cluster.remove(3).await;
+    cluster.node_mut(1).driver.request_read_index(2);
+    for _ in 0..50 {
+        cluster.pump_all().await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(
+        cluster.node(1).confirmed_read(2).is_none(),
+        "a minority leader must not confirm a read index"
     );
 }

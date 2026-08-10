@@ -309,6 +309,9 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
         open_follower_engine(&driver, &storage, &engine_config, &proposal_tx, &committed, &failed)?;
     let mut server = build_server(follower, args)?;
     server.set_leader(false);
+    // Committed reads must be confirmed by a consensus ReadIndex before they
+    // are served, so a deposed or partitioned leader cannot answer stale.
+    server.set_confirm_reads(true);
     let mut serving = false;
 
     let ctrl_c = tokio::signal::ctrl_c();
@@ -370,6 +373,15 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
             leader_id,
             leader_addresses.get(&leader_id).copied(),
         );
+
+        // Linearizable committed reads: hand each queued read a ReadIndex, and
+        // feed back confirmations for the transport to serve on a later poll.
+        for token in server.take_unsubmitted_read_tokens() {
+            driver.request_read_index(token);
+        }
+        for (token, read_index) in driver.take_confirmed_reads() {
+            server.confirm_read(token, read_index);
+        }
 
         let applied_any = !entries.is_empty();
         for entry in entries {

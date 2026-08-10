@@ -10,9 +10,9 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 
 use engine::{
-    AccountId, AssetId, CancelOrder, ClientId, Command, CommandId, Disposition, Engine,
-    EngineError, Funding, MarketId, OrderId, OrderType, Outcome, PlaceOrder, Rejection, Side,
-    TimeInForce,
+    AccountId, AssetId, CancelOrder, ClientId, Command, CommandId, CommittedBalance, Disposition,
+    Engine, EngineError, Funding, MarketId, OrderId, OrderType, Outcome, PlaceOrder, ReadError,
+    Rejection, Side, TimeInForce,
 };
 use lightfin_protocol as wire;
 use thiserror::Error;
@@ -90,6 +90,24 @@ struct PendingResponse {
     record: Option<engine::record::Record>,
 }
 
+/// A committed read awaiting linearizable confirmation. Under replication a
+/// balance read is not answered from local state alone: the server loop hands
+/// its `token` to the consensus driver, which confirms via a quorum round trip
+/// that this node still leads, and only then is the read served - so a deposed
+/// or partitioned leader cannot answer with stale state.
+struct PendingRead {
+    token: u64,
+    /// Set once the driver returns to `false` after submitting to raft.
+    submitted: bool,
+    /// Set once the driver confirms the read index for this token.
+    confirmed: bool,
+    destination: SocketAddr,
+    client_id: u32,
+    sequence: u64,
+    account: AccountId,
+    asset: AssetId,
+}
+
 /// One trusted UDP endpoint driving one single-writer engine.
 pub struct UdpServer {
     socket: UdpSocket,
@@ -115,6 +133,12 @@ pub struct UdpServer {
     /// Command-plane address of the current leader, if known, for `NotLeader`
     /// redirection.
     leader_addr: Option<SocketAddr>,
+    /// Whether committed reads must be confirmed by a consensus ReadIndex
+    /// before being served. Off single-instance (a local durable read is
+    /// already linearizable); on under replication.
+    confirm_reads: bool,
+    next_read_token: u64,
+    pending_reads: Vec<PendingRead>,
 }
 
 impl UdpServer {
@@ -152,6 +176,9 @@ impl UdpServer {
             term: 0,
             leader_id: 0,
             leader_addr: None,
+            confirm_reads: false,
+            next_read_token: 1,
+            pending_reads: Vec::new(),
         })
     }
 
@@ -202,13 +229,63 @@ impl UdpServer {
         leader_id: u64,
         leader_addr: Option<SocketAddr>,
     ) {
-        if !is_leader && self.is_leader {
-            self.pending.clear();
-        }
+        let lost_leadership = !is_leader && self.is_leader;
         self.is_leader = is_leader;
         self.term = term;
         self.leader_id = leader_id;
         self.leader_addr = leader_addr;
+        if lost_leadership {
+            self.pending.clear();
+            // Redirect in-flight reads to wherever leadership went (using the
+            // freshly set term/leader) instead of leaving clients to time out.
+            self.redirect_pending_reads();
+        }
+    }
+
+    /// Turns on ReadIndex confirmation for committed reads (replicated mode).
+    pub fn set_confirm_reads(&mut self, confirm_reads: bool) {
+        self.confirm_reads = confirm_reads;
+    }
+
+    /// Tokens for reads that still need a ReadIndex submitted to the consensus
+    /// driver. The server loop hands each to `ReplicaDriver::request_read_index`.
+    pub fn take_unsubmitted_read_tokens(&mut self) -> Vec<u64> {
+        let mut tokens = Vec::new();
+        for read in &mut self.pending_reads {
+            if !read.submitted {
+                read.submitted = true;
+                tokens.push(read.token);
+            }
+        }
+        tokens
+    }
+
+    /// Records a driver ReadIndex confirmation for `token`. The read is served
+    /// by a later poll, once the engine is quiesced at or beyond the read
+    /// index (`committed_balance` succeeds).
+    pub fn confirm_read(&mut self, token: u64, _read_index: u64) {
+        if let Some(read) = self.pending_reads.iter_mut().find(|read| read.token == token) {
+            read.confirmed = true;
+        }
+    }
+
+    /// Answers every in-flight read with `NotLeader`; used when leadership is
+    /// lost so a client retries at the new leader instead of timing out.
+    fn redirect_pending_reads(&mut self) {
+        let reads = std::mem::take(&mut self.pending_reads);
+        for read in reads {
+            let _ = self.send_immediate(
+                read.destination,
+                wire::Frame {
+                    client_id: read.client_id,
+                    sequence: read.sequence,
+                    message: wire::Response::NotLeader {
+                        term: self.term,
+                        leader: self.leader_addr,
+                    },
+                },
+            );
+        }
     }
 
     /// Retunes both feeds to `stream_epoch`, restarting their packet
@@ -265,6 +342,7 @@ impl UdpServer {
         }
         let sent_before = self.counters.responses_sent;
         self.flush_committed()?;
+        self.flush_confirmed_reads()?;
         let mut received = 0;
         while received < self.config.receive_batch {
             match self.socket.recv_from(&mut self.receive_buffer) {
@@ -394,23 +472,37 @@ impl UdpServer {
         }
 
         if let wire::Request::Balance(query) = frame.message {
-            return match self
-                .engine
-                .committed_balance(AccountId(query.account_id), AssetId(query.asset_id))
-            {
+            let account = AccountId(query.account_id);
+            let asset = AssetId(query.asset_id);
+            if self.confirm_reads {
+                // Under replication a committed read is served only after a
+                // ReadIndex confirms this node still leads. Queue it; the
+                // server loop submits the token and a later poll answers.
+                if self.pending_reads.len() >= self.config.pending_capacity {
+                    return self.protocol_error(
+                        source,
+                        &frame,
+                        wire::ProtocolErrorCode::EngineUnavailable,
+                    );
+                }
+                let token = self.next_read_token;
+                self.next_read_token = self.next_read_token.wrapping_add(1);
+                self.pending_reads.push(PendingRead {
+                    token,
+                    submitted: false,
+                    confirmed: false,
+                    destination: source,
+                    client_id: frame.client_id,
+                    sequence: frame.sequence,
+                    account,
+                    asset,
+                });
+                return Ok(());
+            }
+            return match self.engine.committed_balance(account, asset) {
                 Ok(balance) => self.send_immediate(
                     source,
-                    wire::Frame {
-                        client_id: frame.client_id,
-                        sequence: frame.sequence,
-                        message: wire::Response::Balance(wire::BalanceSnapshot {
-                            wal_sequence: balance.wal_sequence,
-                            account_id: balance.account.0,
-                            asset_id: balance.asset.0,
-                            available: balance.balance.available,
-                            reserved: balance.balance.reserved,
-                        }),
-                    },
+                    balance_frame(frame.client_id, frame.sequence, balance),
                 ),
                 Err(_) => {
                     self.protocol_error(source, &frame, wire::ProtocolErrorCode::EngineUnavailable)
@@ -591,6 +683,50 @@ impl UdpServer {
         result
     }
 
+    /// Answers reads whose ReadIndex the driver has confirmed. Leadership is
+    /// proven; the read is served once the engine is quiesced at or beyond the
+    /// read index (`committed_balance` succeeds - on a leader that holds
+    /// exactly when there is no speculative gap, so the state is committed and
+    /// includes the confirmed index). A confirmed read on a still-speculative
+    /// leader is retained and retried on a later poll.
+    fn flush_confirmed_reads(&mut self) -> Result<(), TransportError> {
+        let mut index = 0;
+        while index < self.pending_reads.len() {
+            if !self.pending_reads[index].confirmed {
+                index += 1;
+                continue;
+            }
+            let read = &self.pending_reads[index];
+            match self.engine.committed_balance(read.account, read.asset) {
+                Ok(balance) => {
+                    let frame = balance_frame(read.client_id, read.sequence, balance);
+                    let destination = read.destination;
+                    self.pending_reads.remove(index);
+                    self.send_immediate(destination, frame)?;
+                }
+                Err(ReadError::NotCommitted { .. }) => {
+                    // Leadership is confirmed but a speculative suffix is still
+                    // uncommitted; serve once the leader quiesces.
+                    index += 1;
+                }
+                Err(_) => {
+                    let read = self.pending_reads.remove(index);
+                    self.send_immediate(
+                        read.destination,
+                        wire::Frame {
+                            client_id: read.client_id,
+                            sequence: read.sequence,
+                            message: wire::Response::ProtocolError(
+                                wire::ProtocolErrorCode::EngineUnavailable,
+                            ),
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn publish_record(&mut self, wal_sequence: u64, record: Option<&engine::record::Record>) {
         if let Some(record) = record {
             if let Some(publisher) = &mut self.market_data {
@@ -686,6 +822,24 @@ fn to_engine_command(
         wire::Request::Health | wire::Request::Balance(_) => {
             Err(wire::ProtocolErrorCode::InvalidField)
         }
+    }
+}
+
+fn balance_frame(
+    client_id: u32,
+    sequence: u64,
+    balance: CommittedBalance,
+) -> wire::Frame<wire::Response> {
+    wire::Frame {
+        client_id,
+        sequence,
+        message: wire::Response::Balance(wire::BalanceSnapshot {
+            wal_sequence: balance.wal_sequence,
+            account_id: balance.account.0,
+            asset_id: balance.asset.0,
+            available: balance.balance.available,
+            reserved: balance.balance.reserved,
+        }),
     }
 }
 

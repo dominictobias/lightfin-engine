@@ -135,6 +135,11 @@ pub struct ReplicaDriver {
     last_tick: Instant,
     last_campaign: Option<Instant>,
     shed_messages: u64,
+    /// Read indices confirmed since the last drain: `(token, read_index)`.
+    /// A confirmation means a quorum acknowledged this node's leadership at or
+    /// beyond `read_index`; the caller serves the linearizable read once its
+    /// applied index reaches it.
+    confirmed_reads: Vec<(u64, u64)>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -198,6 +203,7 @@ impl ReplicaDriver {
             last_tick: Instant::now(),
             last_campaign: None,
             shed_messages: 0,
+            confirmed_reads: Vec::new(),
             tasks,
         })
     }
@@ -270,6 +276,16 @@ impl ReplicaDriver {
             return Ok(committed_entries);
         }
         let mut ready = self.node.ready();
+
+        // Linearizable-read confirmations: a quorum has acknowledged this
+        // node's leadership at each read index. The 8-byte context is the
+        // caller's token.
+        for read_state in ready.take_read_states() {
+            if let Ok(token) = read_state.request_ctx.as_slice().try_into() {
+                self.confirmed_reads
+                    .push((u64::from_le_bytes(token), read_state.index));
+            }
+        }
 
         // Leader appends and probes may go out immediately; commitment
         // still requires quorum fsyncs, so this never widens visibility.
@@ -345,6 +361,25 @@ impl ReplicaDriver {
 
     pub fn commit_index(&self) -> u64 {
         self.node.raft.raft_log.committed
+    }
+
+    /// Requests a linearizable-read confirmation, tagged with `token`. A
+    /// confirmation is a quorum round trip proving this node still leads, so a
+    /// partitioned or deposed leader can never confirm one and thus never
+    /// serves a stale committed read. A no-op off the leader; the caller
+    /// redirects instead. The confirmation surfaces from
+    /// [`Self::take_confirmed_reads`] in a later poll.
+    pub fn request_read_index(&mut self, token: u64) {
+        if self.node.raft.state == StateRole::Leader {
+            self.node.read_index(token.to_le_bytes().to_vec());
+        }
+    }
+
+    /// Drains the read indices confirmed since the last call as
+    /// `(token, read_index)`. The caller serves each read once its applied
+    /// index reaches `read_index` and it still leads.
+    pub fn take_confirmed_reads(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.confirmed_reads)
     }
 
     pub fn last_index(&self) -> u64 {

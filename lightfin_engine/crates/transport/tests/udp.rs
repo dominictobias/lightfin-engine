@@ -816,3 +816,117 @@ fn a_non_leader_redirects_commands_and_answers_health() {
         100
     );
 }
+
+#[test]
+fn a_committed_read_is_served_only_after_readindex_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = server(dir.path());
+    let client = client();
+    // Replicated-style: reads need a ReadIndex confirmation, and this node
+    // leads.
+    server.set_confirm_reads(true);
+    server.set_leadership(true, 1, 1, None);
+
+    // Fund the account so the read has something to return.
+    let dep = exchange(&mut server, &client, deposit(1, 100));
+    assert!(matches!(dep.message, Response::Committed { .. }));
+
+    // Send a balance query. It is queued, not answered, until confirmed.
+    let query = Frame {
+        client_id: 7,
+        sequence: 0,
+        message: Request::Balance(lightfin_protocol::BalanceQuery {
+            account_id: 44,
+            asset_id: 1,
+        }),
+    };
+    let mut bytes = [0; lightfin_protocol::MAX_DATAGRAM_LEN];
+    let len = encode_request(&query, &mut bytes).unwrap();
+    client
+        .send_to(&bytes[..len], server.local_addr().unwrap())
+        .unwrap();
+    // Poll until the query is ingested, asserting it is never answered.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let polled = server.poll(0).unwrap();
+        match client.recv_from(&mut bytes) {
+            Ok(_) => panic!("served a committed read before ReadIndex confirmation"),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("receive failed: {error}"),
+        }
+        if polled.received > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "server did not receive the query");
+    }
+    // A few more polls: still no answer without a confirmation.
+    for _ in 0..3 {
+        server.poll(0).unwrap();
+        assert!(matches!(
+            client.recv_from(&mut bytes),
+            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    // The server surfaces the read's token for the driver; confirm it.
+    let tokens = server.take_unsubmitted_read_tokens();
+    assert_eq!(tokens.len(), 1, "the queued read should need one ReadIndex");
+    server.confirm_read(tokens[0], server.engine().commit_sequence());
+
+    // Now a poll serves the balance.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        server.poll(0).unwrap();
+        match client.recv_from(&mut bytes) {
+            Ok((n, _)) => {
+                let response = decode_response(&bytes[..n]).unwrap();
+                match response.message {
+                    Response::Balance(balance) => {
+                        assert_eq!(balance.available, 100);
+                        assert_eq!(balance.account_id, 44);
+                        break;
+                    }
+                    other => panic!("unexpected response: {other:?}"),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("receive failed: {error}"),
+        }
+        assert!(Instant::now() < deadline, "confirmed read was never served");
+    }
+
+    // Losing leadership redirects any further in-flight read. Re-encode the
+    // query: `bytes` now holds the previous response.
+    let len = encode_request(&query, &mut bytes).unwrap();
+    client
+        .send_to(&bytes[..len], server.local_addr().unwrap())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if server.poll(0).unwrap().received > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "server did not receive the query");
+    }
+    let leader: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+    server.set_leadership(false, 2, 3, Some(leader));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        server.poll(0).unwrap();
+        match client.recv_from(&mut bytes) {
+            Ok((n, _)) => {
+                assert_eq!(
+                    decode_response(&bytes[..n]).unwrap().message,
+                    Response::NotLeader {
+                        term: 2,
+                        leader: Some(leader),
+                    }
+                );
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("receive failed: {error}"),
+        }
+        assert!(Instant::now() < deadline, "in-flight read was not redirected");
+    }
+}
