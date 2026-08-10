@@ -264,98 +264,145 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
     )
     .await
     .context("starting consensus driver")?;
-    tracing::info!(node_id, %repl_bind, force_leader = args.force_leader, "replication plane ready");
+    tracing::info!(node_id, %repl_bind, bootstrap_campaign = args.force_leader, "replication plane ready");
+
+    // The command plane binds once for the process's whole life. The engine
+    // inside it is swapped on every role change and only served while this
+    // node leads; a follower drains its socket and drops (active `NotLeader`
+    // redirection replaces the drop in a later step). We start as a follower
+    // rebuilt from the committed prefix and let the loop promote us if and
+    // when we win leadership.
+    let follower =
+        open_follower_engine(&driver, &storage, &engine_config, &proposal_tx, &committed, &failed)?;
+    let mut server = build_server(follower, args)?;
+    server.set_leader(false);
+    let mut serving = false;
 
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
     let idle = Duration::from_micros(args.idle_micros);
     let mut checkpoint = checkpoint_interval(args.checkpoint_secs);
 
-    if args.force_leader {
-        // Serve nothing until leadership and its term barrier are committed:
-        // only then is the committed prefix complete, and only then may the
-        // engine assign log indexes itself.
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut ctrl_c => return Ok(()),
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-            }
-            driver.poll().await.context("awaiting leadership")?;
-            if driver.leader_ready() {
-                break;
-            }
+    loop {
+        let received = server.poll(now_millis())?.received;
+        let entries = driver.poll().await.context("replication")?;
+
+        // Role transitions. A node promoted to leader opens a fresh leader
+        // engine numbering the next log index and begins serving once its
+        // term barrier is committed (`leader_ready`). A deposed leader
+        // rebuilds a follower engine from the committed prefix - discarding
+        // the speculative suffix it can no longer commit - and stops serving.
+        if serving && !driver.is_leader() {
+            let follower = open_follower_engine(
+                &driver,
+                &storage,
+                &engine_config,
+                &proposal_tx,
+                &committed,
+                &failed,
+            )?;
+            server.swap_engine(follower);
+            server.set_leader(false);
+            serving = false;
+            tracing::warn!(
+                term = driver.term(),
+                "stepped down; rebuilt engine from the committed prefix"
+            );
+        } else if !serving && driver.leader_ready() {
+            let leader = open_leader_engine(
+                &driver,
+                &storage,
+                &engine_config,
+                &proposal_tx,
+                &committed,
+                &failed,
+            )?;
+            server.swap_engine(leader);
+            server.set_leader(true);
+            serving = true;
+            tracing::info!(
+                term = driver.term(),
+                "leadership established; serving command plane"
+            );
         }
-        tracing::info!(term = driver.term(), "leadership established");
 
-        let log = ReplicatedLog::new(
-            storage.shared_wal(),
-            driver.last_index() + 1,
-            proposal_tx,
-            PROPOSAL_QUEUE_CAPACITY,
-            committed.clone(),
-            failed.clone(),
-        );
-        let engine = Engine::open_replicated(engine_config, log, driver.commit_index(), true)
-            .context("opening engine")?;
-        let mut server = build_server(engine, args)?;
-
-        loop {
-            let received = server.poll(now_millis())?.received;
-            for entry in driver.poll().await.context("replication")? {
-                // A live leader applied these at propose time; after a
-                // restart this is the catch-up path.
-                server
-                    .apply_committed(entry.index, &entry.payload)
-                    .context("applying committed record")?;
-            }
-            let wait = if received == 0 { idle } else { Duration::ZERO };
-            tokio::select! {
-                biased;
-                _ = &mut ctrl_c => break,
-                _ = checkpoint.tick() => {
-                    checkpoint_replicated(&mut driver, server.engine()).await;
-                }
-                _ = tokio::time::sleep(wait) => {}
-            }
+        let applied_any = !entries.is_empty();
+        for entry in entries {
+            // A live leader applied these speculatively at propose time; a
+            // follower (or a just-rebuilt engine) applies them here.
+            // `apply_committed` skips anything at or below `applied_through`.
+            server
+                .apply_committed(entry.index, &entry.payload)
+                .context("applying committed record")?;
         }
-    } else {
-        // A follower holds a warm engine fed exclusively by committed
-        // records; `proposal_tx` stays unused (and alive) by design.
-        let log = ReplicatedLog::new(
-            storage.shared_wal(),
-            storage.last_log_index() + 1,
-            proposal_tx,
-            PROPOSAL_QUEUE_CAPACITY,
-            committed.clone(),
-            failed.clone(),
-        );
-        let mut engine = Engine::open_replicated(engine_config, log, replay_through, false)
-            .context("opening engine")?;
 
-        loop {
-            let entries = driver.poll().await.context("replication")?;
-            let applied_any = !entries.is_empty();
-            for entry in entries {
-                engine
-                    .apply_committed(entry.index, &entry.payload)
-                    .context("applying committed record")?;
+        let wait = if received == 0 && !applied_any {
+            idle
+        } else {
+            Duration::ZERO
+        };
+        tokio::select! {
+            biased;
+            _ = &mut ctrl_c => break,
+            _ = checkpoint.tick() => {
+                checkpoint_replicated(&mut driver, server.engine()).await;
             }
-            let wait = if applied_any { Duration::ZERO } else { idle };
-            tokio::select! {
-                biased;
-                _ = &mut ctrl_c => break,
-                _ = checkpoint.tick() => {
-                    checkpoint_replicated(&mut driver, &engine).await;
-                }
-                _ = tokio::time::sleep(wait) => {}
-            }
+            _ = tokio::time::sleep(wait) => {}
         }
     }
 
     driver.shutdown().await;
     tracing::info!("shutdown complete");
     Ok(())
+}
+
+/// Opens a leader engine numbering the next log index from the current head,
+/// replaying through the commit index. `propose_binding` is true so a fresh
+/// cluster's first leader writes the venue binding; a re-elected leader finds
+/// it already committed and does not re-propose.
+fn open_leader_engine(
+    driver: &ReplicaDriver,
+    storage: &WalStorage,
+    config: &EngineConfig,
+    proposals: &std::sync::mpsc::SyncSender<engine::Proposal>,
+    committed: &Arc<AtomicU64>,
+    failed: &Arc<AtomicU64>,
+) -> anyhow::Result<engine::Engine> {
+    let log = ReplicatedLog::new(
+        storage.shared_wal(),
+        driver.last_index() + 1,
+        proposals.clone(),
+        PROPOSAL_QUEUE_CAPACITY,
+        committed.clone(),
+        failed.clone(),
+    );
+    engine::Engine::open_replicated(config.clone(), log, driver.commit_index(), true)
+        .context("opening leader engine")
+}
+
+/// Opens a follower engine that only applies committed records. Replay stops
+/// at the commit index (bounded by the local head), so a deposed leader's
+/// uncommitted speculative suffix never shapes visible state; the driver
+/// re-feeds those records if and when raft commits them.
+fn open_follower_engine(
+    driver: &ReplicaDriver,
+    storage: &WalStorage,
+    config: &EngineConfig,
+    proposals: &std::sync::mpsc::SyncSender<engine::Proposal>,
+    committed: &Arc<AtomicU64>,
+    failed: &Arc<AtomicU64>,
+) -> anyhow::Result<engine::Engine> {
+    let replay_through = driver.commit_index().min(storage.last_log_index());
+    let log = ReplicatedLog::new(
+        storage.shared_wal(),
+        storage.last_log_index() + 1,
+        proposals.clone(),
+        PROPOSAL_QUEUE_CAPACITY,
+        committed.clone(),
+        failed.clone(),
+    );
+    engine::Engine::open_replicated(config.clone(), log, replay_through, false)
+        .context("opening follower engine")
 }
 
 /// Checkpoints committed state when the engine is quiesced (applied ==

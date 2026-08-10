@@ -749,3 +749,61 @@ fn private_events_are_durable_replayable_and_support_balance_bootstrap() {
     .unwrap();
     assert_eq!(after_snapshot.len(), 3);
 }
+
+#[test]
+fn a_non_leader_drops_commands_until_it_is_promoted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = server(dir.path());
+    let client = client();
+
+    // Demote: the command plane stays bound but must not serve order entry.
+    server.set_leader(false);
+    assert!(!server.is_leader());
+
+    // A command sent to a non-leader is drained and dropped: no response, and
+    // engine state is untouched. (Active `NotLeader` redirection replaces the
+    // silent drop in a later step.)
+    let mut bytes = [0; lightfin_protocol::MAX_DATAGRAM_LEN];
+    let len = encode_request(&deposit(1, 100), &mut bytes).unwrap();
+    client
+        .send_to(&bytes[..len], server.local_addr().unwrap())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < deadline {
+        assert_eq!(
+            server.poll(1_700_000_000_000).unwrap().sent,
+            0,
+            "a non-leader must not answer commands"
+        );
+        match client.recv_from(&mut bytes) {
+            Ok(_) => panic!("a non-leader answered a command"),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("receive failed: {error}"),
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        server.engine().balance(AccountId(44), AssetId(1)).available,
+        0,
+        "a dropped command never reaches the engine"
+    );
+
+    // Promote: the client's retry (same client_id, sequence) is now served
+    // and committed as a fresh command.
+    server.set_leader(true);
+    assert!(server.is_leader());
+    let response = exchange(&mut server, &client, deposit(1, 100));
+    assert!(matches!(
+        response.message,
+        Response::Committed {
+            outcome: Outcome::Funded {
+                available_after: 100
+            },
+            ..
+        }
+    ));
+    assert_eq!(
+        server.engine().balance(AccountId(44), AssetId(1)).available,
+        100
+    );
+}

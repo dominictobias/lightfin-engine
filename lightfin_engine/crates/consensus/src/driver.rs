@@ -15,10 +15,9 @@
 //! accelerator that lets a designated node campaign immediately on a fresh
 //! cluster rather than waiting out a timeout; it has no bearing on failover.
 //!
-//! Deposing a *live* leader that has been partitioned into a minority
-//! (`check_quorum`, so it steps down instead of serving stale state) lands
-//! with the dynamic-role server loop, where a stepped-down leader rebuilds
-//! its engine from the committed prefix.
+//! `check_quorum` deposes a *live* leader that has been partitioned into a
+//! minority - it steps down instead of serving stale state, and the server
+//! loop then rebuilds its engine from the committed prefix.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -63,6 +62,12 @@ pub struct DriverConfig {
     /// timeout. It stops the moment any leader exists and never overrides an
     /// ordinary election, so it only speeds a fresh cluster's first election.
     pub bootstrap_campaign: bool,
+    /// Whether a leader that stops hearing from a quorum steps down on its own
+    /// (raft `check_quorum`). Production wants this: a partitioned or
+    /// superseded leader must stop serving. Tests that pin a fixed leader and
+    /// drive the cluster in bursts disable it, since bursty polling can
+    /// fast-forward ticks and depose a perfectly healthy leader.
+    pub check_quorum: bool,
     /// Wall-clock length of one raft tick.
     pub tick_interval: Duration,
     /// How often a bootstrapping node retries its campaign while the cluster
@@ -79,6 +84,7 @@ impl DriverConfig {
             listen,
             peers,
             bootstrap_campaign: false,
+            check_quorum: true,
             tick_interval: Duration::from_millis(100),
             campaign_interval: Duration::from_secs(3),
             outbound_queue: 4096,
@@ -151,6 +157,12 @@ impl ReplicaDriver {
             heartbeat_tick: HEARTBEAT_TICKS,
             applied,
             pre_vote: true,
+            // A leader that stops hearing from a quorum steps down on its own
+            // election timeout, so a partitioned or superseded leader stops
+            // acting as one. The server loop then rebuilds the deposed node's
+            // engine from the committed prefix - the safety backstop behind
+            // honest leadership and the reason a live minority never serves.
+            check_quorum: config.check_quorum,
             ..Default::default()
         };
         let logger = slog::Logger::root(slog::Discard, slog::o!());

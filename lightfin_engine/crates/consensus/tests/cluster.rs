@@ -187,6 +187,10 @@ impl Node {
             .collect();
         let mut config = DriverConfig::new(id, listen, peers);
         config.bootstrap_campaign = bootstrap_campaign;
+        // These tests pin a fixed leader and drive the cluster in bursts;
+        // check_quorum plus fast bursty ticks would depose a healthy leader.
+        // The deposed-live-leader path is exercised by the server-level loop.
+        config.check_quorum = false;
         config.tick_interval = Duration::from_millis(10);
         config.campaign_interval = Duration::from_millis(200);
 

@@ -101,6 +101,11 @@ pub struct UdpServer {
     counters: TransportCounters,
     market_data: Option<MarketDataPublisher>,
     private_data: Option<PrivateDataPublisher>,
+    /// Whether this node may serve commands. Single-instance is always true;
+    /// under replication only the leader serves, and the value tracks the
+    /// consensus role so a deposed leader stops accepting order entry the
+    /// instant it loses leadership.
+    is_leader: bool,
 }
 
 impl UdpServer {
@@ -134,6 +139,7 @@ impl UdpServer {
             counters: TransportCounters::default(),
             market_data: None,
             private_data: None,
+            is_leader: true,
         })
     }
 
@@ -153,6 +159,36 @@ impl UdpServer {
 
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    pub fn engine_mut(&mut self) -> &mut Engine {
+        &mut self.engine
+    }
+
+    pub fn is_leader(&self) -> bool {
+        self.is_leader
+    }
+
+    /// Sets whether this node serves commands. Losing leadership drops any
+    /// acknowledgements still queued against the old term's commit watermark:
+    /// a deposed leader cannot honor them, and the client's retry replays the
+    /// durable outcome on the new leader (or is processed fresh if it never
+    /// committed). Feed publication follows the same watermark, so nothing is
+    /// emitted for records the old leader never committed.
+    pub fn set_leader(&mut self, is_leader: bool) {
+        if !is_leader && self.is_leader {
+            self.pending.clear();
+        }
+        self.is_leader = is_leader;
+    }
+
+    /// Replaces the engine on a role change - a promoted follower installs a
+    /// fresh leader engine numbering the next log index; a deposed leader
+    /// installs a follower engine rebuilt from the committed prefix. Any
+    /// pending acknowledgements belong to the old engine and are dropped.
+    pub fn swap_engine(&mut self, engine: Engine) {
+        self.pending.clear();
+        self.engine = engine;
     }
 
     /// Applies a committed record fed by the consensus driver (see
@@ -183,6 +219,9 @@ impl UdpServer {
     /// `now_millis` is read once by the embedding process and used for every
     /// place command in this batch. It becomes the durable execution time.
     pub fn poll(&mut self, now_millis: u64) -> Result<PollResult, TransportError> {
+        if !self.is_leader {
+            return self.drain_as_non_leader();
+        }
         let sent_before = self.counters.responses_sent;
         self.flush_committed()?;
         let mut received = 0;
@@ -219,6 +258,29 @@ impl UdpServer {
             received,
             sent: (self.counters.responses_sent - sent_before) as usize,
             pending: self.pending.len(),
+        })
+    }
+
+    /// Drains one receive batch while this node is not the leader. Datagrams
+    /// are counted and dropped: order entry cannot be served, and a client
+    /// that reaches a non-leader times out and retries elsewhere. (Active
+    /// `NotLeader` redirection replaces the drop in a later step.)
+    fn drain_as_non_leader(&mut self) -> Result<PollResult, TransportError> {
+        let mut received = 0;
+        while received < self.config.receive_batch {
+            match self.socket.recv_from(&mut self.receive_buffer) {
+                Ok(_) => {
+                    received += 1;
+                    self.counters.datagrams_received += 1;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(PollResult {
+            received,
+            sent: 0,
+            pending: 0,
         })
     }
 
