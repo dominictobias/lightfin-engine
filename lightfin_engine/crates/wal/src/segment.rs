@@ -315,29 +315,33 @@ pub(crate) fn truncate_entries_from(dir: &Path, from_index: u64) -> Result<(), W
     Ok(())
 }
 
+/// Removes every segment file in `dir`. This is the consensus
+/// snapshot-transfer path: an installed snapshot supersedes the entire local
+/// log, so no existing entry survives. The caller (the writer thread) reopens
+/// a fresh active segment starting after the snapshot boundary afterwards.
+pub(crate) fn discard_all_segments(dir: &Path) -> Result<(), WalError> {
+    let mut removed_any = false;
+    for (_, path) in list_segments(dir)? {
+        fs::remove_file(&path)?;
+        removed_any = true;
+    }
+    if removed_any {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Reclaims complete, closed segments covered by `snapshot_seq`. The last
 /// segment is retained because it may be the writer's active file. Callers
 /// use a writer checkpoint before this function, so that last segment starts
 /// strictly after the snapshot boundary.
 pub(crate) fn prune_segments_through(dir: &Path, snapshot_seq: u64) -> Result<usize, WalError> {
-    prune_segments(dir, snapshot_seq, true)
-}
-
-/// Removes every segment fully covered by a newly installed snapshot. This is
-/// only safe when no writer has the directory open (the replication receiver
-/// uses it before lazily opening its local WAL).
-pub(crate) fn discard_segments_through(dir: &Path, snapshot_seq: u64) -> Result<usize, WalError> {
-    prune_segments(dir, snapshot_seq, false)
-}
-
-fn prune_segments(dir: &Path, snapshot_seq: u64, retain_last: bool) -> Result<usize, WalError> {
     let segments = list_segments(dir)?;
     let mut removed = 0;
-    let candidate_count = if retain_last {
-        segments.len().saturating_sub(1)
-    } else {
-        segments.len()
-    };
+    // The last segment is always the writer's (possibly active) file; it
+    // starts strictly after the snapshot boundary once the caller has
+    // checkpointed, so it is never a compaction candidate.
+    let candidate_count = segments.len().saturating_sub(1);
     for (_, path) in segments.iter().take(candidate_count) {
         if max_seq_in_segment(path)?.is_none_or(|max_seq| max_seq <= snapshot_seq) {
             fs::remove_file(path)?;

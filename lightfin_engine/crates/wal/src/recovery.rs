@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use crate::error::WalError;
 use crate::segment::{
-    HeaderOutcome, ReadOutcome, WalEntry, discard_segments_through, entry_error, list_segments,
-    read_entry, read_segment_header,
+    HeaderOutcome, ReadOutcome, WalEntry, entry_error, list_segments, read_entry,
+    read_segment_header,
 };
 
 /// Replays every durable entry in `dir`, in sequence order, across all
@@ -140,16 +140,6 @@ pub fn write_snapshot(dir: &Path, seq: u64, term: u64, bytes: &[u8]) -> Result<(
             let _ = fs::remove_file(&path);
         }
     }
-    Ok(())
-}
-
-/// Installs a snapshot into an offline WAL directory and discards every old
-/// segment it supersedes. This is used to fast-forward a lagging replication
-/// standby before its writer is opened. The snapshot is written and fsynced
-/// first, so a crash during segment deletion still leaves a recoverable state.
-pub fn install_snapshot(dir: &Path, seq: u64, term: u64, bytes: &[u8]) -> Result<(), WalError> {
-    write_snapshot(dir, seq, term, bytes)?;
-    discard_segments_through(dir, seq)?;
     Ok(())
 }
 

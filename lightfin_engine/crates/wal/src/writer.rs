@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 use crate::error::WalError;
-use crate::recovery::{latest_snapshot_seq, read_hard_state};
+use crate::recovery::{latest_snapshot_seq, read_hard_state, write_snapshot};
 use crate::segment::{
-    ENTRY_HEADER_BYTES, EntryKind, MAX_ENTRY_BYTES, SEGMENT_MAGIC, entry_crc,
+    ENTRY_HEADER_BYTES, EntryKind, MAX_ENTRY_BYTES, SEGMENT_MAGIC, discard_all_segments, entry_crc,
     prune_segments_through, repair_tail_and_max_seq, segment_path, truncate_entries_from,
 };
 
@@ -194,6 +194,15 @@ enum WriterMessage {
     /// `from_seq`.
     Truncate {
         from_seq: u64,
+        ack: oneshot::Sender<()>,
+    },
+    /// A FIFO barrier that discards the entire local log - the consensus
+    /// snapshot-transfer path, where an installed snapshot supersedes every
+    /// existing entry. Everything queued before it is fsynced first (and
+    /// immediately discarded); the next append lands in a fresh segment
+    /// starting at `next_start_seq`.
+    InstallSnapshot {
+        next_start_seq: u64,
         ack: oneshot::Sender<()>,
     },
 }
@@ -444,6 +453,46 @@ impl Wal {
             *next_seq = from_seq;
         }
         ack_rx.await.map_err(|_| WalError::Closed)?;
+        Ok(())
+    }
+
+    /// Fast-forwards this log to a consensus snapshot: durably records the
+    /// caller-owned `payload` as the state at (`index`, `term`), discards
+    /// every existing segment - the snapshot supersedes the whole local log -
+    /// and restarts appends at `index + 1`.
+    ///
+    /// This is the replication snapshot-transfer path: a follower so far
+    /// behind that the leader has already compacted the entries it needs
+    /// receives the leader's snapshot instead of a log suffix. Returns once
+    /// the reset is durable, so the next append (the streamed suffix) lands in
+    /// a fresh segment. The snapshot file is written and fsynced before any
+    /// segment is removed, so a crash mid-discard still recovers the snapshot
+    /// and replay skips the superseded prefix.
+    pub async fn install_snapshot(
+        &self,
+        index: u64,
+        term: u64,
+        payload: &[u8],
+    ) -> Result<(), WalError> {
+        write_snapshot(&self.dir, index, term, payload)?;
+        let next_start_seq = next_sequence(index)?;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        {
+            let mut next_seq = self.next_seq.lock().expect("wal next_seq mutex poisoned");
+            // Later suffix entries carry their own raft term; keep the stamp
+            // monotone so a term is never lowered underneath them.
+            self.set_term(term);
+            self.enqueue(WriterMessage::InstallSnapshot {
+                next_start_seq,
+                ack: ack_tx,
+            })?;
+            *next_seq = next_start_seq;
+        }
+        ack_rx.await.map_err(|_| WalError::Closed)?;
+        // Everything through the snapshot index is durable via the snapshot
+        // file. The driver polls single-threaded, so no append races this
+        // store; the next flush publishes a strictly higher sequence.
+        self.durable_sequence.store(index, Ordering::Release);
         Ok(())
     }
 
@@ -766,6 +815,18 @@ fn handle_control(
             // are gone. Release-ordered like an ordinary flush publication.
             let durable = durable_sequence.load(Ordering::Acquire);
             durable_sequence.store(durable.min(from_seq - 1), Ordering::Release);
+            let _ = ack.send(());
+        }
+        WriterMessage::InstallSnapshot {
+            next_start_seq,
+            ack,
+        } => {
+            // Flush the active segment before it is unlinked, then drop every
+            // segment: the installed snapshot (already durable) supersedes the
+            // whole log. The next append starts a fresh segment after it.
+            segment.fsync()?;
+            discard_all_segments(dir)?;
+            *segment = SegmentWriter::open_new(dir, next_start_seq, segment_max_bytes)?;
             let _ = ack.send(());
         }
         WriterMessage::Append(_) => unreachable!("appends are batched by the caller"),

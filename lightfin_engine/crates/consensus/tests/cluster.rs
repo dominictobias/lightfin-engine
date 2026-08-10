@@ -148,6 +148,7 @@ struct Node {
     proposal_tx: SyncSender<Proposal>,
     engine: Option<Engine>,
     confirmed_reads: Vec<(u64, u64)>,
+    snapshot_installs: u64,
 }
 
 impl Node {
@@ -216,6 +217,7 @@ impl Node {
             proposal_tx,
             engine: None,
             confirmed_reads: Vec::new(),
+            snapshot_installs: 0,
         }
     }
 
@@ -270,9 +272,16 @@ impl Node {
         self.engine.as_mut().expect("engine opened")
     }
 
-    /// One replication turn: poll the driver and apply whatever committed.
+    /// One replication turn: poll the driver and apply whatever committed. A
+    /// snapshot installed this turn fast-forwarded a lagging replica past its
+    /// compacted log, so its engine is rebuilt from the snapshot before the
+    /// streamed suffix is applied (mirroring the server loop).
     async fn pump(&mut self) {
         let entries = self.driver.poll().await.unwrap();
+        if self.driver.take_installed_snapshot().is_some() {
+            self.snapshot_installs += 1;
+            self.open_follower_engine();
+        }
         if let Some(engine) = self.engine.as_mut() {
             for entry in entries {
                 engine.apply_committed(entry.index, &entry.payload).unwrap();
@@ -577,6 +586,79 @@ async fn a_follower_checkpoints_at_the_commit_index_and_restarts_from_it() {
     assert_eq!(
         cluster.node(2).engine().best_ask(MARKET),
         Some((price(100), u128::from(qty_millis(4000))))
+    );
+}
+
+#[tokio::test]
+async fn a_lagging_replica_is_caught_up_by_a_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let addresses: Vec<(u64, SocketAddr)> =
+        [1u64, 2, 3].into_iter().zip(free_addresses(3)).collect();
+    let mut cluster = boot_cluster(root.path(), &addresses).await;
+
+    cluster
+        .commit_on_leader(1, deposit(cmd(1, 1), SELLER, BTC, 10))
+        .await;
+
+    // A follower goes away. The remaining quorum {1, 3} keeps committing, and
+    // then the leader checkpoints - compacting its log past everything the
+    // absent follower has, so its needed entries no longer exist as a suffix.
+    let dir_2 = cluster.remove(2).await;
+    cluster
+        .commit_on_leader(1, deposit(cmd(1, 2), BUYER, USD, 10_000))
+        .await;
+    let resting = cluster
+        .commit_on_leader(
+            1,
+            limit(
+                cmd(2, 1),
+                1,
+                SELLER,
+                Side::Sell,
+                price(100),
+                qty_millis(4000),
+            ),
+        )
+        .await;
+    {
+        let node = cluster.node_mut(1);
+        let (applied, bytes) = node.engine().committed_state_bytes().unwrap();
+        let boundary = node.driver.checkpoint(applied, &bytes).await.unwrap();
+        assert_eq!(boundary, applied, "the leader compacts through its commit");
+    }
+    // The compacted prefix is gone: the leader can no longer serve those
+    // entries as a log suffix, so a rejoining follower must be snapshotted.
+    assert!(
+        cluster.node(1).storage.last_log_index() >= resting.sequence,
+        "leader retains its head",
+    );
+
+    // The follower rejoins from its stale log. It is far enough behind that
+    // the leader fast-forwards it with a snapshot rather than a log replay,
+    // and the next command streams on top as an ordinary suffix.
+    let mut follower = Node::start(2, dir_2, &addresses, false).await;
+    follower.open_follower_engine();
+    cluster.nodes.push(follower);
+
+    let commit = cluster
+        .commit_on_leader(1, deposit(cmd(1, 3), BUYER, USD, 5_000))
+        .await;
+    commit.confirm().await.unwrap();
+
+    assert!(
+        cluster.node(2).snapshot_installs >= 1,
+        "the lagging follower caught up via a snapshot, not a log replay",
+    );
+    assert_converged(cluster.node(1).engine(), cluster.node(2).engine());
+    assert_eq!(
+        cluster.node(2).engine().best_ask(MARKET),
+        Some((price(100), u128::from(qty_millis(4000)))),
+        "the resting order from the compacted prefix survived the snapshot",
+    );
+    assert_eq!(
+        cluster.node(2).engine().balance(BUYER, USD).available,
+        amt(15_000),
+        "both the snapshotted and the streamed deposit are reflected",
     );
 }
 

@@ -180,6 +180,36 @@ impl WalStorage {
         Ok(())
     }
 
+    /// Installs a raft snapshot that fast-forwards a lagging replica: resets
+    /// the WAL to the snapshot boundary, discarding every superseded segment,
+    /// and replaces the in-memory log image with the snapshot metadata. The
+    /// suffix raft streams afterwards appends through [`Self::append`] as
+    /// usual (its first entry is `index + 1`).
+    ///
+    /// The caller (the driver) then rebuilds engine state from the snapshot
+    /// payload, which is exactly the committed state at `index`.
+    pub(crate) async fn install_snapshot(
+        &self,
+        snapshot: &Snapshot,
+    ) -> Result<(), ConsensusError> {
+        let metadata = snapshot.get_metadata();
+        let index = metadata.index;
+        let term = metadata.term;
+        self.wal.install_snapshot(index, term, &snapshot.data).await?;
+        let mut core = self.write();
+        core.entries.clear();
+        core.snapshot_index = index;
+        core.snapshot_term = term;
+        core.snapshot_payload = snapshot.data.to_vec();
+        // Membership rides the snapshot; it is static today but tracking it
+        // keeps a learner-promotion future honest (see `docs/replication.md`).
+        let voters = &metadata.get_conf_state().voters;
+        if !voters.is_empty() {
+            core.voters = voters.clone();
+        }
+        Ok(())
+    }
+
     /// Durably appends `ready.entries()`, truncating a conflicting suffix
     /// first - raft only ever hands a batch whose first index lies within
     /// `[first_index, last_index + 1]`. Returns once every entry is fsynced:

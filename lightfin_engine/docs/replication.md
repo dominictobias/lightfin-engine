@@ -20,7 +20,7 @@ feed resnapshot).
 Three full Lightfin replicas on separate failure domains form one
 single-leader replicated state machine using Raft. Lightfin is unusually well
 suited: each command is already one complete deterministic WAL transition, so
-the Raft log entry *is* the existing WAL record in a consensus envelope, and
+the Raft log entry _is_ the existing WAL record in a consensus envelope, and
 followers never re-match — they persist and apply recorded decisions.
 
 The crucial semantic change:
@@ -67,7 +67,7 @@ Decisions, with rationale:
   max(local fsync, RTT + fastest follower fsync); throughput is preserved by
   pipelining.
 - **Reused primitives.** The durable leader-term file grows into Raft
-  HardState; `wal::install_snapshot` becomes consensus snapshot install; the
+  HardState; `Wal::install_snapshot` becomes consensus snapshot install; the
   checkpoint barrier keeps its role. Snapshots additionally record last
   included (index, term) and membership.
 - **Supervision: systemd per host, not a scheduler.** Membership is static —
@@ -85,13 +85,13 @@ Decisions, with rationale:
 
 ### Record lifecycle vocabulary
 
-| Stage     | Meaning                                                        |
-| --------- | -------------------------------------------------------------- |
-| proposed  | Appended to the local WAL queue; applied to leader memory      |
-| durable   | fsynced locally (per node)                                     |
-| committed | Durable on a quorum; may become externally visible             |
-| applied   | Reflected in a node's engine state (leader: at propose time)   |
-| published | Ack sent; market-data and private effects emitted, in WAL order|
+| Stage     | Meaning                                                         |
+| --------- | --------------------------------------------------------------- |
+| proposed  | Appended to the local WAL queue; applied to leader memory       |
+| durable   | fsynced locally (per node)                                      |
+| committed | Durable on a quorum; may become externally visible              |
+| applied   | Reflected in a node's engine state (leader: at propose time)    |
+| published | Ack sent; market-data and private effects emitted, in WAL order |
 
 Single-instance mode is the degenerate case: committed == locally durable.
 That equivalence is the phase 1 refactor and keeps the crash suite meaningful
@@ -121,7 +121,7 @@ Rename and re-point every external-visibility gate from "locally durable" to
 
 - [x] Engine: `commit_sequence()` as the external gate; `durable_sequence()`
       remains the local-fsync metric (equal in local mode).
-- [x] `Commit::confirm` awaits *commitment*; `CommitWatermark` wraps the WAL
+- [x] `Commit::confirm` awaits _commitment_; `CommitWatermark` wraps the WAL
       durable watermark so quorum mode later swaps internals, not call sites.
 - [x] Reads: `durable_balance`/snapshot gates become committed-read gates
       (`committed_read_sequence`, `CommittedBalance`).
@@ -149,8 +149,7 @@ Rename and re-point every external-visibility gate from "locally durable" to
 
 - [x] TCP replication plane: persistent peer connections, length-prefixed
       Raft messages, bounded in-flight window.
-- [x] Quorum commit drives `commit_sequence()`; follower append + group fsync
-      + ack; leader advances commit index in batches.
+- [x] Quorum commit drives `commit_sequence()`; follower append + group fsync + ack; leader advances commit index in batches.
 - [x] Forced-leader configuration (elections disabled); manual failover by
       restarting with a promoted config.
 - [x] Checkpoint/snapshot only at or below the commit index (quiesced:
@@ -184,8 +183,13 @@ Rename and re-point every external-visibility gate from "locally durable" to
 
 ### Phase 5 — snapshot transfer and rejoin
 
-- [ ] Lagging/rebuilt replica: snapshot install (`wal::install_snapshot`) +
-      WAL suffix stream, verified before going voter-active.
+- [x] Lagging/rebuilt replica: snapshot install (`Wal::install_snapshot`) +
+      WAL suffix stream. When a follower falls behind the leader's compacted
+      log, raft ships the leader's snapshot; the receiver resets its WAL to the
+      snapshot boundary (discarding every superseded segment), rebuilds its
+      engine from the CRC-verified snapshot payload, and resumes applying the
+      streamed suffix. The driver surfaces the install through
+      `take_installed_snapshot`; the server loop rebuilds the follower engine.
 - [ ] Learner (non-voting) catch-up mode; membership change stays manual.
 
 ### Phase 6 — torture testing

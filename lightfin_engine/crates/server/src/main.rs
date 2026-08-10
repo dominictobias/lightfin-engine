@@ -323,6 +323,28 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
         let received = server.poll(now_millis())?.received;
         let entries = driver.poll().await.context("replication")?;
 
+        // Snapshot transfer: a replica that fell behind the leader's compacted
+        // log is fast-forwarded by the leader's snapshot. Its local engine is
+        // now stale, so rebuild it from the freshly installed snapshot on disk
+        // before applying the streamed suffix. A snapshot only ever lands on a
+        // follower, so this also drops any serving state.
+        if let Some(index) = driver.take_installed_snapshot() {
+            let follower = open_follower_engine(
+                &driver,
+                &storage,
+                &engine_config,
+                &proposal_tx,
+                &committed,
+                &failed,
+            )?;
+            server.swap_engine(follower);
+            serving = false;
+            tracing::warn!(
+                snapshot_index = index,
+                "installed a consensus snapshot; rebuilt engine from it"
+            );
+        }
+
         // Role transitions. A node promoted to leader opens a fresh leader
         // engine numbering the next log index and begins serving once its
         // term barrier is committed (`leader_ready`). A deposed leader

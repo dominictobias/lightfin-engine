@@ -32,8 +32,8 @@ mod writer;
 
 pub use error::WalError;
 pub use recovery::{
-    HardState, WalSnapshot, claim_next_leader_term, install_snapshot, load_latest_snapshot,
-    read_hard_state, replay, replay_after, write_hard_state, write_snapshot,
+    HardState, WalSnapshot, claim_next_leader_term, load_latest_snapshot, read_hard_state, replay,
+    replay_after, write_hard_state, write_snapshot,
 };
 pub use segment::{EntryKind, WalEntry};
 pub use writer::{
@@ -461,6 +461,61 @@ mod tests {
         );
         wal.close().unwrap();
 
+        let reopened = Wal::open(config(dir.path())).unwrap();
+        assert_eq!(
+            reopened
+                .append_durable(b"after-reopen".to_vec())
+                .await
+                .unwrap(),
+            42
+        );
+        reopened.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn install_snapshot_resets_the_log_and_resumes_after_the_boundary() {
+        let dir = tempdir().unwrap();
+        let wal = Wal::open(WalConfig {
+            // Small segments so the discarded prefix spans several files.
+            segment_max_bytes: 128,
+            ..config(dir.path())
+        })
+        .unwrap();
+        for i in 1..=12u32 {
+            wal.append_durable(format!("entry-{i:04}").into_bytes())
+                .await
+                .unwrap();
+        }
+        assert_eq!(wal.durable_sequence(), 12);
+
+        // A snapshot from the leader fast-forwards this replica past its
+        // entire local log to sequence 40.
+        wal.install_snapshot(40, 7, b"state-at-40").await.unwrap();
+        assert_eq!(
+            wal.durable_sequence(),
+            40,
+            "the durable head jumps to the snapshot boundary"
+        );
+        assert_eq!(wal.term(), 7, "the snapshot term is stamped onto the writer");
+        assert!(
+            replay_after(dir.path(), Some(40)).unwrap().is_empty(),
+            "the superseded prefix is gone"
+        );
+        let snapshot = load_latest_snapshot(dir.path()).unwrap().unwrap();
+        assert_eq!(snapshot.index, 40);
+        assert_eq!(snapshot.term, 7);
+        assert_eq!(snapshot.payload, b"state-at-40");
+
+        // The streamed suffix resumes exactly after the boundary.
+        let seq = wal.append_durable(b"after-snapshot".to_vec()).await.unwrap();
+        assert_eq!(seq, 41);
+        assert_eq!(
+            replay_after(dir.path(), Some(40)).unwrap(),
+            vec![entry(41, 7, b"after-snapshot")]
+        );
+        wal.close().unwrap();
+
+        // A reopen recovers the snapshot boundary and continues numbering.
         let reopened = Wal::open(config(dir.path())).unwrap();
         assert_eq!(
             reopened

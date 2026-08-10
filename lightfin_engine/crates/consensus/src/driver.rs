@@ -2,10 +2,18 @@
 //!
 //! [`ReplicaDriver::poll`] is the whole replication plane in one place:
 //! logical ticks, forced-leader campaigning, stepping peer messages,
-//! draining engine proposals into raft, and processing a ready - persist
-//! entries (group fsync), persist hard state, send messages, hand back
-//! committed entries for the engine to apply, and advance the shared quorum
-//! commit watermark that gates every externally visible effect.
+//! draining engine proposals into raft, and processing a ready - install a
+//! snapshot if one arrived, persist entries (group fsync), persist hard
+//! state, send messages, hand back committed entries for the engine to apply,
+//! and advance the shared quorum commit watermark that gates every externally
+//! visible effect.
+//!
+//! Phase 5 (see `docs/replication.md`): a replica that fell behind the
+//! leader's compacted log is caught up by the leader's snapshot rather than a
+//! log suffix. The driver installs it (resetting the WAL to the snapshot
+//! boundary) and reports the index via [`ReplicaDriver::take_installed_snapshot`]
+//! so the embedder rebuilds its engine from the snapshot before applying the
+//! streamed suffix that follows.
 //!
 //! Phase 4 semantics (see `docs/replication.md`): elections are on. Every
 //! node runs a real, randomized election timeout driven by `tick()` from the
@@ -111,9 +119,6 @@ pub enum DriverError {
     #[error("replication io error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("received a raft snapshot; snapshot transfer arrives in the snapshot phase")]
-    SnapshotUnsupported,
-
     #[error("engine proposal for sequence {expected} landed at raft index {assigned}")]
     ProposalDiverged { expected: u64, assigned: u64 },
 
@@ -140,6 +145,10 @@ pub struct ReplicaDriver {
     /// beyond `read_index`; the caller serves the linearizable read once its
     /// applied index reaches it.
     confirmed_reads: Vec<(u64, u64)>,
+    /// Index of a snapshot installed during the last poll, if any. A lagging
+    /// replica the leader fast-forwarded past its compacted log; the caller
+    /// rebuilds its engine from the freshly installed snapshot on disk.
+    installed_snapshot: Option<u64>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -204,6 +213,7 @@ impl ReplicaDriver {
             last_campaign: None,
             shed_messages: 0,
             confirmed_reads: Vec::new(),
+            installed_snapshot: None,
             tasks,
         })
     }
@@ -291,9 +301,17 @@ impl ReplicaDriver {
         // still requires quorum fsyncs, so this never widens visibility.
         self.dispatch(ready.take_messages());
 
+        // A snapshot arrives when this node fell behind the leader's
+        // compacted log: install it (resetting the WAL to its boundary)
+        // before the streamed suffix appends on top. Persist it ahead of the
+        // entries and hard state, exactly the order raft requires.
         if !ready.snapshot().is_empty() {
-            self.fail();
-            return Err(DriverError::SnapshotUnsupported);
+            let snapshot = ready.snapshot().clone();
+            if let Err(error) = self.storage.install_snapshot(&snapshot).await {
+                self.fail();
+                return Err(error.into());
+            }
+            self.installed_snapshot = Some(snapshot.get_metadata().index);
         }
 
         collect_committed(ready.take_committed_entries(), &mut committed_entries);
@@ -380,6 +398,14 @@ impl ReplicaDriver {
     /// index reaches `read_index` and it still leads.
     pub fn take_confirmed_reads(&mut self) -> Vec<(u64, u64)> {
         std::mem::take(&mut self.confirmed_reads)
+    }
+
+    /// The index of a snapshot installed during the last poll, if one arrived.
+    /// A lagging replica was fast-forwarded past its compacted log; the caller
+    /// rebuilds its engine from the freshly installed snapshot on disk, then
+    /// resumes applying the streamed suffix.
+    pub fn take_installed_snapshot(&mut self) -> Option<u64> {
+        self.installed_snapshot.take()
     }
 
     pub fn last_index(&self) -> u64 {
