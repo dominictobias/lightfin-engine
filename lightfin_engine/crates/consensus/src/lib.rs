@@ -15,6 +15,13 @@
 //!
 //! Membership is static (see the plan): only `EntryNormal` entries are
 //! accepted until learner-based membership change lands.
+//!
+//! [`ReplicaDriver`] wraps the whole node: it owns the `RawNode`, drains
+//! engine proposals, exchanges raft messages over the TCP peer plane, and
+//! maintains the quorum commit watermark the engine's visibility gates read.
+
+mod driver;
+mod peer;
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -23,6 +30,8 @@ use raft::prelude::{ConfState, Entry, EntryType, Snapshot};
 use raft::{GetEntriesContext, RaftState, Storage, StorageError};
 use thiserror::Error;
 use wal::{EntryKind, Wal, WalConfig, WalEntry};
+
+pub use driver::{CommittedEntry, DriverConfig, DriverError, Peer, ReplicaDriver};
 
 #[derive(Debug, Error)]
 pub enum ConsensusError {
@@ -125,6 +134,50 @@ impl WalStorage {
     /// checkpointing) that are not raft's business.
     pub fn wal(&self) -> &Wal {
         &self.wal
+    }
+
+    /// A cloneable handle to the WAL for embedding alongside the engine's
+    /// replicated journal (metrics and the local durable watermark).
+    pub fn shared_wal(&self) -> Arc<Wal> {
+        self.wal.clone()
+    }
+
+    /// The durable consensus state recovered at open (term, vote, and the
+    /// commit hint that bounds startup replay).
+    pub fn recovered_hard_state(&self) -> wal::HardState {
+        self.read().hard_state
+    }
+
+    /// The log's last index, without going through the raft [`Storage`]
+    /// trait - for embedders sizing the engine's replay bound and next
+    /// sequence.
+    pub fn last_log_index(&self) -> u64 {
+        self.read().last_index()
+    }
+
+    /// Establishes a committed snapshot boundary at `index`: fsyncs and
+    /// rotates the WAL, durably writes the state snapshot, reclaims covered
+    /// segments, and drops the covered in-memory suffix. The caller (the
+    /// driver) guarantees `index` is committed and the state bytes describe
+    /// exactly the state at `index`.
+    pub(crate) async fn install_checkpoint(
+        &self,
+        index: u64,
+        term: u64,
+        state_bytes: &[u8],
+    ) -> Result<(), ConsensusError> {
+        // Barrier first: everything queued locally becomes durable and the
+        // active segment rotates, so compaction never touches a live file.
+        self.wal.checkpoint().await?;
+        wal::write_snapshot(&self.dir, index, term, state_bytes)?;
+        self.wal.compact_through(index)?;
+        let mut core = self.write();
+        let covered = (index - core.snapshot_index) as usize;
+        core.entries.drain(..covered);
+        core.snapshot_index = index;
+        core.snapshot_term = term;
+        core.snapshot_payload = state_bytes.to_vec();
+        Ok(())
     }
 
     /// Durably appends `ready.entries()`, truncating a conflicting suffix

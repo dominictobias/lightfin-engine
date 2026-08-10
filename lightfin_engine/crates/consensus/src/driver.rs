@@ -1,0 +1,377 @@
+//! The consensus driver: one raft node polled from the deployment's loop.
+//!
+//! [`ReplicaDriver::poll`] is the whole replication plane in one place:
+//! logical ticks, forced-leader campaigning, stepping peer messages,
+//! draining engine proposals into raft, and processing a ready - persist
+//! entries (group fsync), persist hard state, send messages, hand back
+//! committed entries for the engine to apply, and advance the shared quorum
+//! commit watermark that gates every externally visible effect.
+//!
+//! Phase 3 semantics (see `docs/replication.md`): elections are effectively
+//! disabled - every node's election timeout is astronomically long, and only
+//! the node configured with `force_leader` ever campaigns. Manual failover
+//! is restarting a follower with the flag set. Raft's vote and log-freshness
+//! rules still apply, so a promotion cannot elect a stale log.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use engine::Proposal;
+use raft::prelude::{Config as RaftConfig, Message, RawNode};
+use raft::{StateRole, Storage as _};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::{ConsensusError, WalStorage, peer};
+
+/// Ticks between heartbeats; with the default 100ms tick interval a leader
+/// heartbeats every 300ms.
+const HEARTBEAT_TICKS: usize = 3;
+/// Election timeout in ticks. Deliberately absurd: no node starts an
+/// election on its own in phase 3 - leadership moves only through an
+/// explicit campaign by the `force_leader` node.
+const FORCED_ELECTION_TICKS: usize = 1_000_000_000;
+
+#[derive(Debug, Clone)]
+pub struct Peer {
+    pub id: u64,
+    pub address: std::net::SocketAddr,
+}
+
+#[derive(Debug, Clone)]
+pub struct DriverConfig {
+    pub node_id: u64,
+    /// Address this node's replication listener binds.
+    pub listen: std::net::SocketAddr,
+    pub peers: Vec<Peer>,
+    /// This node campaigns for leadership (and retries until it wins).
+    pub force_leader: bool,
+    /// Wall-clock length of one raft tick.
+    pub tick_interval: Duration,
+    /// How often a forced leader retries an unsuccessful campaign.
+    pub campaign_interval: Duration,
+    /// Bound on queued outbound messages per peer; overflow is shed.
+    pub outbound_queue: usize,
+}
+
+impl DriverConfig {
+    pub fn new(node_id: u64, listen: std::net::SocketAddr, peers: Vec<Peer>) -> Self {
+        Self {
+            node_id,
+            listen,
+            peers,
+            force_leader: false,
+            tick_interval: Duration::from_millis(100),
+            campaign_interval: Duration::from_secs(3),
+            outbound_queue: 4096,
+        }
+    }
+}
+
+/// A committed log entry ready for `Engine::apply_committed`. An empty
+/// payload is a consensus no-op (the leader's term barrier).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedEntry {
+    pub index: u64,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Error)]
+pub enum DriverError {
+    #[error(transparent)]
+    Consensus(#[from] ConsensusError),
+
+    #[error("raft error: {0}")]
+    Raft(#[from] raft::Error),
+
+    #[error("replication io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("received a raft snapshot; snapshot transfer arrives in the snapshot phase")]
+    SnapshotUnsupported,
+
+    #[error("engine proposal for sequence {expected} landed at raft index {assigned}")]
+    ProposalDiverged { expected: u64, assigned: u64 },
+
+    #[error("a checkpoint requires applied == commit; applied {applied}, commit {commit}")]
+    NotQuiesced { applied: u64, commit: u64 },
+}
+
+pub struct ReplicaDriver {
+    node: RawNode<WalStorage>,
+    storage: WalStorage,
+    force_leader: bool,
+    tick_interval: Duration,
+    campaign_interval: Duration,
+    inbox: mpsc::Receiver<Message>,
+    peers: HashMap<u64, mpsc::Sender<Message>>,
+    proposals: Receiver<Proposal>,
+    committed: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
+    last_tick: Instant,
+    last_campaign: Option<Instant>,
+    shed_messages: u64,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl ReplicaDriver {
+    /// Starts the node: binds the replication listener, spawns the peer
+    /// tasks, and initializes raft with `applied` (the engine's recovered
+    /// `applied_through`). `proposals`, `committed`, and `failed` are the
+    /// channel and atomics shared with the engine's [`engine::ReplicatedLog`].
+    pub async fn start(
+        config: DriverConfig,
+        storage: WalStorage,
+        applied: u64,
+        proposals: Receiver<Proposal>,
+        committed: Arc<AtomicU64>,
+        failed: Arc<AtomicU64>,
+    ) -> Result<Self, DriverError> {
+        let raft_config = RaftConfig {
+            id: config.node_id,
+            election_tick: FORCED_ELECTION_TICKS,
+            heartbeat_tick: HEARTBEAT_TICKS,
+            applied,
+            pre_vote: true,
+            ..Default::default()
+        };
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let node = RawNode::new(&raft_config, storage.clone(), &logger)?;
+        committed.store(node.raft.raft_log.committed, Ordering::Release);
+
+        let listener = TcpListener::bind(config.listen).await?;
+        let (inbox_tx, inbox_rx) = mpsc::channel(4096);
+        let mut tasks = vec![peer::spawn_acceptor(listener, inbox_tx)];
+        let mut peers = HashMap::new();
+        for peer in &config.peers {
+            let (outbound_tx, outbound_rx) = mpsc::channel(config.outbound_queue.max(1));
+            tasks.push(peer::spawn_dialer(
+                config.node_id,
+                peer.id,
+                peer.address,
+                outbound_rx,
+            ));
+            peers.insert(peer.id, outbound_tx);
+        }
+
+        Ok(Self {
+            node,
+            storage,
+            force_leader: config.force_leader,
+            tick_interval: config.tick_interval,
+            campaign_interval: config.campaign_interval,
+            inbox: inbox_rx,
+            peers,
+            proposals,
+            committed,
+            failed,
+            last_tick: Instant::now(),
+            last_campaign: None,
+            shed_messages: 0,
+            tasks,
+        })
+    }
+
+    /// One turn of the replication plane. Returns the newly committed
+    /// entries, which the caller applies to its engine (followers and a
+    /// catching-up leader; a live leader already applied them at propose
+    /// time and `apply_committed` skips them).
+    pub async fn poll(&mut self) -> Result<Vec<CommittedEntry>, DriverError> {
+        while self.last_tick.elapsed() >= self.tick_interval {
+            self.node.tick();
+            self.last_tick += self.tick_interval;
+        }
+
+        if self.force_leader
+            && self.node.raft.state != StateRole::Leader
+            && self
+                .last_campaign
+                .is_none_or(|at| at.elapsed() >= self.campaign_interval)
+        {
+            self.node.campaign()?;
+            self.last_campaign = Some(Instant::now());
+        }
+
+        while let Ok(message) = self.inbox.try_recv() {
+            // Step errors (stale terms, unknown conf) are protocol noise,
+            // not process faults.
+            if let Err(error) = self.node.step(message) {
+                tracing::debug!(%error, "raft rejected a peer message");
+            }
+        }
+
+        // Proposals drain only under an established leadership: earlier, the
+        // engine does not exist yet (the embedder awaits `leader_ready`
+        // before opening it), and proposing as a non-leader would drop
+        // records the engine already applied speculatively.
+        if self.node.raft.state == StateRole::Leader {
+            while let Ok(proposal) = self.proposals.try_recv() {
+                if let Err(error) = self.node.propose(vec![], proposal.payload.to_vec()) {
+                    self.fail();
+                    return Err(error.into());
+                }
+                let assigned = self.node.raft.raft_log.last_index();
+                if assigned != proposal.sequence {
+                    self.fail();
+                    return Err(DriverError::ProposalDiverged {
+                        expected: proposal.sequence,
+                        assigned,
+                    });
+                }
+            }
+        }
+
+        let mut committed_entries = Vec::new();
+        if !self.node.has_ready() {
+            return Ok(committed_entries);
+        }
+        let mut ready = self.node.ready();
+
+        // Leader appends and probes may go out immediately; commitment
+        // still requires quorum fsyncs, so this never widens visibility.
+        self.dispatch(ready.take_messages());
+
+        if !ready.snapshot().is_empty() {
+            self.fail();
+            return Err(DriverError::SnapshotUnsupported);
+        }
+
+        collect_committed(ready.take_committed_entries(), &mut committed_entries);
+
+        // Persistence obligations, in raft's required order: entries reach
+        // the group-fsynced WAL and the hard state its file before any
+        // message that acknowledges them is sent.
+        if let Err(error) = self.storage.append(ready.entries()).await {
+            self.fail();
+            return Err(error.into());
+        }
+        if let Some(hard_state) = ready.hs() {
+            let hard_state = hard_state.clone();
+            if let Err(error) = self.storage.set_hard_state(&hard_state) {
+                self.fail();
+                return Err(error.into());
+            }
+        }
+        self.dispatch(ready.take_persisted_messages());
+
+        let mut light = self.node.advance(ready);
+        if let Some(commit) = light.commit_index() {
+            // Persist the advanced commit so a restart's replay bound
+            // covers it; entries below it are already fsynced (their
+            // append completed before this advance).
+            let hard_state = raft::prelude::HardState {
+                term: self.node.raft.term,
+                vote: self.node.raft.vote,
+                commit,
+            };
+            if let Err(error) = self.storage.set_hard_state(&hard_state) {
+                self.fail();
+                return Err(error.into());
+            }
+        }
+        collect_committed(light.take_committed_entries(), &mut committed_entries);
+        self.dispatch(light.take_messages());
+        self.node.advance_apply();
+
+        self.committed
+            .fetch_max(self.node.raft.raft_log.committed, Ordering::Release);
+        Ok(committed_entries)
+    }
+
+    /// True once this node leads and its current-term no-op barrier is
+    /// committed: every earlier-term entry is committed, so an engine
+    /// opened now (replaying through the commit index) starts from a
+    /// complete prefix and may assign the next log index itself.
+    pub fn leader_ready(&self) -> bool {
+        self.node.raft.state == StateRole::Leader
+            && self.node.raft.raft_log.committed == self.node.raft.raft_log.last_index()
+    }
+
+    pub fn is_leader(&self) -> bool {
+        self.node.raft.state == StateRole::Leader
+    }
+
+    pub fn term(&self) -> u64 {
+        self.node.raft.term
+    }
+
+    pub fn leader_id(&self) -> u64 {
+        self.node.raft.leader_id
+    }
+
+    pub fn commit_index(&self) -> u64 {
+        self.node.raft.raft_log.committed
+    }
+
+    pub fn last_index(&self) -> u64 {
+        self.node.raft.raft_log.last_index()
+    }
+
+    /// Outbound raft messages dropped because a peer's bounded queue was
+    /// full (or its task gone). Raft retransmits; this is a saturation
+    /// metric, not an error count.
+    pub fn shed_messages(&self) -> u64 {
+        self.shed_messages
+    }
+
+    /// Snapshots committed engine state at `applied` and compacts the log
+    /// through it. The caller quiesces first: `applied` must equal the
+    /// commit index so no speculative or uncommitted state can be covered.
+    pub async fn checkpoint(
+        &mut self,
+        applied: u64,
+        state_bytes: &[u8],
+    ) -> Result<u64, DriverError> {
+        let commit = self.node.raft.raft_log.committed;
+        if applied != commit {
+            return Err(DriverError::NotQuiesced { applied, commit });
+        }
+        if applied == 0 || applied <= self.storage.first_index()?.saturating_sub(1) {
+            return Ok(applied);
+        }
+        let term = self.storage.term(applied)?;
+        self.storage
+            .install_checkpoint(applied, term, state_bytes)
+            .await?;
+        Ok(applied)
+    }
+
+    /// Stops the peer tasks. The node's durable state needs no shutdown
+    /// step - every obligation was persisted inside `poll`.
+    pub async fn shutdown(mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    fn fail(&mut self) {
+        self.failed.store(1, Ordering::Release);
+    }
+
+    fn dispatch(&mut self, messages: Vec<Message>) {
+        for message in messages {
+            let Some(outbound) = self.peers.get(&message.to) else {
+                self.shed_messages += 1;
+                continue;
+            };
+            if outbound.try_send(message).is_err() {
+                self.shed_messages += 1;
+            }
+        }
+    }
+}
+
+fn collect_committed(entries: Vec<raft::prelude::Entry>, out: &mut Vec<CommittedEntry>) {
+    for entry in entries {
+        out.push(CommittedEntry {
+            index: entry.index,
+            payload: entry.data,
+        });
+    }
+}

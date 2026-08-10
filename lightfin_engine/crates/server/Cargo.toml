@@ -12,6 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 engine = { package = "lightfin-engine", path = "../engine" }
+consensus = { package = "lightfin-consensus", path = "../consensus" }
+wal = { package = "lightfin-wal", path = "../wal" }
 lightfin-transport = { path = "../transport" }
 anyhow = { workspace = true }
 clap = { workspace = true }

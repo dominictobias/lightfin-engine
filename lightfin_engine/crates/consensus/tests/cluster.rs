@@ -1,0 +1,625 @@
+//! Three-node replication tests over localhost TCP (phase 3 of
+//! `docs/replication.md`): a forced leader, two followers, quorum commit
+//! gating every acknowledgement, follower convergence through the shared
+//! apply path, stalls without quorum, and manual promotion.
+//!
+//! Convergence is always asserted through observable queries (balances,
+//! book tops, applied sequence), never raw state bytes.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::time::{Duration, Instant};
+
+use consensus::{DriverConfig, Peer, ReplicaDriver, WalStorage};
+use engine::{
+    AccountId, Amount, AssetId, ClientId, Command, CommandId, Commit, Engine, EngineConfig,
+    Funding, MarketId, OrderId, OrderType, PlaceOrder, Proposal, ReplicatedLog, SCALE, Side,
+    TimeInForce, VenueConfig, WalTuning,
+};
+
+const BTC: AssetId = AssetId(1);
+const USD: AssetId = AssetId(2);
+const MARKET: MarketId = MarketId(1);
+const SELLER: AccountId = AccountId(10);
+const BUYER: AccountId = AccountId(20);
+
+const PROPOSAL_QUEUE: usize = 1024;
+const DRIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+const VENUE_TOML: &str = r#"
+venue_id = "cluster-venue"
+
+[[market]]
+id = 1
+symbol = "BTC-USD"
+base_asset_id = 1
+base_asset = "BTC"
+quote_asset_id = 2
+quote_asset = "USD"
+tick_size = "0.01"
+lot_size = "0.0001"
+min_order_size = "0.0001"
+max_orders = 64
+max_price_levels = 16
+"#;
+
+fn venue() -> VenueConfig {
+    VenueConfig::parse(VENUE_TOML).unwrap()
+}
+
+fn engine_config(dir: &Path) -> EngineConfig {
+    let mut config = EngineConfig::new(dir, venue());
+    config.wal = WalTuning {
+        segment_max_bytes: 4096,
+        flush_interval: Duration::from_millis(1),
+        max_batch: 64,
+        queue_capacity: wal::DEFAULT_QUEUE_CAPACITY,
+    };
+    config
+}
+
+fn wal_config(dir: &Path) -> wal::WalConfig {
+    let tuning = engine_config(dir).wal;
+    wal::WalConfig {
+        dir: dir.to_path_buf(),
+        segment_max_bytes: tuning.segment_max_bytes,
+        flush_interval: tuning.flush_interval,
+        max_batch: tuning.max_batch,
+        queue_capacity: tuning.queue_capacity,
+    }
+}
+
+fn price(units: u64) -> u64 {
+    units * SCALE
+}
+
+fn qty_millis(thousandths: u64) -> u64 {
+    thousandths * SCALE / 1000
+}
+
+fn amt(units: u64) -> Amount {
+    Amount::from(units * SCALE)
+}
+
+fn cmd(client: u32, sequence: u64) -> CommandId {
+    CommandId::new(ClientId(client), sequence)
+}
+
+fn deposit(cmd_id: CommandId, account: AccountId, asset: AssetId, amount: u64) -> Command {
+    Command::Deposit(Funding {
+        cmd_id,
+        account,
+        asset,
+        amount: amt(amount),
+    })
+}
+
+fn limit(
+    cmd_id: CommandId,
+    order_sequence: u64,
+    account: AccountId,
+    side: Side,
+    limit_price: u64,
+    quantity: u64,
+) -> Command {
+    Command::Place(PlaceOrder {
+        cmd_id,
+        order_id: OrderId::new(ClientId(cmd_id.client.0), order_sequence),
+        account,
+        market_id: MARKET,
+        side,
+        order_type: OrderType::Limit,
+        time_in_force: TimeInForce::GoodTilCancelled,
+        price: limit_price,
+        quantity,
+        post_only: false,
+        self_trade_prevention: false,
+    })
+}
+
+/// Reserves distinct localhost ports by binding to :0 and releasing them.
+/// A racing process could steal one before the node binds it, but tests
+/// bind immediately after.
+fn free_addresses(count: usize) -> Vec<SocketAddr> {
+    (0..count)
+        .map(|_| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        })
+        .collect()
+}
+
+struct Node {
+    id: u64,
+    dir: PathBuf,
+    driver: ReplicaDriver,
+    storage: WalStorage,
+    committed: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
+    proposal_tx: SyncSender<Proposal>,
+    engine: Option<Engine>,
+}
+
+impl Node {
+    /// Starts (or restarts) a node's replication stack over `dir`. The
+    /// engine is opened separately: leaders must wait for leadership first.
+    async fn start(
+        id: u64,
+        dir: PathBuf,
+        addresses: &[(u64, SocketAddr)],
+        force_leader: bool,
+    ) -> Self {
+        let voters: Vec<u64> = {
+            let mut ids: Vec<u64> = addresses.iter().map(|(peer_id, _)| *peer_id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let storage = WalStorage::open(wal_config(&dir), voters).unwrap();
+        let replay_through = storage
+            .recovered_hard_state()
+            .commit
+            .min(storage.last_log_index());
+        let committed = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicU64::new(0));
+        let (proposal_tx, proposal_rx) = std::sync::mpsc::sync_channel(PROPOSAL_QUEUE);
+
+        let listen = addresses
+            .iter()
+            .find(|(peer_id, _)| *peer_id == id)
+            .expect("own address present")
+            .1;
+        let peers = addresses
+            .iter()
+            .filter(|(peer_id, _)| *peer_id != id)
+            .map(|(peer_id, address)| Peer {
+                id: *peer_id,
+                address: *address,
+            })
+            .collect();
+        let mut config = DriverConfig::new(id, listen, peers);
+        config.force_leader = force_leader;
+        config.tick_interval = Duration::from_millis(10);
+        config.campaign_interval = Duration::from_millis(200);
+
+        let driver = ReplicaDriver::start(
+            config,
+            storage.clone(),
+            replay_through,
+            proposal_rx,
+            committed.clone(),
+            failed.clone(),
+        )
+        .await
+        .unwrap();
+
+        Self {
+            id,
+            dir,
+            driver,
+            storage,
+            committed,
+            failed,
+            proposal_tx,
+            engine: None,
+        }
+    }
+
+    fn replicated_log(&self, next_sequence: u64) -> ReplicatedLog {
+        ReplicatedLog::new(
+            self.storage.shared_wal(),
+            next_sequence,
+            self.proposal_tx.clone(),
+            PROPOSAL_QUEUE,
+            self.committed.clone(),
+            self.failed.clone(),
+        )
+    }
+
+    fn open_leader_engine(&mut self) {
+        assert!(self.driver.leader_ready(), "leader engine needs leadership");
+        let log = self.replicated_log(self.driver.last_index() + 1);
+        let engine = Engine::open_replicated(
+            engine_config(&self.dir),
+            log,
+            self.driver.commit_index(),
+            true,
+        )
+        .unwrap();
+        self.engine = Some(engine);
+    }
+
+    fn open_follower_engine(&mut self) {
+        let replay_through = self
+            .storage
+            .recovered_hard_state()
+            .commit
+            .min(self.storage.last_log_index());
+        let log = self.replicated_log(self.storage.last_log_index() + 1);
+        let engine =
+            Engine::open_replicated(engine_config(&self.dir), log, replay_through, false).unwrap();
+        self.engine = Some(engine);
+    }
+
+    fn engine(&self) -> &Engine {
+        self.engine.as_ref().expect("engine opened")
+    }
+
+    fn engine_mut(&mut self) -> &mut Engine {
+        self.engine.as_mut().expect("engine opened")
+    }
+
+    /// One replication turn: poll the driver and apply whatever committed.
+    async fn pump(&mut self) {
+        let entries = self.driver.poll().await.unwrap();
+        if let Some(engine) = self.engine.as_mut() {
+            for entry in entries {
+                engine.apply_committed(entry.index, &entry.payload).unwrap();
+            }
+        }
+    }
+
+    async fn stop(self) -> PathBuf {
+        self.driver.shutdown().await;
+        // Engine and storage drop here; the WAL drains before releasing
+        // the directory, so a restart can safely reopen it.
+        self.dir
+    }
+}
+
+struct Cluster {
+    nodes: Vec<Node>,
+}
+
+impl Cluster {
+    async fn pump_all(&mut self) {
+        for node in &mut self.nodes {
+            node.pump().await;
+        }
+    }
+
+    async fn drive_until(&mut self, what: &str, predicate: impl Fn(&Cluster) -> bool) {
+        let started = Instant::now();
+        loop {
+            self.pump_all().await;
+            if predicate(self) {
+                return;
+            }
+            assert!(
+                started.elapsed() < DRIVE_TIMEOUT,
+                "timed out driving cluster until: {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    fn node(&self, id: u64) -> &Node {
+        self.nodes.iter().find(|node| node.id == id).unwrap()
+    }
+
+    fn node_mut(&mut self, id: u64) -> &mut Node {
+        self.nodes.iter_mut().find(|node| node.id == id).unwrap()
+    }
+
+    async fn remove(&mut self, id: u64) -> PathBuf {
+        let position = self.nodes.iter().position(|node| node.id == id).unwrap();
+        self.nodes.remove(position).stop().await
+    }
+
+    /// Submits on the leader and drives the cluster until every present
+    /// node has committed and applied it.
+    async fn commit_on_leader(&mut self, leader: u64, command: Command) -> Commit {
+        let commit = self
+            .node_mut(leader)
+            .engine_mut()
+            .submit(command, 1_700_000_000_000)
+            .unwrap();
+        let sequence = commit.sequence;
+        self.drive_until("command committed everywhere", |cluster| {
+            cluster.nodes.iter().all(|node| {
+                node.committed.load(Ordering::Acquire) >= sequence
+                    && node
+                        .engine
+                        .as_ref()
+                        .is_none_or(|engine| engine.applied_through() >= sequence)
+            })
+        })
+        .await;
+        commit
+    }
+}
+
+/// Boots a fresh three-node cluster: node 1 forced leader with an engine
+/// serving commands, nodes 2 and 3 followers with warm engines.
+async fn boot_cluster(root: &Path, addresses: &[(u64, SocketAddr)]) -> Cluster {
+    let mut nodes = Vec::new();
+    for (id, _) in addresses {
+        nodes.push(Node::start(*id, root.join(format!("node-{id}")), addresses, *id == 1).await);
+    }
+    let mut cluster = Cluster { nodes };
+    cluster
+        .drive_until("forced leader elected and barrier committed", |cluster| {
+            cluster.node(1).driver.leader_ready()
+        })
+        .await;
+    cluster.node_mut(1).open_leader_engine();
+    cluster.node_mut(2).open_follower_engine();
+    cluster.node_mut(3).open_follower_engine();
+    cluster
+}
+
+fn assert_converged(a: &Engine, b: &Engine) {
+    assert_eq!(a.applied_through(), b.applied_through());
+    for account in [SELLER, BUYER] {
+        for asset in [BTC, USD] {
+            assert_eq!(
+                a.balance(account, asset),
+                b.balance(account, asset),
+                "balance diverged for account {account:?} asset {asset:?}"
+            );
+        }
+    }
+    assert_eq!(a.best_bid(MARKET), b.best_bid(MARKET));
+    assert_eq!(a.best_ask(MARKET), b.best_ask(MARKET));
+}
+
+#[tokio::test]
+async fn quorum_commits_flow_and_followers_converge() {
+    let root = tempfile::tempdir().unwrap();
+    let addresses: Vec<(u64, SocketAddr)> =
+        [1u64, 2, 3].into_iter().zip(free_addresses(3)).collect();
+    let mut cluster = boot_cluster(root.path(), &addresses).await;
+
+    cluster
+        .commit_on_leader(1, deposit(cmd(1, 1), SELLER, BTC, 10))
+        .await;
+    cluster
+        .commit_on_leader(1, deposit(cmd(1, 2), BUYER, USD, 10_000))
+        .await;
+    cluster
+        .commit_on_leader(
+            1,
+            limit(
+                cmd(2, 1),
+                1,
+                SELLER,
+                Side::Sell,
+                price(100),
+                qty_millis(4000),
+            ),
+        )
+        .await;
+    let taker = cluster
+        .commit_on_leader(
+            1,
+            limit(cmd(3, 1), 1, BUYER, Side::Buy, price(100), qty_millis(3000)),
+        )
+        .await;
+    let outcome = taker.confirm().await.unwrap();
+    match outcome {
+        engine::Outcome::Placed {
+            filled_quantity, ..
+        } => assert_eq!(filled_quantity, qty_millis(3000)),
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    // The buyer paid 300 USD for 3 BTC; the seller's remaining 1 BTC rests.
+    let leader = cluster.node(1).engine();
+    assert_eq!(leader.balance(BUYER, BTC).available, amt(3));
+    assert_eq!(leader.balance(SELLER, USD).available, amt(300));
+    assert_eq!(
+        leader.best_ask(MARKET),
+        Some((price(100), u128::from(qty_millis(1000))))
+    );
+
+    let follower_2 = cluster.node(2).engine();
+    let follower_3 = cluster.node(3).engine();
+    assert_converged(leader, follower_2);
+    assert_converged(leader, follower_3);
+
+    // A duplicate of a committed command replays its outcome without
+    // consuming a new log index.
+    let head_before = cluster.node(1).driver.last_index();
+    let duplicate = cluster
+        .node_mut(1)
+        .engine_mut()
+        .submit(deposit(cmd(1, 2), BUYER, USD, 10_000), 1_700_000_000_000)
+        .unwrap();
+    assert_eq!(cluster.node(1).driver.last_index(), head_before);
+    duplicate.confirm().await.unwrap();
+}
+
+#[tokio::test]
+async fn commits_stall_without_quorum_and_resume_when_a_follower_returns() {
+    let root = tempfile::tempdir().unwrap();
+    let addresses: Vec<(u64, SocketAddr)> =
+        [1u64, 2, 3].into_iter().zip(free_addresses(3)).collect();
+    let mut cluster = boot_cluster(root.path(), &addresses).await;
+    cluster
+        .commit_on_leader(1, deposit(cmd(1, 1), SELLER, BTC, 10))
+        .await;
+
+    // Lose both followers: the leader keeps running but nothing may commit.
+    let dir_2 = cluster.remove(2).await;
+    cluster.remove(3).await;
+
+    let stalled = cluster
+        .node_mut(1)
+        .engine_mut()
+        .submit(deposit(cmd(1, 2), SELLER, BTC, 5), 1_700_000_000_000)
+        .unwrap();
+    let sequence = stalled.sequence;
+    for _ in 0..50 {
+        cluster.pump_all().await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(
+        cluster.node(1).committed.load(Ordering::Acquire) < sequence,
+        "a minority leader must not commit"
+    );
+
+    // One follower returning restores quorum; the stalled command commits
+    // without being resubmitted.
+    let mut follower = Node::start(2, dir_2, &addresses, false).await;
+    follower.open_follower_engine();
+    cluster.nodes.push(follower);
+    cluster
+        .drive_until("stalled command commits after quorum returns", |cluster| {
+            cluster
+                .nodes
+                .iter()
+                .all(|node| node.committed.load(Ordering::Acquire) >= sequence)
+        })
+        .await;
+    stalled.confirm().await.unwrap();
+
+    cluster
+        .drive_until("returned follower catches up", |cluster| {
+            cluster.node(2).engine().applied_through() >= sequence
+        })
+        .await;
+    assert_converged(cluster.node(1).engine(), cluster.node(2).engine());
+    assert_eq!(
+        cluster.node(2).engine().balance(SELLER, BTC).available,
+        amt(15)
+    );
+}
+
+#[tokio::test]
+async fn a_follower_checkpoints_at_the_commit_index_and_restarts_from_it() {
+    let root = tempfile::tempdir().unwrap();
+    let addresses: Vec<(u64, SocketAddr)> =
+        [1u64, 2, 3].into_iter().zip(free_addresses(3)).collect();
+    let mut cluster = boot_cluster(root.path(), &addresses).await;
+
+    cluster
+        .commit_on_leader(1, deposit(cmd(1, 1), SELLER, BTC, 10))
+        .await;
+    cluster
+        .commit_on_leader(
+            1,
+            limit(
+                cmd(2, 1),
+                1,
+                SELLER,
+                Side::Sell,
+                price(100),
+                qty_millis(4000),
+            ),
+        )
+        .await;
+
+    // A follower is quiesced (applied == commit) between polls, so its
+    // checkpoint lands exactly at the commit index.
+    {
+        let node = cluster.node_mut(2);
+        let (applied, bytes) = node.engine().committed_state_bytes().unwrap();
+        let boundary = node.driver.checkpoint(applied, &bytes).await.unwrap();
+        assert_eq!(boundary, applied);
+    }
+
+    // Restarting that follower recovers from the snapshot plus the log
+    // suffix and keeps converging on new traffic.
+    let dir_2 = cluster.remove(2).await;
+    let mut follower = Node::start(2, dir_2, &addresses, false).await;
+    follower.open_follower_engine();
+    cluster.nodes.push(follower);
+
+    let commit = cluster
+        .commit_on_leader(1, deposit(cmd(1, 2), BUYER, USD, 10_000))
+        .await;
+    commit.confirm().await.unwrap();
+    assert_converged(cluster.node(1).engine(), cluster.node(2).engine());
+    assert_eq!(
+        cluster.node(2).engine().best_ask(MARKET),
+        Some((price(100), u128::from(qty_millis(4000))))
+    );
+}
+
+#[tokio::test]
+async fn manual_promotion_preserves_committed_state_and_dedupe() {
+    let root = tempfile::tempdir().unwrap();
+    let addresses: Vec<(u64, SocketAddr)> =
+        [1u64, 2, 3].into_iter().zip(free_addresses(3)).collect();
+    let mut cluster = boot_cluster(root.path(), &addresses).await;
+
+    cluster
+        .commit_on_leader(1, deposit(cmd(1, 1), SELLER, BTC, 10))
+        .await;
+    cluster
+        .commit_on_leader(1, deposit(cmd(1, 2), BUYER, USD, 10_000))
+        .await;
+    let resting = cluster
+        .commit_on_leader(
+            1,
+            limit(
+                cmd(2, 1),
+                1,
+                SELLER,
+                Side::Sell,
+                price(100),
+                qty_millis(4000),
+            ),
+        )
+        .await;
+    resting.confirm().await.unwrap();
+    let old_term = cluster.node(1).driver.term();
+
+    // The leader dies. Operators promote follower 2 by restarting its
+    // replication stack with the force-leader flag; node 3 grants the vote.
+    cluster.remove(1).await;
+    let dir_2 = cluster.remove(2).await;
+    let promoted = Node::start(2, dir_2, &addresses, true).await;
+    cluster.nodes.push(promoted);
+    cluster
+        .drive_until("promoted follower wins leadership", |cluster| {
+            cluster.node(2).driver.leader_ready()
+        })
+        .await;
+    assert!(cluster.node(2).driver.term() > old_term);
+    cluster.node_mut(2).open_leader_engine();
+
+    // Committed state survived: the resting order is on the promoted book.
+    assert_eq!(
+        cluster.node(2).engine().best_ask(MARKET),
+        Some((price(100), u128::from(qty_millis(4000))))
+    );
+
+    // New traffic commits under the new leader with the remaining quorum.
+    let fill = cluster
+        .commit_on_leader(
+            2,
+            limit(cmd(3, 1), 1, BUYER, Side::Buy, price(100), qty_millis(4000)),
+        )
+        .await;
+    let outcome = fill.confirm().await.unwrap();
+    match outcome {
+        engine::Outcome::Placed {
+            filled_quantity, ..
+        } => assert_eq!(filled_quantity, qty_millis(4000)),
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    // The dedupe window replicated: a duplicate of a command acknowledged
+    // by the dead leader replays its original outcome on the new one.
+    let head_before = cluster.node(2).driver.last_index();
+    let duplicate = cluster
+        .node_mut(2)
+        .engine_mut()
+        .submit(deposit(cmd(1, 2), BUYER, USD, 10_000), 1_700_000_000_000)
+        .unwrap();
+    assert_eq!(cluster.node(2).driver.last_index(), head_before);
+    duplicate.confirm().await.unwrap();
+
+    assert_converged(cluster.node(2).engine(), cluster.node(3).engine());
+    assert_eq!(
+        cluster.node(3).engine().balance(BUYER, BTC).available,
+        amt(4)
+    );
+    assert_eq!(
+        cluster.node(3).engine().balance(SELLER, USD).available,
+        amt(400)
+    );
+}

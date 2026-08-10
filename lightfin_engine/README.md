@@ -34,8 +34,9 @@ retries are handled by a bounded per-client dedupe window at command ingress.
 - `crates/transport` - polling UDP order ingress, committed acknowledgements,
   committed balance reads, sequenced public and private event publication, and
   WAL-derived replay.
-- `crates/consensus` - Raft integration (raft-rs) with the WAL as the durable
-  Raft log store; see `docs/replication.md` for the replication plan.
+- `crates/consensus` - Raft integration (raft-rs): the WAL as the durable
+  Raft log store, the TCP peer plane, and the replica driver that turns
+  quorum commit into the engine's visibility gate; see `docs/replication.md`.
 - `config/venue.example.toml` - example venue configuration.
 
 ## Order types

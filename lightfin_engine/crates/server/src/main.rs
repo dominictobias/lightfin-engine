@@ -9,9 +9,19 @@
 //! - a best-effort **private account** feed (reservations, fills, funding).
 //!
 //! The command plane is request/response and only acknowledges a command once
-//! its engine record is durable. The two feeds carry the durable effects of
-//! those records in WAL order. A venue gateway consumes all three; see
+//! its engine record is committed. The two feeds carry the committed effects
+//! of those records in WAL order. A venue gateway consumes all three; see
 //! `venue_go_example` for a worked client.
+//!
+//! # Replicated mode
+//!
+//! With `--node-id`, `--repl-bind`, and one `--peer id=addr` per peer, the
+//! process joins a three-node consensus group (see `docs/replication.md`).
+//! The node started with `--force-leader` campaigns, serves the UDP planes,
+//! and acknowledges a command only once its record is durable on a quorum;
+//! the others replicate, fsync, and apply committed records into a warm
+//! engine. Manual failover is restarting a follower with `--force-leader`
+//! (its log-freshness still has to win the vote).
 //!
 //! The loop is deliberately a single polling thread so the deployment owns its
 //! CPU, its idle strategy, and its checkpoint cadence. It is not a throughput
@@ -19,14 +29,20 @@
 
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use clap::Parser;
-use engine::{Engine, EngineConfig, VenueConfig};
+use consensus::{DriverConfig, Peer, ReplicaDriver, WalStorage};
+use engine::{Engine, EngineConfig, ReplicatedLog, VenueConfig};
 use lightfin_transport::{MarketDataPublisher, PrivateDataPublisher, UdpServer, UdpServerConfig};
 
-/// Run a single Lightfin engine instance over UDP.
+/// Mirrors the WAL queue bound: proposals waiting for the consensus driver.
+const PROPOSAL_QUEUE_CAPACITY: usize = 8192;
+
+/// Run a Lightfin engine instance over UDP.
 #[derive(Debug, Parser)]
 #[command(name = "lightfin", version, about)]
 struct Args {
@@ -63,8 +79,8 @@ struct Args {
     #[arg(long)]
     stream_epoch: Option<u64>,
 
-    /// How often to checkpoint: make submitted commands durable, snapshot, and
-    /// reclaim covered WAL segments. Zero disables periodic checkpoints.
+    /// How often to checkpoint: snapshot committed state and reclaim covered
+    /// WAL segments. Zero disables periodic checkpoints.
     #[arg(long, default_value = "30")]
     checkpoint_secs: u64,
 
@@ -72,6 +88,37 @@ struct Args {
     /// latency; higher trades latency for CPU.
     #[arg(long, default_value = "100")]
     idle_micros: u64,
+
+    /// This node's consensus id. Enables replicated mode together with
+    /// `--repl-bind` and `--peer`.
+    #[arg(long, requires = "repl_bind")]
+    node_id: Option<u64>,
+
+    /// Address this node's replication plane listens on.
+    #[arg(long, requires = "node_id")]
+    repl_bind: Option<SocketAddr>,
+
+    /// A consensus peer as `id=host:port`. Repeat once per peer.
+    #[arg(long = "peer", value_parser = parse_peer, requires = "node_id")]
+    peers: Vec<Peer>,
+
+    /// Campaign for leadership and serve the UDP command plane. Exactly one
+    /// node per cluster runs with this flag; failover is restarting another
+    /// node with it.
+    #[arg(long, requires = "node_id")]
+    force_leader: bool,
+}
+
+fn parse_peer(value: &str) -> Result<Peer, String> {
+    let (id, address) = value
+        .split_once('=')
+        .ok_or_else(|| format!("expected id=host:port, got {value}"))?;
+    Ok(Peer {
+        id: id.parse().map_err(|_| format!("bad peer id in {value}"))?,
+        address: address
+            .parse()
+            .map_err(|_| format!("bad peer address in {value}"))?,
+    })
 }
 
 fn main() -> anyhow::Result<()> {
@@ -91,9 +138,31 @@ fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&args.data_dir)
         .with_context(|| format!("creating data dir {}", args.data_dir.display()))?;
 
-    let engine =
-        Engine::open(EngineConfig::new(&args.data_dir, venue)).context("opening engine")?;
+    tracing::info!(
+        venue = %venue_id,
+        data_dir = %args.data_dir.display(),
+        markets = ?markets,
+        replicated = args.node_id.is_some(),
+        "starting",
+    );
 
+    // Shutdown, checkpoint timers, and the replication plane all need an
+    // async context; the hot polls themselves are synchronous.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building runtime")?;
+    if args.node_id.is_some() {
+        runtime.block_on(run_replicated(venue, &args))
+    } else {
+        let engine =
+            Engine::open(EngineConfig::new(&args.data_dir, venue)).context("opening engine")?;
+        let server = build_server(engine, &args)?;
+        runtime.block_on(run_local(server, &args))
+    }
+}
+
+fn build_server(engine: Engine, args: &Args) -> anyhow::Result<UdpServer> {
     let mut server = UdpServer::bind(args.bind, engine, UdpServerConfig::default())
         .context("binding command socket")?;
     let bound = server.local_addr()?;
@@ -111,39 +180,16 @@ fn main() -> anyhow::Result<()> {
         server = server.with_private_data(PrivateDataPublisher::new(socket, destination, epoch)?);
         tracing::info!(%destination, epoch, "private account feed enabled");
     }
-
-    tracing::info!(
-        venue = %venue_id,
-        %bound,
-        data_dir = %args.data_dir.display(),
-        markets = ?markets,
-        "engine ready",
-    );
-
-    // Periodic durability + segment reclamation, and shutdown, both need an
-    // async context; the hot poll itself is synchronous and non-blocking.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("building runtime")?;
-    runtime.block_on(run(server, &args))
+    tracing::info!(%bound, "command plane ready");
+    Ok(server)
 }
 
-async fn run(mut server: UdpServer, args: &Args) -> anyhow::Result<()> {
+async fn run_local(mut server: UdpServer, args: &Args) -> anyhow::Result<()> {
     let idle = Duration::from_micros(args.idle_micros);
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
-    // A far-future interval stands in for "disabled" so the select arm below
-    // stays uniform; it simply never fires.
-    let period = if args.checkpoint_secs == 0 {
-        Duration::from_secs(u64::MAX)
-    } else {
-        Duration::from_secs(args.checkpoint_secs)
-    };
-    let mut checkpoint = tokio::time::interval(period);
-    checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    checkpoint.tick().await; // The first tick resolves immediately; skip it.
+    let mut checkpoint = checkpoint_interval(args.checkpoint_secs);
 
     loop {
         let received = server.poll(now_millis())?.received;
@@ -157,7 +203,7 @@ async fn run(mut server: UdpServer, args: &Args) -> anyhow::Result<()> {
                 let sequence = server.checkpoint().await.context("checkpoint")?;
                 let counters = server.counters();
                 tracing::info!(
-                    durable_through = sequence,
+                    committed_through = sequence,
                     received = counters.datagrams_received,
                     submitted = counters.commands_submitted,
                     duplicates = counters.duplicate_commands,
@@ -171,8 +217,181 @@ async fn run(mut server: UdpServer, args: &Args) -> anyhow::Result<()> {
     }
 
     let sequence = server.checkpoint().await.context("final checkpoint")?;
-    tracing::info!(durable_through = sequence, "shutdown complete");
+    tracing::info!(committed_through = sequence, "shutdown complete");
     Ok(())
+}
+
+async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
+    let node_id = args.node_id.expect("checked by caller");
+    let repl_bind = args.repl_bind.expect("clap enforces repl_bind");
+    let engine_config = EngineConfig::new(&args.data_dir, venue);
+
+    let mut voters: Vec<u64> = args.peers.iter().map(|peer| peer.id).collect();
+    voters.push(node_id);
+    voters.sort_unstable();
+    let storage = WalStorage::open(
+        wal::WalConfig {
+            dir: engine_config.dir.clone(),
+            segment_max_bytes: engine_config.wal.segment_max_bytes,
+            flush_interval: engine_config.wal.flush_interval,
+            max_batch: engine_config.wal.max_batch,
+            queue_capacity: engine_config.wal.queue_capacity,
+        },
+        voters,
+    )
+    .context("opening consensus storage")?;
+
+    // Only entries at or below the recovered quorum commit may shape engine
+    // state at startup; the driver re-feeds the rest as raft commits them.
+    let replay_through = storage
+        .recovered_hard_state()
+        .commit
+        .min(storage.last_log_index());
+
+    let committed = Arc::new(AtomicU64::new(0));
+    let failed = Arc::new(AtomicU64::new(0));
+    let (proposal_tx, proposal_rx) = std::sync::mpsc::sync_channel(PROPOSAL_QUEUE_CAPACITY);
+
+    let mut driver_config = DriverConfig::new(node_id, repl_bind, args.peers.clone());
+    driver_config.force_leader = args.force_leader;
+    let mut driver = ReplicaDriver::start(
+        driver_config,
+        storage.clone(),
+        replay_through,
+        proposal_rx,
+        committed.clone(),
+        failed.clone(),
+    )
+    .await
+    .context("starting consensus driver")?;
+    tracing::info!(node_id, %repl_bind, force_leader = args.force_leader, "replication plane ready");
+
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    let idle = Duration::from_micros(args.idle_micros);
+    let mut checkpoint = checkpoint_interval(args.checkpoint_secs);
+
+    if args.force_leader {
+        // Serve nothing until leadership and its term barrier are committed:
+        // only then is the committed prefix complete, and only then may the
+        // engine assign log indexes itself.
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut ctrl_c => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+            driver.poll().await.context("awaiting leadership")?;
+            if driver.leader_ready() {
+                break;
+            }
+        }
+        tracing::info!(term = driver.term(), "leadership established");
+
+        let log = ReplicatedLog::new(
+            storage.shared_wal(),
+            driver.last_index() + 1,
+            proposal_tx,
+            PROPOSAL_QUEUE_CAPACITY,
+            committed.clone(),
+            failed.clone(),
+        );
+        let engine = Engine::open_replicated(engine_config, log, driver.commit_index(), true)
+            .context("opening engine")?;
+        let mut server = build_server(engine, args)?;
+
+        loop {
+            let received = server.poll(now_millis())?.received;
+            for entry in driver.poll().await.context("replication")? {
+                // A live leader applied these at propose time; after a
+                // restart this is the catch-up path.
+                server
+                    .apply_committed(entry.index, &entry.payload)
+                    .context("applying committed record")?;
+            }
+            let wait = if received == 0 { idle } else { Duration::ZERO };
+            tokio::select! {
+                biased;
+                _ = &mut ctrl_c => break,
+                _ = checkpoint.tick() => {
+                    checkpoint_replicated(&mut driver, server.engine()).await;
+                }
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    } else {
+        // A follower holds a warm engine fed exclusively by committed
+        // records; `proposal_tx` stays unused (and alive) by design.
+        let log = ReplicatedLog::new(
+            storage.shared_wal(),
+            storage.last_log_index() + 1,
+            proposal_tx,
+            PROPOSAL_QUEUE_CAPACITY,
+            committed.clone(),
+            failed.clone(),
+        );
+        let mut engine = Engine::open_replicated(engine_config, log, replay_through, false)
+            .context("opening engine")?;
+
+        loop {
+            let entries = driver.poll().await.context("replication")?;
+            let applied_any = !entries.is_empty();
+            for entry in entries {
+                engine
+                    .apply_committed(entry.index, &entry.payload)
+                    .context("applying committed record")?;
+            }
+            let wait = if applied_any { Duration::ZERO } else { idle };
+            tokio::select! {
+                biased;
+                _ = &mut ctrl_c => break,
+                _ = checkpoint.tick() => {
+                    checkpoint_replicated(&mut driver, &engine).await;
+                }
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+
+    driver.shutdown().await;
+    tracing::info!("shutdown complete");
+    Ok(())
+}
+
+/// Checkpoints committed state when the engine is quiesced (applied ==
+/// commit). Under sustained ingress on a leader the speculative gap rarely
+/// closes at the timer tick; skipping is safe - only segment reclamation is
+/// deferred, never correctness.
+async fn checkpoint_replicated(driver: &mut ReplicaDriver, engine: &Engine) {
+    if engine.applied_through() != driver.commit_index() {
+        tracing::debug!(
+            applied = engine.applied_through(),
+            commit = driver.commit_index(),
+            "skipping checkpoint: not quiesced"
+        );
+        return;
+    }
+    match engine.committed_state_bytes() {
+        Ok((applied, bytes)) => match driver.checkpoint(applied, &bytes).await {
+            Ok(sequence) => tracing::info!(committed_through = sequence, "checkpoint"),
+            Err(error) => tracing::warn!(%error, "checkpoint failed"),
+        },
+        Err(error) => tracing::warn!(%error, "checkpoint state serialization failed"),
+    }
+}
+
+fn checkpoint_interval(secs: u64) -> tokio::time::Interval {
+    // A far-future interval stands in for "disabled" so the select arms stay
+    // uniform; it simply never fires.
+    let period = if secs == 0 {
+        Duration::from_secs(u64::MAX)
+    } else {
+        Duration::from_secs(secs)
+    };
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.reset(); // The first tick resolves immediately; skip it.
+    interval
 }
 
 fn now_millis() -> u64 {

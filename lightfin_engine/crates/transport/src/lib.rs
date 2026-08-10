@@ -155,6 +155,14 @@ impl UdpServer {
         &self.engine
     }
 
+    /// Applies a committed record fed by the consensus driver (see
+    /// `docs/replication.md`). A replicated leader embeds its engine in
+    /// this server, so the driver's committed stream lands here; entries
+    /// the leader already applied speculatively are skipped inside.
+    pub fn apply_committed(&mut self, sequence: u64, payload: &[u8]) -> Result<(), EngineError> {
+        self.engine.apply_committed(sequence, payload)
+    }
+
     /// Waits for all submitted commands to become durable, snapshots the
     /// engine at that boundary, and reclaims covered WAL segments.
     ///

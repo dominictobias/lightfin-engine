@@ -139,14 +139,15 @@ Rename and re-point every external-visibility gate from "locally durable" to
 
 ### Phase 3 — replication live, elections off
 
-- [ ] TCP replication plane: persistent peer connections, length-prefixed
+- [x] TCP replication plane: persistent peer connections, length-prefixed
       Raft messages, bounded in-flight window.
-- [ ] Quorum commit drives `commit_sequence()`; follower append + group fsync
+- [x] Quorum commit drives `commit_sequence()`; follower append + group fsync
       + ack; leader advances commit index in batches.
-- [ ] Forced-leader configuration (elections disabled); manual failover by
+- [x] Forced-leader configuration (elections disabled); manual failover by
       restarting with a promoted config.
-- [ ] Checkpoint/snapshot only at or below the commit index.
-- [ ] Follower applies committed records through the same
+- [x] Checkpoint/snapshot only at or below the commit index (quiesced:
+      applied == commit; a busy leader defers reclamation, never correctness).
+- [x] Follower applies committed records through the same
       `EngineState::apply`.
 
 ### Phase 4 — automatic failover

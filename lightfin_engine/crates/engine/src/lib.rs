@@ -54,6 +54,9 @@ pub mod state;
 
 use std::cmp::Reverse;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::Duration;
 
 use ahash::AHashMap;
@@ -147,20 +150,150 @@ pub struct Commit {
 /// records may become externally visible.
 ///
 /// Single-instance, this wraps the local WAL writer's durable watermark.
-/// Replication replaces the interior with a quorum commit index without
-/// changing this surface.
+/// Replicated, it reads the consensus driver's quorum commit index; the
+/// surface is identical either way, which is what keeps every visibility
+/// gate mode-agnostic.
 #[derive(Debug, Clone)]
-pub struct CommitWatermark(DurableWatermark);
+pub struct CommitWatermark(WatermarkSource);
+
+#[derive(Debug, Clone)]
+enum WatermarkSource {
+    Local(DurableWatermark),
+    Shared {
+        committed: Arc<AtomicU64>,
+        failed: Arc<AtomicU64>,
+    },
+}
 
 impl CommitWatermark {
     /// True once every record up to and including `sequence` is committed.
     pub fn reached(&self, sequence: u64) -> bool {
-        self.0.reached(sequence)
+        match &self.0 {
+            WatermarkSource::Local(durable) => durable.reached(sequence),
+            WatermarkSource::Shared { committed, .. } => {
+                committed.load(Ordering::Acquire) >= sequence
+            }
+        }
     }
 
     /// True once records that are not yet committed can never commit.
     pub fn failed(&self) -> bool {
-        self.0.failed()
+        match &self.0 {
+            WatermarkSource::Local(durable) => durable.failed(),
+            WatermarkSource::Shared { failed, .. } => failed.load(Ordering::Relaxed) != 0,
+        }
+    }
+}
+
+/// A record handed to the consensus driver for replication.
+///
+/// The engine assigns `sequence` itself, mirroring the log positions raft
+/// hands out: the leader is the only proposer, and raft assigns proposal
+/// indexes densely in submission order. The driver verifies its assignment
+/// matches and fail-stops the shared log on any divergence.
+#[derive(Debug, Clone)]
+pub struct Proposal {
+    pub sequence: u64,
+    pub payload: Arc<[u8]>,
+}
+
+/// The engine's write side of a consensus-replicated log.
+///
+/// Appends become proposals on a bounded channel drained by the consensus
+/// driver; commitment is the driver's quorum commit index, not any local
+/// fsync. Constructed by the embedding process, which wires the same
+/// atomics and channel into the driver.
+pub struct ReplicatedLog {
+    wal: Arc<Wal>,
+    next_sequence: u64,
+    proposals: SyncSender<Proposal>,
+    proposal_capacity: usize,
+    committed: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
+}
+
+impl ReplicatedLog {
+    /// `next_sequence` must be the replicated log's next index (its last
+    /// index + 1); `committed` and `failed` must be the same atomics the
+    /// consensus driver maintains.
+    pub fn new(
+        wal: Arc<Wal>,
+        next_sequence: u64,
+        proposals: SyncSender<Proposal>,
+        proposal_capacity: usize,
+        committed: Arc<AtomicU64>,
+        failed: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            wal,
+            next_sequence,
+            proposals,
+            proposal_capacity,
+            committed,
+            failed,
+        }
+    }
+
+    fn append(&mut self, payload: Arc<[u8]>) -> Result<u64, EngineError> {
+        if self.failed.load(Ordering::Relaxed) != 0 {
+            return Err(wal::WalError::Closed.into());
+        }
+        let sequence = self.next_sequence;
+        self.proposals
+            .try_send(Proposal { sequence, payload })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => wal::WalError::QueueFull {
+                    capacity: self.proposal_capacity,
+                },
+                TrySendError::Disconnected(_) => wal::WalError::Closed,
+            })?;
+        self.next_sequence = sequence + 1;
+        Ok(sequence)
+    }
+}
+
+/// Where journaled records go and what "committed" means for them.
+enum Journal {
+    /// Single-instance: the engine owns the WAL; committed == locally
+    /// fsynced.
+    Local(Wal),
+    /// Replicated: appends are proposals to the consensus driver, which
+    /// owns the WAL through its raft storage; committed == quorum commit.
+    Replicated(ReplicatedLog),
+}
+
+impl Journal {
+    fn wal(&self) -> &Wal {
+        match self {
+            Journal::Local(wal) => wal,
+            Journal::Replicated(log) => &log.wal,
+        }
+    }
+
+    fn commit_sequence(&self) -> u64 {
+        match self {
+            Journal::Local(wal) => wal.durable_sequence(),
+            Journal::Replicated(log) => log.committed.load(Ordering::Acquire),
+        }
+    }
+
+    fn commit_watermark(&self) -> CommitWatermark {
+        match self {
+            Journal::Local(wal) => CommitWatermark(WatermarkSource::Local(wal.watermark())),
+            Journal::Replicated(log) => CommitWatermark(WatermarkSource::Shared {
+                committed: log.committed.clone(),
+                failed: log.failed.clone(),
+            }),
+        }
+    }
+
+    fn failed(&self) -> bool {
+        match self {
+            Journal::Local(wal) => wal.write_failures() != 0,
+            Journal::Replicated(log) => {
+                log.failed.load(Ordering::Relaxed) != 0 || log.wal.write_failures() != 0
+            }
+        }
     }
 }
 
@@ -253,7 +386,8 @@ pub struct Engine {
     markets: AHashMap<MarketId, MarketMeta>,
     state: EngineState,
     books: Books,
-    wal: Wal,
+    journal: Journal,
+    fingerprint: [u8; 32],
     dir: PathBuf,
     /// Reusable fill-planning arena. It grows to the workload's high-water
     /// mark and is never freed, so steady-state planning does not allocate.
@@ -339,6 +473,52 @@ impl Engine {
     /// Opens (or creates) an engine over `config.dir`, recovering any durable
     /// state it finds.
     pub fn open(config: EngineConfig) -> Result<Self, EngineError> {
+        let wal = Wal::open(WalConfig {
+            dir: config.dir.clone(),
+            segment_max_bytes: config.wal.segment_max_bytes,
+            flush_interval: config.wal.flush_interval,
+            max_batch: config.wal.max_batch,
+            queue_capacity: config.wal.queue_capacity,
+        })?;
+        // Single-instance, every durable entry is committed, so replay is
+        // unbounded and a fresh directory writes its own binding.
+        Self::boot(config, Journal::Local(wal), None, true)
+    }
+
+    /// Opens an engine over a consensus-replicated log (see
+    /// `docs/replication.md`).
+    ///
+    /// The WAL is owned by the consensus driver's storage; `log` carries a
+    /// metrics handle plus the proposal channel and commit watermark shared
+    /// with that driver. Replay stops at `replay_through` - the recovered
+    /// quorum commit index bounded by the local log head - because entries
+    /// beyond it are not yet committed: the driver re-feeds them through
+    /// [`Self::apply_committed`] as raft commits them, and until then they
+    /// must not shape any externally visible state.
+    ///
+    /// Only the node configured to lead proposes the venue binding on a
+    /// fresh log (`propose_binding`); followers receive it by replication -
+    /// two nodes self-appending bindings would fork the log at index one.
+    pub fn open_replicated(
+        config: EngineConfig,
+        log: ReplicatedLog,
+        replay_through: u64,
+        propose_binding: bool,
+    ) -> Result<Self, EngineError> {
+        Self::boot(
+            config,
+            Journal::Replicated(log),
+            Some(replay_through),
+            propose_binding,
+        )
+    }
+
+    fn boot(
+        config: EngineConfig,
+        journal: Journal,
+        replay_through: Option<u64>,
+        propose_binding: bool,
+    ) -> Result<Self, EngineError> {
         config
             .venue
             .validate()
@@ -346,9 +526,10 @@ impl Engine {
         let fingerprint = fingerprint(&config.venue);
         let markets = market_meta(&config.venue);
 
-        // Load the latest snapshot, then replay everything after it. A
-        // snapshot is only ever written at a durable checkpoint boundary, so
-        // this reproduces the exact state the process had when it stopped.
+        // Load the latest snapshot, then replay everything after it (up to
+        // the committed bound in replicated mode). A snapshot is only ever
+        // written at a committed checkpoint boundary, so this reproduces
+        // exactly the state the process had when it stopped.
         let mut state = match wal::load_latest_snapshot(&config.dir)? {
             Some(snapshot) => {
                 let sequence = snapshot.index;
@@ -381,15 +562,25 @@ impl Engine {
             let sequence = entry.index;
             if entry.kind != wal::EntryKind::Normal {
                 // Consensus-only entries (membership changes) occupy a log
-                // index but carry no engine transition; state advances past
-                // them exactly as the live path does.
-                state.applied_through = sequence;
+                // index but carry no engine transition.
+                if replay_through.is_none_or(|through| sequence <= through) {
+                    state.applied_through = sequence;
+                }
+                continue;
+            }
+            if entry.payload.is_empty() {
+                // A consensus no-op (the leader's term barrier).
+                if replay_through.is_none_or(|through| sequence <= through) {
+                    state.applied_through = sequence;
+                }
                 continue;
             }
             let record = record::decode(sequence, &entry.payload)?;
             // The binding is checked here rather than left to `apply` so a
             // venue/market-configuration change is reported as exactly that,
-            // instead of as a generic replay failure.
+            // instead of as a generic replay failure. It is checked even in
+            // the uncommitted suffix: a wrong-venue log should fail closed
+            // immediately, not after quorum recommits it.
             if let Record::Binding {
                 fingerprint: recorded,
             } = record
@@ -402,25 +593,24 @@ impl Engine {
                 }
                 saw_binding = true;
             }
+            if replay_through.is_some_and(|through| sequence > through) {
+                // Durable but not committed: raft may still truncate it.
+                // The driver re-feeds it via `apply_committed` if and when
+                // it commits.
+                continue;
+            }
             state
                 .apply(&mut books, &markets, &record, sequence)
                 .map_err(|reason| EngineError::Replay { sequence, reason })?;
         }
-
-        let wal = Wal::open(WalConfig {
-            dir: config.dir.clone(),
-            segment_max_bytes: config.wal.segment_max_bytes,
-            flush_interval: config.wal.flush_interval,
-            max_batch: config.wal.max_batch,
-            queue_capacity: config.wal.queue_capacity,
-        })?;
 
         let mut engine = Self {
             venue: config.venue,
             markets,
             state,
             books,
-            wal,
+            journal,
+            fingerprint,
             dir: config.dir,
             fills: Vec::new(),
             poisoned: None,
@@ -429,10 +619,50 @@ impl Engine {
         // A fresh directory gets its binding written before it can serve
         // anything, so a later start under a different venue or market
         // configuration fails closed instead of reinterpreting the log.
-        if !saw_binding {
+        if !saw_binding && propose_binding {
             engine.append_and_apply(Record::Binding { fingerprint })?;
         }
         Ok(engine)
+    }
+
+    /// Applies a committed record fed by the consensus driver.
+    ///
+    /// This is the follower's (and a catching-up leader's) live path into
+    /// the same `EngineState::apply` recovery and the leader's speculative
+    /// path use. Entries at or below `applied_through` are skipped: on the
+    /// leader they were applied speculatively at propose time, and raft may
+    /// legitimately re-feed a batch after a restart.
+    pub fn apply_committed(&mut self, sequence: u64, payload: &[u8]) -> Result<(), EngineError> {
+        if let Some(poisoned) = self.poisoned {
+            return Err(EngineError::Poisoned { sequence: poisoned });
+        }
+        if sequence <= self.state.applied_through {
+            return Ok(());
+        }
+        if payload.is_empty() {
+            // A consensus no-op (term barrier) advances past its index.
+            self.state.applied_through = sequence;
+            return Ok(());
+        }
+        let record = record::decode(sequence, payload)?;
+        if let Record::Binding {
+            fingerprint: recorded,
+        } = record
+            && recorded != self.fingerprint
+        {
+            return Err(EngineError::FingerprintMismatch {
+                recorded: hex(&recorded),
+                configured: hex(&self.fingerprint),
+            });
+        }
+        if let Err(reason) = self
+            .state
+            .apply(&mut self.books, &self.markets, &record, sequence)
+        {
+            self.poisoned = Some(sequence);
+            return Err(EngineError::Replay { sequence, reason });
+        }
+        Ok(())
     }
 
     pub fn venue(&self) -> &VenueConfig {
@@ -549,7 +779,7 @@ impl Engine {
         if let Some(sequence) = self.poisoned {
             return Err(ReadError::Poisoned { sequence });
         }
-        if self.wal.write_failures() != 0 {
+        if self.journal.failed() {
             return Err(ReadError::WalFailed);
         }
         let committed_through = self.commit_sequence();
@@ -579,19 +809,19 @@ impl Engine {
     /// this is the local durable watermark; under replication it becomes the
     /// quorum commit index.
     pub fn commit_sequence(&self) -> u64 {
-        self.wal.durable_sequence()
+        self.journal.commit_sequence()
     }
 
     /// Cloneable view of the commit watermark for callers that outlive a
     /// single [`Commit`].
     pub fn commit_watermark(&self) -> CommitWatermark {
-        CommitWatermark(self.wal.watermark())
+        self.journal.commit_watermark()
     }
 
     /// Highest locally fsynced sequence. An operational metric; visibility
     /// decisions belong to [`Self::commit_sequence`].
     pub fn durable_sequence(&self) -> u64 {
-        self.wal.durable_sequence()
+        self.journal.wal().durable_sequence()
     }
 
     pub fn applied_through(&self) -> u64 {
@@ -603,19 +833,27 @@ impl Engine {
     }
 
     pub fn health(&self) -> EngineHealth {
-        let wal_write_failures = self.wal.write_failures();
+        let wal = self.journal.wal();
+        let wal_write_failures = wal.write_failures();
         let committed_through = self.commit_sequence();
+        // Single-instance, ready means the durable head has caught applied
+        // state. On a replicated leader a speculative gap between commit and
+        // applied is the normal working condition, so only journal health
+        // gates readiness; the failover phase adds role/quorum/barrier
+        // conditions here.
+        let caught_up = match &self.journal {
+            Journal::Local(_) => committed_through >= self.state.applied_through,
+            Journal::Replicated(_) => true,
+        };
         EngineHealth {
-            ready: self.poisoned.is_none()
-                && wal_write_failures == 0
-                && committed_through >= self.state.applied_through,
+            ready: self.poisoned.is_none() && !self.journal.failed() && caught_up,
             poisoned_sequence: self.poisoned,
             applied_through: self.state.applied_through,
             committed_through,
-            durable_through: self.wal.durable_sequence(),
+            durable_through: wal.durable_sequence(),
             wal_write_failures,
-            wal_queue_rejections: self.wal.queue_rejections(),
-            wal_flushes: self.wal.flush_count(),
+            wal_queue_rejections: wal.queue_rejections(),
+            wal_flushes: wal.flush_count(),
         }
     }
 
@@ -676,8 +914,21 @@ impl Engine {
 
     /// Journals a record, then applies it through the shared apply path.
     fn append_and_apply(&mut self, record: Record) -> Result<Commit, EngineError> {
-        let bytes = record::encode(&record)?;
-        let (sequence, durable) = self.wal.append(bytes)?;
+        let bytes: Arc<[u8]> = record::encode(&record)?.into();
+        let (sequence, progress) = match &mut self.journal {
+            Journal::Local(wal) => {
+                let (sequence, durable) = wal.append(bytes)?;
+                (sequence, CommitProgress::AwaitingLocalFsync(durable))
+            }
+            Journal::Replicated(log) => {
+                let sequence = log.append(bytes)?;
+                let watermark = CommitWatermark(WatermarkSource::Shared {
+                    committed: log.committed.clone(),
+                    failed: log.failed.clone(),
+                });
+                (sequence, CommitProgress::Watermark(watermark, sequence))
+            }
+        };
 
         // State advances before the record commits so the next command plans
         // against it; the caller owes the client a `confirm()` before acking.
@@ -702,7 +953,7 @@ impl Engine {
         Ok(Commit {
             sequence,
             outcome,
-            progress: CommitProgress::AwaitingLocalFsync(durable),
+            progress,
             record: Some(record),
         })
     }
@@ -919,24 +1170,45 @@ impl Engine {
     ///
     /// Books are not serialized: they are rebuilt from open orders in
     /// priority order on the way back in.
+    ///
+    /// Single-instance only: a replicated engine's snapshot boundary must be
+    /// the quorum commit index, and the consensus driver's storage owns the
+    /// covered segments - use the driver's checkpoint, fed by
+    /// [`Self::committed_state_bytes`].
     pub async fn checkpoint(&mut self) -> Result<u64, EngineError> {
         if let Some(sequence) = self.poisoned {
             return Err(EngineError::Poisoned { sequence });
         }
-        let sequence = self.wal.checkpoint().await?;
+        let Journal::Local(wal) = &self.journal else {
+            return Err(EngineError::ReplicatedCheckpoint);
+        };
+        let sequence = wal.checkpoint().await?;
         if sequence == 0 {
             return Ok(0);
         }
         let bytes = postcard::to_allocvec(&self.state).map_err(EngineError::Encode)?;
-        wal::write_snapshot(&self.dir, sequence, self.wal.term(), &bytes)?;
-        self.wal.compact_through(sequence)?;
+        wal::write_snapshot(&self.dir, sequence, wal.term(), &bytes)?;
+        wal.compact_through(sequence)?;
         Ok(sequence)
+    }
+
+    /// Serialized engine state at exactly `applied_through`, for the
+    /// consensus driver's checkpoint. Only meaningful when every applied
+    /// transition is committed - the caller (the replication loop) quiesces
+    /// on `applied_through == commit_sequence` first, so no speculative
+    /// state can leak into a snapshot.
+    pub fn committed_state_bytes(&self) -> Result<(u64, Vec<u8>), EngineError> {
+        if let Some(sequence) = self.poisoned {
+            return Err(EngineError::Poisoned { sequence });
+        }
+        let bytes = postcard::to_allocvec(&self.state).map_err(EngineError::Encode)?;
+        Ok((self.state.applied_through, bytes))
     }
 
     /// Number of `fsync` calls the WAL has issued - the metric that shows
     /// group commit is batching.
     pub fn flush_count(&self) -> u64 {
-        self.wal.flush_count()
+        self.journal.wal().flush_count()
     }
 
     pub fn is_poisoned(&self) -> bool {

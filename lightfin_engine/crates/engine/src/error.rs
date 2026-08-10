@@ -93,6 +93,12 @@ pub enum EngineError {
          longer be replayed"
     )]
     CommandExpired(CommandId),
+
+    #[error(
+        "a replicated engine's checkpoint is driven by the consensus layer, which owns the \
+         snapshot boundary and the covered log segments"
+    )]
+    ReplicatedCheckpoint,
 }
 
 /// Why the engine cannot currently serve a committed point-in-time read.
