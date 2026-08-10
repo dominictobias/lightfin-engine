@@ -53,6 +53,7 @@ const (
 	kindNotApplied    = 0x8002
 	kindHealthResp    = 0x8003
 	kindBalanceResp   = 0x8004
+	kindNotLeader     = 0x8005
 	kindProtocolError = 0x80ff
 )
 

@@ -39,10 +39,12 @@ const (
 )
 
 func main() {
-	engineAddr := flag.String("engine", "127.0.0.1:9000", "engine command plane address")
+	engineAddr := flag.String("engine", "127.0.0.1:9000", "engine command plane address(es), comma-separated for a replicated cluster")
 	marketListen := flag.String("market-data-listen", "127.0.0.1:9101", "bind address for the public market-data feed")
 	privateListen := flag.String("private-data-listen", "127.0.0.1:9102", "bind address for the private account feed")
 	flag.Parse()
+
+	engineAddrs := strings.Split(*engineAddr, ",")
 
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 
@@ -61,12 +63,12 @@ func main() {
 	go consumePrivateData(private)
 	log.Printf("listening for market data on %s and private events on %s", market.LocalAddr(), private.LocalAddr())
 
-	seller, err := gateway.Dial(*engineAddr, sellerClientID)
+	seller, err := gateway.Dial(engineAddrs, sellerClientID)
 	if err != nil {
 		log.Fatalf("dialing engine as seller: %v", err)
 	}
 	defer seller.Close()
-	buyer, err := gateway.Dial(*engineAddr, buyerClientID)
+	buyer, err := gateway.Dial(engineAddrs, buyerClientID)
 	if err != nil {
 		log.Fatalf("dialing engine as buyer: %v", err)
 	}

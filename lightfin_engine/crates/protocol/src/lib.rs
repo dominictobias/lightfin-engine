@@ -19,6 +19,7 @@
 //! command and event vocabulary.
 
 use core::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const MAGIC: [u8; 4] = *b"LTFN";
 pub const VERSION: u16 = 1;
@@ -47,6 +48,7 @@ const COMMITTED: u16 = 0x8001;
 const NOT_APPLIED: u16 = 0x8002;
 const HEALTH_RESPONSE: u16 = 0x8003;
 const BALANCE_RESPONSE: u16 = 0x8004;
+const NOT_LEADER: u16 = 0x8005;
 const PROTOCOL_ERROR: u16 = 0x80ff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +186,9 @@ pub enum Outcome {
 pub struct EngineHealth {
     pub ready: bool,
     pub poisoned: bool,
+    /// Whether this node currently leads its consensus group and serves
+    /// order entry. Always true single-instance.
+    pub is_leader: bool,
     pub poisoned_sequence: u64,
     pub applied_through: u64,
     /// Highest sequence that may be externally visible. Single-instance this
@@ -194,6 +199,12 @@ pub struct EngineHealth {
     pub wal_write_failures: u64,
     pub wal_queue_rejections: u64,
     pub wal_flushes: u64,
+    /// Consensus term (feed stream epoch under replication); zero
+    /// single-instance.
+    pub term: u64,
+    /// Node id of the current leader, or zero if none is known. A gateway can
+    /// poll health across nodes to discover where to send commands.
+    pub leader_id: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +236,15 @@ pub enum Response {
     /// This command was not applied. Resend starting at `expected_sequence`.
     NotApplied {
         expected_sequence: u64,
+    },
+    /// This node does not lead the consensus group, so it will not serve
+    /// order entry. The client should retry the same `(client_id, sequence)`
+    /// against `leader` if present (dedupe makes the retry safe), or poll the
+    /// nodes' health to rediscover the leader. `term` is the sender's current
+    /// consensus term.
+    NotLeader {
+        term: u64,
+        leader: Option<SocketAddr>,
     },
     Health(EngineHealth),
     Balance(BalanceSnapshot),
@@ -377,6 +397,64 @@ impl fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
+/// Fixed on-wire size of an optional socket address:
+/// present(1) + version(1) + port(2) + 16 address bytes.
+const ADDR_LEN: usize = 20;
+
+/// Encodes an optional socket address in `ADDR_LEN` bytes. IPv4 stores its
+/// four octets left-aligned with the trailing bytes zeroed; IPv6 stores all
+/// sixteen. Absent leaders write all zeros.
+fn encode_addr(addr: Option<SocketAddr>, writer: &mut Writer<'_>) {
+    match addr {
+        None => writer.zeros(ADDR_LEN),
+        Some(addr) => {
+            writer.u8(1);
+            match addr.ip() {
+                IpAddr::V4(v4) => {
+                    writer.u8(4);
+                    writer.u16(addr.port());
+                    writer.put(&v4.octets());
+                    writer.zeros(12);
+                }
+                IpAddr::V6(v6) => {
+                    writer.u8(6);
+                    writer.u16(addr.port());
+                    writer.put(&v6.octets());
+                }
+            }
+        }
+    }
+}
+
+fn decode_addr(reader: &mut Reader<'_>) -> Result<Option<SocketAddr>, CodecError> {
+    let present = reader.u8()?;
+    let version = reader.u8()?;
+    let port = reader.u16()?;
+    let octets: [u8; 16] = reader.take(16)?.try_into().expect("sixteen bytes");
+    match present {
+        0 => {
+            if version != 0 || port != 0 || octets.iter().any(|byte| *byte != 0) {
+                return Err(CodecError::InvalidField);
+            }
+            Ok(None)
+        }
+        1 => {
+            let ip = match version {
+                4 => {
+                    if octets[4..].iter().any(|byte| *byte != 0) {
+                        return Err(CodecError::InvalidField);
+                    }
+                    IpAddr::V4(Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]))
+                }
+                6 => IpAddr::V6(Ipv6Addr::from(octets)),
+                _ => return Err(CodecError::InvalidField),
+            };
+            Ok(Some(SocketAddr::new(ip, port)))
+        }
+        _ => Err(CodecError::InvalidField),
+    }
+}
+
 pub fn encode_request(frame: &Frame<Request>, output: &mut [u8]) -> Result<usize, CodecError> {
     let (kind, payload_len) = match frame.message {
         Request::Place(_) => (PLACE, 40),
@@ -493,7 +571,8 @@ pub fn encode_response(frame: &Frame<Response>, output: &mut [u8]) -> Result<usi
             },
         ),
         Response::NotApplied { .. } => (NOT_APPLIED, 8),
-        Response::Health(_) => (HEALTH_RESPONSE, 64),
+        Response::NotLeader { .. } => (NOT_LEADER, 8 + ADDR_LEN),
+        Response::Health(_) => (HEALTH_RESPONSE, 80),
         Response::Balance(_) => (BALANCE_RESPONSE, 56),
         Response::ProtocolError(_) => (PROTOCOL_ERROR, 1),
     };
@@ -510,10 +589,15 @@ pub fn encode_response(frame: &Frame<Response>, output: &mut [u8]) -> Result<usi
             encode_outcome(outcome, &mut writer);
         }
         Response::NotApplied { expected_sequence } => writer.u64(expected_sequence),
+        Response::NotLeader { term, leader } => {
+            writer.u64(term);
+            encode_addr(leader, &mut writer);
+        }
         Response::Health(health) => {
             writer.u8(u8::from(health.ready));
             writer.u8(u8::from(health.poisoned));
-            writer.zeros(6);
+            writer.u8(u8::from(health.is_leader));
+            writer.zeros(5);
             writer.u64(health.poisoned_sequence);
             writer.u64(health.applied_through);
             writer.u64(health.committed_through);
@@ -521,6 +605,8 @@ pub fn encode_response(frame: &Frame<Response>, output: &mut [u8]) -> Result<usi
             writer.u64(health.wal_write_failures);
             writer.u64(health.wal_queue_rejections);
             writer.u64(health.wal_flushes);
+            writer.u64(health.term);
+            writer.u64(health.leader_id);
         }
         Response::Balance(balance) => {
             writer.u64(balance.wal_sequence);
@@ -553,15 +639,22 @@ pub fn decode_response(input: &[u8]) -> Result<Frame<Response>, CodecError> {
         NOT_APPLIED if header.payload_len == 8 => Response::NotApplied {
             expected_sequence: reader.u64()?,
         },
-        HEALTH_RESPONSE if header.payload_len == 64 => {
+        NOT_LEADER if header.payload_len == 8 + ADDR_LEN => {
+            let term = reader.u64()?;
+            let leader = decode_addr(&mut reader)?;
+            Response::NotLeader { term, leader }
+        }
+        HEALTH_RESPONSE if header.payload_len == 80 => {
             let ready = decode_bool(reader.u8()?)?;
             let poisoned = decode_bool(reader.u8()?)?;
-            if !reader.take(6)?.iter().all(|byte| *byte == 0) {
+            let is_leader = decode_bool(reader.u8()?)?;
+            if !reader.take(5)?.iter().all(|byte| *byte == 0) {
                 return Err(CodecError::InvalidField);
             }
             Response::Health(EngineHealth {
                 ready,
                 poisoned,
+                is_leader,
                 poisoned_sequence: reader.u64()?,
                 applied_through: reader.u64()?,
                 committed_through: reader.u64()?,
@@ -569,6 +662,8 @@ pub fn decode_response(input: &[u8]) -> Result<Frame<Response>, CodecError> {
                 wal_write_failures: reader.u64()?,
                 wal_queue_rejections: reader.u64()?,
                 wal_flushes: reader.u64()?,
+                term: reader.u64()?,
+                leader_id: reader.u64()?,
             })
         }
         BALANCE_RESPONSE if header.payload_len == 56 => {
@@ -589,7 +684,7 @@ pub fn decode_response(input: &[u8]) -> Result<Frame<Response>, CodecError> {
         PROTOCOL_ERROR if header.payload_len == 1 => {
             Response::ProtocolError(ProtocolErrorCode::try_from(reader.u8()?)?)
         }
-        NOT_APPLIED | HEALTH_RESPONSE | BALANCE_RESPONSE | PROTOCOL_ERROR => {
+        NOT_APPLIED | NOT_LEADER | HEALTH_RESPONSE | BALANCE_RESPONSE | PROTOCOL_ERROR => {
             return Err(CodecError::InvalidLength);
         }
         kind => return Err(CodecError::UnsupportedMessage(kind)),
@@ -1329,9 +1424,22 @@ mod tests {
         round_trip_response(Response::NotApplied {
             expected_sequence: 12,
         });
+        round_trip_response(Response::NotLeader {
+            term: 7,
+            leader: None,
+        });
+        round_trip_response(Response::NotLeader {
+            term: 9,
+            leader: Some("203.0.113.7:19011".parse().unwrap()),
+        });
+        round_trip_response(Response::NotLeader {
+            term: 11,
+            leader: Some("[2001:db8::1]:19011".parse().unwrap()),
+        });
         round_trip_response(Response::Health(EngineHealth {
             ready: true,
             poisoned: false,
+            is_leader: true,
             poisoned_sequence: 0,
             applied_through: 20,
             committed_through: 18,
@@ -1339,6 +1447,8 @@ mod tests {
             wal_write_failures: 0,
             wal_queue_rejections: 3,
             wal_flushes: 4,
+            term: 5,
+            leader_id: 2,
         }));
         round_trip_response(Response::Balance(BalanceSnapshot {
             wal_sequence: 99,

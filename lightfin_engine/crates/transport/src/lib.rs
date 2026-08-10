@@ -106,6 +106,15 @@ pub struct UdpServer {
     /// consensus role so a deposed leader stops accepting order entry the
     /// instant it loses leadership.
     is_leader: bool,
+    /// Consensus term of this node (zero single-instance). Reported in health
+    /// and `NotLeader` so a client can tell a stale redirect from a fresh one.
+    term: u64,
+    /// Node id of the current leader, or zero if unknown. Reported in health
+    /// for leader discovery.
+    leader_id: u64,
+    /// Command-plane address of the current leader, if known, for `NotLeader`
+    /// redirection.
+    leader_addr: Option<SocketAddr>,
 }
 
 impl UdpServer {
@@ -140,6 +149,9 @@ impl UdpServer {
             market_data: None,
             private_data: None,
             is_leader: true,
+            term: 0,
+            leader_id: 0,
+            leader_addr: None,
         })
     }
 
@@ -169,17 +181,34 @@ impl UdpServer {
         self.is_leader
     }
 
-    /// Sets whether this node serves commands. Losing leadership drops any
-    /// acknowledgements still queued against the old term's commit watermark:
-    /// a deposed leader cannot honor them, and the client's retry replays the
-    /// durable outcome on the new leader (or is processed fresh if it never
-    /// committed). Feed publication follows the same watermark, so nothing is
-    /// emitted for records the old leader never committed.
+    /// Sets whether this node serves commands, without changing the redirect
+    /// hints. Losing leadership drops any acknowledgements still queued against
+    /// the old term's commit watermark: a deposed leader cannot honor them, and
+    /// the client's retry replays the durable outcome on the new leader (or is
+    /// processed fresh if it never committed). Feed publication follows the
+    /// same watermark, so nothing is emitted for records the old leader never
+    /// committed.
     pub fn set_leader(&mut self, is_leader: bool) {
+        self.set_leadership(is_leader, self.term, self.leader_id, self.leader_addr);
+    }
+
+    /// Publishes the full consensus view the command plane needs: whether this
+    /// node leads, its term, and where the current leader is - so a non-leader
+    /// can answer health and redirect commands with `NotLeader`.
+    pub fn set_leadership(
+        &mut self,
+        is_leader: bool,
+        term: u64,
+        leader_id: u64,
+        leader_addr: Option<SocketAddr>,
+    ) {
         if !is_leader && self.is_leader {
             self.pending.clear();
         }
         self.is_leader = is_leader;
+        self.term = term;
+        self.leader_id = leader_id;
+        self.leader_addr = leader_addr;
     }
 
     /// Replaces the engine on a role change - a promoted follower installs a
@@ -220,7 +249,7 @@ impl UdpServer {
     /// place command in this batch. It becomes the durable execution time.
     pub fn poll(&mut self, now_millis: u64) -> Result<PollResult, TransportError> {
         if !self.is_leader {
-            return self.drain_as_non_leader();
+            return self.serve_as_non_leader(now_millis);
         }
         let sent_before = self.counters.responses_sent;
         self.flush_committed()?;
@@ -261,17 +290,67 @@ impl UdpServer {
         })
     }
 
-    /// Drains one receive batch while this node is not the leader. Datagrams
-    /// are counted and dropped: order entry cannot be served, and a client
-    /// that reaches a non-leader times out and retries elsewhere. (Active
-    /// `NotLeader` redirection replaces the drop in a later step.)
-    fn drain_as_non_leader(&mut self) -> Result<PollResult, TransportError> {
+    /// Builds the operational health snapshot, merging engine health with the
+    /// consensus view (role, term, leader) the command plane holds.
+    fn engine_health(&self) -> wire::EngineHealth {
+        let health = self.engine.health();
+        wire::EngineHealth {
+            ready: health.ready,
+            poisoned: health.poisoned_sequence.is_some(),
+            is_leader: self.is_leader,
+            poisoned_sequence: health.poisoned_sequence.unwrap_or(0),
+            applied_through: health.applied_through,
+            committed_through: health.committed_through,
+            durable_through: health.durable_through,
+            wal_write_failures: health.wal_write_failures,
+            wal_queue_rejections: health.wal_queue_rejections,
+            wal_flushes: health.wal_flushes,
+            term: self.term,
+            leader_id: self.leader_id,
+        }
+    }
+
+    /// Serves one receive batch while this node is not the leader. Health is
+    /// answered from any node (it aids leader discovery); every command is
+    /// redirected with `NotLeader { term, leader }` so the client retries the
+    /// same `(client_id, sequence)` against the leader, where dedupe makes the
+    /// retry safe. Malformed datagrams are dropped, as on the leader.
+    fn serve_as_non_leader(&mut self, now_millis: u64) -> Result<PollResult, TransportError> {
+        let _ = now_millis;
+        let sent_before = self.counters.responses_sent;
         let mut received = 0;
         while received < self.config.receive_batch {
             match self.socket.recv_from(&mut self.receive_buffer) {
-                Ok(_) => {
+                Ok((len, source)) => {
                     received += 1;
                     self.counters.datagrams_received += 1;
+                    if len > wire::MAX_COMMAND_DATAGRAM_LEN {
+                        self.counters.oversized_datagrams += 1;
+                        continue;
+                    }
+                    let frame = match wire::decode_request(&self.receive_buffer[..len]) {
+                        Ok(frame) => frame,
+                        Err(_) => {
+                            self.counters.malformed_datagrams += 1;
+                            continue;
+                        }
+                    };
+                    let message = if matches!(frame.message, wire::Request::Health) {
+                        wire::Response::Health(self.engine_health())
+                    } else {
+                        wire::Response::NotLeader {
+                            term: self.term,
+                            leader: self.leader_addr,
+                        }
+                    };
+                    self.send_immediate(
+                        source,
+                        wire::Frame {
+                            client_id: frame.client_id,
+                            sequence: frame.sequence,
+                            message,
+                        },
+                    )?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error.into()),
@@ -279,7 +358,7 @@ impl UdpServer {
         }
         Ok(PollResult {
             received,
-            sent: 0,
+            sent: (self.counters.responses_sent - sent_before) as usize,
             pending: 0,
         })
     }
@@ -291,23 +370,13 @@ impl UdpServer {
         now_millis: u64,
     ) -> Result<(), TransportError> {
         if matches!(frame.message, wire::Request::Health) {
-            let health = self.engine.health();
+            let health = self.engine_health();
             return self.send_immediate(
                 source,
                 wire::Frame {
                     client_id: frame.client_id,
                     sequence: frame.sequence,
-                    message: wire::Response::Health(wire::EngineHealth {
-                        ready: health.ready,
-                        poisoned: health.poisoned_sequence.is_some(),
-                        poisoned_sequence: health.poisoned_sequence.unwrap_or(0),
-                        applied_through: health.applied_through,
-                        committed_through: health.committed_through,
-                        durable_through: health.durable_through,
-                        wal_write_failures: health.wal_write_failures,
-                        wal_queue_rejections: health.wal_queue_rejections,
-                        wal_flushes: health.wal_flushes,
-                    }),
+                    message: wire::Response::Health(health),
                 },
             );
         }

@@ -1,5 +1,7 @@
 package protocol
 
+import "net"
+
 // This file decodes everything the engine emits: command-plane responses, the
 // public market-data feed, and the private account feed. Each decoder mirrors
 // the Rust encoder's exact layout and fails closed on any inconsistency.
@@ -58,6 +60,7 @@ type NotApplied struct {
 type Health struct {
 	Ready            bool
 	Poisoned         bool
+	IsLeader         bool
 	PoisonedSequence uint64
 	AppliedThrough   uint64
 	CommittedThrough uint64
@@ -65,6 +68,16 @@ type Health struct {
 	WALWriteFailures uint64
 	WALQueueRejects  uint64
 	WALFlushes       uint64
+	Term             uint64 // consensus term / feed stream epoch; 0 single-instance
+	LeaderID         uint64 // node id of the current leader, or 0 if unknown
+}
+
+// NotLeader means this node does not lead the consensus group and will not
+// serve order entry. Retry the same (client id, sequence) at Leader if known;
+// dedupe makes the retry safe. Leader is nil when no leader is known yet.
+type NotLeader struct {
+	Term   uint64
+	Leader *net.UDPAddr
 }
 
 // Balance is a durable point-in-time balance snapshot.
@@ -83,6 +96,7 @@ type ProtocolError struct {
 
 func (Committed) isResponse()     {}
 func (NotApplied) isResponse()    {}
+func (NotLeader) isResponse()     {}
 func (Health) isResponse()        {}
 func (Balance) isResponse()       {}
 func (ProtocolError) isResponse() {}
@@ -118,15 +132,26 @@ func DecodeResponse(buf []byte) (ResponseFrame, error) {
 			return ResponseFrame{}, errBadLength
 		}
 		msg = NotApplied{ExpectedSequence: r.u64()}
+	case kindNotLeader:
+		if h.payloadLen != 8+addrLen {
+			return ResponseFrame{}, errBadLength
+		}
+		term := r.u64()
+		leader, err := decodeAddr(r)
+		if err != nil {
+			return ResponseFrame{}, err
+		}
+		msg = NotLeader{Term: term, Leader: leader}
 	case kindHealthResp:
-		if h.payloadLen != 64 {
+		if h.payloadLen != 80 {
 			return ResponseFrame{}, errBadLength
 		}
 		ready := decodeBool(r.u8())
 		poisoned := decodeBool(r.u8())
-		r.take(6) // reserved
+		isLeader := decodeBool(r.u8())
+		r.take(5) // reserved
 		msg = Health{
-			Ready: ready, Poisoned: poisoned,
+			Ready: ready, Poisoned: poisoned, IsLeader: isLeader,
 			PoisonedSequence: r.u64(),
 			AppliedThrough:   r.u64(),
 			CommittedThrough: r.u64(),
@@ -134,6 +159,8 @@ func DecodeResponse(buf []byte) (ResponseFrame, error) {
 			WALWriteFailures: r.u64(),
 			WALQueueRejects:  r.u64(),
 			WALFlushes:       r.u64(),
+			Term:             r.u64(),
+			LeaderID:         r.u64(),
 		}
 	case kindBalanceResp:
 		if h.payloadLen != 56 {
@@ -182,6 +209,37 @@ func decodeOutcome(r *reader) (Outcome, error) {
 }
 
 func decodeBool(v uint8) bool { return v != 0 }
+
+// addrLen is the fixed on-wire size of an optional socket address:
+// present(1) + version(1) + port(2) + 16 address bytes.
+const addrLen = 20
+
+// decodeAddr mirrors the Rust `encode_addr`: IPv4 stores four octets
+// left-aligned, IPv6 all sixteen; an absent leader is all zeros.
+func decodeAddr(r *reader) (*net.UDPAddr, error) {
+	present := r.u8()
+	version := r.u8()
+	port := r.u16()
+	octets := r.take(16)
+	switch present {
+	case 0:
+		return nil, nil
+	case 1:
+		var ip net.IP
+		switch version {
+		case 4:
+			ip = net.IPv4(octets[0], octets[1], octets[2], octets[3])
+		case 6:
+			ip = make(net.IP, 16)
+			copy(ip, octets)
+		default:
+			return nil, errBadField
+		}
+		return &net.UDPAddr{IP: ip, Port: int(port)}, nil
+	default:
+		return nil, errBadField
+	}
+}
 
 // ---- Public market-data feed ------------------------------------------------
 

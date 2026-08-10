@@ -27,6 +27,7 @@
 //! CPU, its idle strategy, and its checkpoint cadence. It is not a throughput
 //! showcase - it is the smallest correct way to run the engine.
 
+use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -98,9 +99,11 @@ struct Args {
     #[arg(long, requires = "node_id")]
     repl_bind: Option<SocketAddr>,
 
-    /// A consensus peer as `id=host:port`. Repeat once per peer.
+    /// A consensus peer as `id=replication_addr@command_addr`. The command
+    /// address is where that peer serves order entry when it leads, sent to
+    /// clients in `NotLeader` redirects. Repeat once per peer.
     #[arg(long = "peer", value_parser = parse_peer, requires = "node_id")]
-    peers: Vec<Peer>,
+    peers: Vec<PeerSpec>,
 
     /// Campaign for leadership and serve the UDP command plane. Exactly one
     /// node per cluster runs with this flag; failover is restarting another
@@ -109,15 +112,30 @@ struct Args {
     force_leader: bool,
 }
 
-fn parse_peer(value: &str) -> Result<Peer, String> {
-    let (id, address) = value
+/// A peer's consensus id, its replication-plane address, and the command-plane
+/// address it serves order entry on when it leads.
+#[derive(Debug, Clone)]
+struct PeerSpec {
+    id: u64,
+    replication: SocketAddr,
+    command: SocketAddr,
+}
+
+fn parse_peer(value: &str) -> Result<PeerSpec, String> {
+    let (id, addresses) = value
         .split_once('=')
-        .ok_or_else(|| format!("expected id=host:port, got {value}"))?;
-    Ok(Peer {
+        .ok_or_else(|| format!("expected id=replication_addr@command_addr, got {value}"))?;
+    let (replication, command) = addresses
+        .split_once('@')
+        .ok_or_else(|| format!("expected replication_addr@command_addr, got {addresses}"))?;
+    Ok(PeerSpec {
         id: id.parse().map_err(|_| format!("bad peer id in {value}"))?,
-        address: address
+        replication: replication
             .parse()
-            .map_err(|_| format!("bad peer address in {value}"))?,
+            .map_err(|_| format!("bad replication address in {value}"))?,
+        command: command
+            .parse()
+            .map_err(|_| format!("bad command address in {value}"))?,
     })
 }
 
@@ -226,7 +244,22 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
     let repl_bind = args.repl_bind.expect("clap enforces repl_bind");
     let engine_config = EngineConfig::new(&args.data_dir, venue);
 
-    let mut voters: Vec<u64> = args.peers.iter().map(|peer| peer.id).collect();
+    let consensus_peers: Vec<Peer> = args
+        .peers
+        .iter()
+        .map(|peer| Peer {
+            id: peer.id,
+            address: peer.replication,
+        })
+        .collect();
+
+    // Node id -> command-plane address, for turning the raft leader id into a
+    // `NotLeader` redirect target. Includes this node's own bind address.
+    let mut leader_addresses: HashMap<u64, SocketAddr> =
+        args.peers.iter().map(|peer| (peer.id, peer.command)).collect();
+    leader_addresses.insert(node_id, args.bind);
+
+    let mut voters: Vec<u64> = consensus_peers.iter().map(|peer| peer.id).collect();
     voters.push(node_id);
     voters.sort_unstable();
     let storage = WalStorage::open(
@@ -252,7 +285,7 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
     let failed = Arc::new(AtomicU64::new(0));
     let (proposal_tx, proposal_rx) = std::sync::mpsc::sync_channel(PROPOSAL_QUEUE_CAPACITY);
 
-    let mut driver_config = DriverConfig::new(node_id, repl_bind, args.peers.clone());
+    let mut driver_config = DriverConfig::new(node_id, repl_bind, consensus_peers);
     driver_config.bootstrap_campaign = args.force_leader;
     let mut driver = ReplicaDriver::start(
         driver_config,
@@ -302,7 +335,6 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
                 &failed,
             )?;
             server.swap_engine(follower);
-            server.set_leader(false);
             serving = false;
             tracing::warn!(
                 term = driver.term(),
@@ -318,13 +350,22 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
                 &failed,
             )?;
             server.swap_engine(leader);
-            server.set_leader(true);
             serving = true;
             tracing::info!(
                 term = driver.term(),
                 "leadership established; serving command plane"
             );
         }
+
+        // Publish the current consensus view so the command plane serves as
+        // leader or redirects with `NotLeader` to wherever leadership now is.
+        let leader_id = driver.leader_id();
+        server.set_leadership(
+            serving,
+            driver.term(),
+            leader_id,
+            leader_addresses.get(&leader_id).copied(),
+        );
 
         let applied_any = !entries.is_empty();
         for entry in entries {

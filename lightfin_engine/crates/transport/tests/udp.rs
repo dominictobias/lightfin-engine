@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use engine::{AccountId, AssetId, Engine, EngineConfig, VenueConfig, WalTuning};
@@ -751,50 +751,59 @@ fn private_events_are_durable_replayable_and_support_balance_bootstrap() {
 }
 
 #[test]
-fn a_non_leader_drops_commands_until_it_is_promoted() {
+fn a_non_leader_redirects_commands_and_answers_health() {
     let dir = tempfile::tempdir().unwrap();
     let mut server = server(dir.path());
     let client = client();
 
-    // Demote: the command plane stays bound but must not serve order entry.
-    server.set_leader(false);
+    // Demote, advertising where the leader is.
+    let leader_addr: SocketAddr = "127.0.0.1:19011".parse().unwrap();
+    server.set_leadership(false, 7, 2, Some(leader_addr));
     assert!(!server.is_leader());
 
-    // A command sent to a non-leader is drained and dropped: no response, and
-    // engine state is untouched. (Active `NotLeader` redirection replaces the
-    // silent drop in a later step.)
-    let mut bytes = [0; lightfin_protocol::MAX_DATAGRAM_LEN];
-    let len = encode_request(&deposit(1, 100), &mut bytes).unwrap();
-    client
-        .send_to(&bytes[..len], server.local_addr().unwrap())
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_millis(200);
-    while Instant::now() < deadline {
-        assert_eq!(
-            server.poll(1_700_000_000_000).unwrap().sent,
-            0,
-            "a non-leader must not answer commands"
-        );
-        match client.recv_from(&mut bytes) {
-            Ok(_) => panic!("a non-leader answered a command"),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(error) => panic!("receive failed: {error}"),
+    // A command to a non-leader is redirected, not served; engine state is
+    // untouched.
+    let redirect = exchange(&mut server, &client, deposit(1, 100));
+    assert_eq!(
+        redirect.message,
+        Response::NotLeader {
+            term: 7,
+            leader: Some(leader_addr),
         }
-        std::thread::yield_now();
-    }
+    );
     assert_eq!(
         server.engine().balance(AccountId(44), AssetId(1)).available,
         0,
-        "a dropped command never reaches the engine"
+        "a redirected command never reaches the engine"
     );
 
-    // Promote: the client's retry (same client_id, sequence) is now served
-    // and committed as a fresh command.
-    server.set_leader(true);
+    // Health is still answered by a non-leader, reporting the leader so a
+    // gateway can rediscover it.
+    let health = exchange(
+        &mut server,
+        &client,
+        Frame {
+            client_id: 7,
+            sequence: 0,
+            message: Request::Health,
+        },
+    );
+    match health.message {
+        Response::Health(health) => {
+            assert!(!health.is_leader);
+            assert_eq!(health.term, 7);
+            assert_eq!(health.leader_id, 2);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    // Promote: the client's retry (same client_id, sequence) is served and
+    // committed as a fresh command.
+    server.set_leadership(true, 8, 1, None);
     assert!(server.is_leader());
-    let response = exchange(&mut server, &client, deposit(1, 100));
+    let served = exchange(&mut server, &client, deposit(1, 100));
     assert!(matches!(
-        response.message,
+        served.message,
         Response::Committed {
             outcome: Outcome::Funded {
                 available_after: 100
