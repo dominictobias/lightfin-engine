@@ -85,6 +85,7 @@ cargo bench -p engine --bench order_hot_path
 cargo bench -p engine --bench book_ops
 cargo bench -p lightfin-protocol --bench codec
 cargo bench -p wal --bench group_commit
+cargo bench -p lightfin-consensus --bench raft_quorum
 ```
 
 ## Measured throughput
@@ -101,19 +102,38 @@ principles without carrying the full FIX message vocabulary.
 | Protocol decode 64-byte place command | ~3.8 ns | ~265 M/s |
 | `matching` add resting limit (no I/O) | ~21 ns | ~46 M/s |
 | `matching` add then fully take (no I/O) | ~48 ns / 2 ops | ~41 M/s |
-| `engine` place resting limit (full durable path) | ~366 ns | ~2.7 M/s |
-| `engine` rest then fully fill (full durable path) | ~706 ns / 2 cmds | ~2.8 M/s |
+| `engine` place resting limit (local ingest, async durability) | ~366 ns | ~2.7 M/s |
+| `engine` rest then fully fill (local ingest, async durability) | ~706 ns / 2 cmds | ~2.8 M/s |
+| `engine` rest/fill, single-node local commit | ~149 ms / 4096 cmds | ~27.5 K/s |
+| `raft` rest/fill, three-node quorum commit | ~1.69 s / 4096 cmds | ~2.4 K/s |
 
 Wire decoding is below 1% of the full command path, and the matching core is
 roughly 6%. The rest is record encoding, the WAL queue, the ledger, and
 backpressure from group commit's `fsync`. Durability is not awaited per
 command - group commit batches it, and a caller awaits its own record before
 acking a client - so these are sustained ingest numbers, not per-command fsync
-latency.
+latency. The two committed rows use the same alternating rest/fill workload,
+4096-command samples, 256-command ingress batches, and real `fsync`. The
+single-node row completes at local durability. The Raft row runs a real
+three-node cluster with localhost TCP, a separate WAL directory for every
+replica, follower apply, and completion at the leader's quorum commit
+watermark. Election, initial funding, and shutdown are excluded. Neither row
+includes UDP order ingress or acknowledgement transmission.
 
-The practical conclusion for a 1M TPS target: the single-writer serial path is
-comfortably inside budget on one core. The binding constraint is `fsync`
-bandwidth and the client-facing transport, not matching.
+On this machine, waiting for local durability reduces the comparable rate
+from roughly 2.8 M ingest/s to 27.5 K committed/s. Adding three-node Raft
+reduces committed throughput by a further ~11.3x, to roughly 2.4 K/s. That
+second comparison is the useful estimate of the current consensus overhead;
+the full ~1000x difference from ingest to quorum commit is not Raft alone.
+
+The Raft number is a local comparison and regression baseline, not a
+production capacity claim. Loopback removes LAN latency, while all three
+replicas sharing one CPU package and physical SSD adds contention that three
+hosts would not have. It nevertheless changes the practical conclusion for a
+1M TPS target: the single-writer serial path is comfortably inside budget,
+but the current replicated path is not. Consensus persistence and batching
+must be measured and optimized before making a replicated throughput claim;
+matching itself is not the binding constraint.
 
 ## Configuration
 
