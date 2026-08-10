@@ -1,7 +1,13 @@
-//! Three-node replication tests over localhost TCP (phase 3 of
-//! `docs/replication.md`): a forced leader, two followers, quorum commit
-//! gating every acknowledgement, follower convergence through the shared
-//! apply path, stalls without quorum, and manual promotion.
+//! Three-node replication tests over localhost TCP (phase 4 of
+//! `docs/replication.md`): automatic elections, quorum commit gating every
+//! acknowledgement, follower convergence through the shared apply path,
+//! stalls without quorum, and automatic failover after a leader is lost.
+//!
+//! Elections are real: one node carries `bootstrap_campaign` so a fresh
+//! cluster elects promptly, but leadership after that (including failover)
+//! is won purely on the randomized election timeout and log freshness. Tests
+//! discover the current leader through `leader_ready` rather than assuming a
+//! fixed node.
 //!
 //! Convergence is always asserted through observable queries (balances,
 //! book tops, applied sequence), never raw state bytes.
@@ -150,7 +156,7 @@ impl Node {
         id: u64,
         dir: PathBuf,
         addresses: &[(u64, SocketAddr)],
-        force_leader: bool,
+        bootstrap_campaign: bool,
     ) -> Self {
         let voters: Vec<u64> = {
             let mut ids: Vec<u64> = addresses.iter().map(|(peer_id, _)| *peer_id).collect();
@@ -180,7 +186,7 @@ impl Node {
             })
             .collect();
         let mut config = DriverConfig::new(id, listen, peers);
-        config.force_leader = force_leader;
+        config.bootstrap_campaign = bootstrap_campaign;
         config.tick_interval = Duration::from_millis(10);
         config.campaign_interval = Duration::from_millis(200);
 
@@ -295,6 +301,28 @@ impl Cluster {
         }
     }
 
+    /// The id of a present node that leads and has committed its term
+    /// barrier, if any. `leader_ready` (not just `is_leader`) so callers can
+    /// safely open a leader engine and assign the next log index.
+    fn ready_leader(&self) -> Option<u64> {
+        self.nodes
+            .iter()
+            .find(|node| node.driver.leader_ready())
+            .map(|node| node.id)
+    }
+
+    /// Drives the cluster until some present node is a ready leader, then
+    /// opens its leader engine and returns its id.
+    async fn drive_until_leader(&mut self) -> u64 {
+        self.drive_until("a leader is elected and its barrier committed", |cluster| {
+            cluster.ready_leader().is_some()
+        })
+        .await;
+        let leader = self.ready_leader().expect("just asserted a ready leader");
+        self.node_mut(leader).open_leader_engine();
+        leader
+    }
+
     fn node(&self, id: u64) -> &Node {
         self.nodes.iter().find(|node| node.id == id).unwrap()
     }
@@ -331,20 +359,18 @@ impl Cluster {
     }
 }
 
-/// Boots a fresh three-node cluster: node 1 forced leader with an engine
-/// serving commands, nodes 2 and 3 followers with warm engines.
+/// Boots a fresh three-node cluster. Node 1 carries `bootstrap_campaign` so
+/// it wins the first election promptly and deterministically; it opens a
+/// leader engine serving commands, nodes 2 and 3 open follower engines with
+/// warm state. Elections are nonetheless real - later failover is automatic.
 async fn boot_cluster(root: &Path, addresses: &[(u64, SocketAddr)]) -> Cluster {
     let mut nodes = Vec::new();
     for (id, _) in addresses {
         nodes.push(Node::start(*id, root.join(format!("node-{id}")), addresses, *id == 1).await);
     }
     let mut cluster = Cluster { nodes };
-    cluster
-        .drive_until("forced leader elected and barrier committed", |cluster| {
-            cluster.node(1).driver.leader_ready()
-        })
-        .await;
-    cluster.node_mut(1).open_leader_engine();
+    let leader = cluster.drive_until_leader().await;
+    assert_eq!(leader, 1, "the bootstrap node should win the first election");
     cluster.node_mut(2).open_follower_engine();
     cluster.node_mut(3).open_follower_engine();
     cluster
@@ -442,6 +468,8 @@ async fn commits_stall_without_quorum_and_resume_when_a_follower_returns() {
         .await;
 
     // Lose both followers: the leader keeps running but nothing may commit.
+    // (Without check_quorum a live leader retains leadership; a partitioned
+    // leader stepping down arrives with the deposed-leader rebuild.)
     let dir_2 = cluster.remove(2).await;
     cluster.remove(3).await;
 
@@ -539,7 +567,7 @@ async fn a_follower_checkpoints_at_the_commit_index_and_restarts_from_it() {
 }
 
 #[tokio::test]
-async fn manual_promotion_preserves_committed_state_and_dedupe() {
+async fn automatic_failover_preserves_committed_state_and_dedupe() {
     let root = tempfile::tempdir().unwrap();
     let addresses: Vec<(u64, SocketAddr)> =
         [1u64, 2, 3].into_iter().zip(free_addresses(3)).collect();
@@ -567,30 +595,25 @@ async fn manual_promotion_preserves_committed_state_and_dedupe() {
     resting.confirm().await.unwrap();
     let old_term = cluster.node(1).driver.term();
 
-    // The leader dies. Operators promote follower 2 by restarting its
-    // replication stack with the force-leader flag; node 3 grants the vote.
+    // The leader dies. No operator action and no flag: the two survivors
+    // automatically elect a new leader on their randomized election timeout,
+    // and only a node whose log is at least as fresh can win.
     cluster.remove(1).await;
-    let dir_2 = cluster.remove(2).await;
-    let promoted = Node::start(2, dir_2, &addresses, true).await;
-    cluster.nodes.push(promoted);
-    cluster
-        .drive_until("promoted follower wins leadership", |cluster| {
-            cluster.node(2).driver.leader_ready()
-        })
-        .await;
-    assert!(cluster.node(2).driver.term() > old_term);
-    cluster.node_mut(2).open_leader_engine();
+    let leader = cluster.drive_until_leader().await;
+    assert!(leader == 2 || leader == 3, "a survivor must take over");
+    let follower = if leader == 2 { 3 } else { 2 };
+    assert!(cluster.node(leader).driver.term() > old_term);
 
-    // Committed state survived: the resting order is on the promoted book.
+    // Committed state survived: the resting order is on the new leader's book.
     assert_eq!(
-        cluster.node(2).engine().best_ask(MARKET),
+        cluster.node(leader).engine().best_ask(MARKET),
         Some((price(100), u128::from(qty_millis(4000))))
     );
 
     // New traffic commits under the new leader with the remaining quorum.
     let fill = cluster
         .commit_on_leader(
-            2,
+            leader,
             limit(cmd(3, 1), 1, BUYER, Side::Buy, price(100), qty_millis(4000)),
         )
         .await;
@@ -604,22 +627,22 @@ async fn manual_promotion_preserves_committed_state_and_dedupe() {
 
     // The dedupe window replicated: a duplicate of a command acknowledged
     // by the dead leader replays its original outcome on the new one.
-    let head_before = cluster.node(2).driver.last_index();
+    let head_before = cluster.node(leader).driver.last_index();
     let duplicate = cluster
-        .node_mut(2)
+        .node_mut(leader)
         .engine_mut()
         .submit(deposit(cmd(1, 2), BUYER, USD, 10_000), 1_700_000_000_000)
         .unwrap();
-    assert_eq!(cluster.node(2).driver.last_index(), head_before);
+    assert_eq!(cluster.node(leader).driver.last_index(), head_before);
     duplicate.confirm().await.unwrap();
 
-    assert_converged(cluster.node(2).engine(), cluster.node(3).engine());
+    assert_converged(cluster.node(leader).engine(), cluster.node(follower).engine());
     assert_eq!(
-        cluster.node(3).engine().balance(BUYER, BTC).available,
+        cluster.node(follower).engine().balance(BUYER, BTC).available,
         amt(4)
     );
     assert_eq!(
-        cluster.node(3).engine().balance(SELLER, USD).available,
+        cluster.node(follower).engine().balance(SELLER, USD).available,
         amt(400)
     );
 }

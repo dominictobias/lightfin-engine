@@ -7,11 +7,18 @@
 //! committed entries for the engine to apply, and advance the shared quorum
 //! commit watermark that gates every externally visible effect.
 //!
-//! Phase 3 semantics (see `docs/replication.md`): elections are effectively
-//! disabled - every node's election timeout is astronomically long, and only
-//! the node configured with `force_leader` ever campaigns. Manual failover
-//! is restarting a follower with the flag set. Raft's vote and log-freshness
-//! rules still apply, so a promotion cannot elect a stale log.
+//! Phase 4 semantics (see `docs/replication.md`): elections are on. Every
+//! node runs a real, randomized election timeout driven by `tick()` from the
+//! poll loop, and pre-vote suppresses disruptive candidacies. Failover is
+//! automatic: when the leader disappears a surviving replica whose log is at
+//! least as fresh wins the next election. `bootstrap_campaign` is a one-shot
+//! accelerator that lets a designated node campaign immediately on a fresh
+//! cluster rather than waiting out a timeout; it has no bearing on failover.
+//!
+//! Deposing a *live* leader that has been partitioned into a minority
+//! (`check_quorum`, so it steps down instead of serving stale state) lands
+//! with the dynamic-role server loop, where a stepped-down leader rebuilds
+//! its engine from the committed prefix.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,10 +39,12 @@ use crate::{ConsensusError, WalStorage, peer};
 /// Ticks between heartbeats; with the default 100ms tick interval a leader
 /// heartbeats every 300ms.
 const HEARTBEAT_TICKS: usize = 3;
-/// Election timeout in ticks. Deliberately absurd: no node starts an
-/// election on its own in phase 3 - leadership moves only through an
-/// explicit campaign by the `force_leader` node.
-const FORCED_ELECTION_TICKS: usize = 1_000_000_000;
+/// Election timeout in ticks. raft-rs randomizes each node's actual timeout
+/// in `[ELECTION_TICKS, 2*ELECTION_TICKS)`, so with a 100ms tick a leaderless
+/// cluster elects in roughly 1-2s and split votes resolve quickly. It must
+/// stay comfortably above `HEARTBEAT_TICKS` so a healthy leader's heartbeats
+/// always reset a follower's clock before it times out.
+const ELECTION_TICKS: usize = 10;
 
 #[derive(Debug, Clone)]
 pub struct Peer {
@@ -49,11 +58,15 @@ pub struct DriverConfig {
     /// Address this node's replication listener binds.
     pub listen: std::net::SocketAddr,
     pub peers: Vec<Peer>,
-    /// This node campaigns for leadership (and retries until it wins).
-    pub force_leader: bool,
+    /// One-shot bootstrap accelerator: while this node is a leaderless
+    /// follower it campaigns immediately instead of waiting out an election
+    /// timeout. It stops the moment any leader exists and never overrides an
+    /// ordinary election, so it only speeds a fresh cluster's first election.
+    pub bootstrap_campaign: bool,
     /// Wall-clock length of one raft tick.
     pub tick_interval: Duration,
-    /// How often a forced leader retries an unsuccessful campaign.
+    /// How often a bootstrapping node retries its campaign while the cluster
+    /// is still leaderless.
     pub campaign_interval: Duration,
     /// Bound on queued outbound messages per peer; overflow is shed.
     pub outbound_queue: usize,
@@ -65,7 +78,7 @@ impl DriverConfig {
             node_id,
             listen,
             peers,
-            force_leader: false,
+            bootstrap_campaign: false,
             tick_interval: Duration::from_millis(100),
             campaign_interval: Duration::from_secs(3),
             outbound_queue: 4096,
@@ -105,7 +118,7 @@ pub enum DriverError {
 pub struct ReplicaDriver {
     node: RawNode<WalStorage>,
     storage: WalStorage,
-    force_leader: bool,
+    bootstrap_campaign: bool,
     tick_interval: Duration,
     campaign_interval: Duration,
     inbox: mpsc::Receiver<Message>,
@@ -134,7 +147,7 @@ impl ReplicaDriver {
     ) -> Result<Self, DriverError> {
         let raft_config = RaftConfig {
             id: config.node_id,
-            election_tick: FORCED_ELECTION_TICKS,
+            election_tick: ELECTION_TICKS,
             heartbeat_tick: HEARTBEAT_TICKS,
             applied,
             pre_vote: true,
@@ -162,7 +175,7 @@ impl ReplicaDriver {
         Ok(Self {
             node,
             storage,
-            force_leader: config.force_leader,
+            bootstrap_campaign: config.bootstrap_campaign,
             tick_interval: config.tick_interval,
             campaign_interval: config.campaign_interval,
             inbox: inbox_rx,
@@ -187,13 +200,20 @@ impl ReplicaDriver {
             self.last_tick += self.tick_interval;
         }
 
-        if self.force_leader
-            && self.node.raft.state != StateRole::Leader
+        // Bootstrap accelerator only: campaign while the cluster is still
+        // leaderless (no self- or peer-leadership yet). Once any leader
+        // exists this stops, so it never competes with an ordinary election
+        // or a failover - those run entirely off the randomized timeout.
+        if self.bootstrap_campaign
+            && self.node.raft.state == StateRole::Follower
+            && self.node.raft.leader_id == 0
             && self
                 .last_campaign
                 .is_none_or(|at| at.elapsed() >= self.campaign_interval)
         {
-            self.node.campaign()?;
+            // Best-effort: a rejected campaign (already voted this term, say)
+            // just falls back to the election timeout.
+            let _ = self.node.campaign();
             self.last_campaign = Some(Instant::now());
         }
 
@@ -224,6 +244,13 @@ impl ReplicaDriver {
                     });
                 }
             }
+        } else {
+            // A deposed leader may have proposals queued by an engine that has
+            // not yet been torn down. They were numbered against a log suffix
+            // this node no longer owns, so discard them: the next leadership
+            // term rebuilds its engine and starts numbering from a clean
+            // channel.
+            while self.proposals.try_recv().is_ok() {}
         }
 
         let mut committed_entries = Vec::new();

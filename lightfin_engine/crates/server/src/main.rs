@@ -253,7 +253,7 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
     let (proposal_tx, proposal_rx) = std::sync::mpsc::sync_channel(PROPOSAL_QUEUE_CAPACITY);
 
     let mut driver_config = DriverConfig::new(node_id, repl_bind, args.peers.clone());
-    driver_config.force_leader = args.force_leader;
+    driver_config.bootstrap_campaign = args.force_leader;
     let mut driver = ReplicaDriver::start(
         driver_config,
         storage.clone(),
