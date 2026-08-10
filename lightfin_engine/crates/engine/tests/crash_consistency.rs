@@ -80,7 +80,7 @@ async fn record_lifecycle(dir: &Path) -> Vec<Vec<u8>> {
     wal::replay(dir)
         .unwrap()
         .into_iter()
-        .map(|(_, bytes)| bytes)
+        .map(|entry| entry.payload)
         .collect()
 }
 

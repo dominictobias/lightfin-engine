@@ -1,7 +1,7 @@
-//! Replay (crash recovery) and snapshot helpers. Both are plain functions
-//! over a WAL directory so they can be used both by [`crate::Wal::open`]
-//! (to find the next sequence number) and by callers rebuilding their own
-//! state machine on startup.
+//! Replay (crash recovery), snapshot, and hard-state helpers. All are plain
+//! functions over a WAL directory so they can be used both by
+//! [`crate::Wal::open`] (to find the next sequence number) and by callers
+//! rebuilding their own state machine on startup.
 
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
@@ -9,45 +9,51 @@ use std::path::{Path, PathBuf};
 
 use crate::error::WalError;
 use crate::segment::{
-    ReadOutcome, discard_segments_through, entry_error, list_segments, read_entry,
+    HeaderOutcome, ReadOutcome, WalEntry, discard_segments_through, entry_error, list_segments,
+    read_entry, read_segment_header,
 };
 
 /// Replays every durable entry in `dir`, in sequence order, across all
 /// segments. Ignores incomplete entry tails, since they are the expected
 /// shape of an unclean shutdown rather than committed data.
-pub fn replay(dir: &Path) -> Result<Vec<(u64, Vec<u8>)>, WalError> {
+pub fn replay(dir: &Path) -> Result<Vec<WalEntry>, WalError> {
     replay_after(dir, None)
 }
 
-/// Like [`replay`], but skips entries with `seq <= after_seq` - typically
+/// Like [`replay`], but skips entries with `index <= after_seq` - typically
 /// used to resume from the sequence number embedded in the latest
 /// snapshot.
-pub fn replay_after(dir: &Path, after_seq: Option<u64>) -> Result<Vec<(u64, Vec<u8>)>, WalError> {
-    let mut out = Vec::new();
+pub fn replay_after(dir: &Path, after_seq: Option<u64>) -> Result<Vec<WalEntry>, WalError> {
+    let mut out: Vec<WalEntry> = Vec::new();
     let mut previous_seq = after_seq;
     for (_, path) in list_segments(dir)? {
         let file = File::open(&path)?;
         let mut reader = BufReader::new(file);
+        match read_segment_header(&mut reader).map_err(|error| entry_error(&path, error))? {
+            HeaderOutcome::Valid => {}
+            HeaderOutcome::Empty | HeaderOutcome::Truncated => continue,
+        }
         loop {
             match read_entry(&mut reader).map_err(|error| entry_error(&path, error))? {
-                ReadOutcome::Entry(seq, payload) => {
-                    if after_seq.is_some_and(|after| seq <= after) {
+                ReadOutcome::Entry(entry) => {
+                    if after_seq.is_some_and(|after| entry.index <= after) {
                         continue;
                     }
                     if let Some(previous) = previous_seq {
                         let expected =
                             previous.checked_add(1).ok_or(WalError::SequenceExhausted)?;
-                        if seq != expected {
+                        if entry.index != expected {
                             return Err(WalError::Corrupt {
                                 path: path.clone(),
                                 reason: format!(
-                                    "non-contiguous sequence: expected {expected}, found {seq}"
+                                    "non-contiguous sequence: expected {expected}, found {}",
+                                    entry.index
                                 ),
                             });
                         }
                     }
-                    previous_seq = Some(seq);
-                    out.push((seq, payload));
+                    previous_seq = Some(entry.index);
+                    out.push(entry);
                 }
                 ReadOutcome::Eof => break,
                 ReadOutcome::Truncated => {
@@ -71,25 +77,47 @@ fn snapshot_path(dir: &Path, seq: u64) -> PathBuf {
     dir.join(format!("snapshot-{seq:020}.bin"))
 }
 
-/// Every snapshot file is `[crc32 of payload: u32 LE][payload]`. WAL entries
-/// are CRC-guarded individually; without this, a torn or bit-rotted snapshot
-/// could deserialize into plausible-but-wrong state instead of failing loudly.
-const SNAPSHOT_CRC_LEN: usize = 4;
+/// Snapshot file layout: `[magic: 4][crc32 of term+payload: u32 LE]
+/// [term: u64 LE][payload]`. WAL entries are CRC-guarded individually;
+/// without this, a torn or bit-rotted snapshot could deserialize into
+/// plausible-but-wrong state instead of failing loudly. The magic keeps an
+/// old-format snapshot from being reinterpreted, and `term` is the consensus
+/// term of the last included entry so a restored replica can answer for the
+/// snapshot boundary (`0` for single-instance logs). Membership is not
+/// recorded: voters are static configuration until learner-based membership
+/// change lands (see `docs/replication.md`).
+const SNAPSHOT_MAGIC: [u8; 4] = *b"LFS2";
+const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 8;
+
+/// A loaded snapshot: caller-owned state as of entry `index`, which was
+/// appended under `term`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalSnapshot {
+    pub index: u64,
+    pub term: u64,
+    pub payload: Vec<u8>,
+}
 
 /// Durably writes a snapshot of caller-owned state as of `seq` (the last
-/// WAL sequence number reflected in `bytes`), then prunes older snapshots
-/// so `dir` only ever holds the latest one.
+/// WAL sequence number reflected in `bytes`, appended under `term`), then
+/// prunes older snapshots so `dir` only ever holds the latest one.
 ///
 /// The write is atomic from the point of view of a reader: content lands
 /// in a temp file, which is fsynced and then renamed into place.
-pub fn write_snapshot(dir: &Path, seq: u64, bytes: &[u8]) -> Result<(), WalError> {
+pub fn write_snapshot(dir: &Path, seq: u64, term: u64, bytes: &[u8]) -> Result<(), WalError> {
     fs::create_dir_all(dir)?;
     let final_path = snapshot_path(dir, seq);
     let tmp_path = dir.join(format!("snapshot-{seq:020}.bin.tmp"));
 
     {
         let mut file = File::create(&tmp_path)?;
-        file.write_all(&crc32fast::hash(bytes).to_le_bytes())?;
+        let term_bytes = term.to_le_bytes();
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&term_bytes);
+        hasher.update(bytes);
+        file.write_all(&SNAPSHOT_MAGIC)?;
+        file.write_all(&hasher.finalize().to_le_bytes())?;
+        file.write_all(&term_bytes)?;
         file.write_all(bytes)?;
         file.sync_data()?;
     }
@@ -119,70 +147,108 @@ pub fn write_snapshot(dir: &Path, seq: u64, bytes: &[u8]) -> Result<(), WalError
 /// segment it supersedes. This is used to fast-forward a lagging replication
 /// standby before its writer is opened. The snapshot is written and fsynced
 /// first, so a crash during segment deletion still leaves a recoverable state.
-pub fn install_snapshot(dir: &Path, seq: u64, bytes: &[u8]) -> Result<(), WalError> {
-    write_snapshot(dir, seq, bytes)?;
+pub fn install_snapshot(dir: &Path, seq: u64, term: u64, bytes: &[u8]) -> Result<(), WalError> {
+    write_snapshot(dir, seq, term, bytes)?;
     discard_segments_through(dir, seq)?;
     Ok(())
 }
 
-/// Loads the most recent snapshot in `dir`, if any, as `(seq, bytes)`,
-/// verifying its checksum. A corrupt snapshot is an error, never silently
-/// treated as absent: the WAL segments it superseded have been compacted,
-/// so recovering without it would silently lose state.
-pub fn load_latest_snapshot(dir: &Path) -> Result<Option<(u64, Vec<u8>)>, WalError> {
+/// Loads the most recent snapshot in `dir`, if any, verifying its checksum.
+/// A corrupt snapshot is an error, never silently treated as absent: the WAL
+/// segments it superseded have been compacted, so recovering without it
+/// would silently lose state.
+pub fn load_latest_snapshot(dir: &Path) -> Result<Option<WalSnapshot>, WalError> {
     let Some((seq, path)) = latest_snapshot(dir)? else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
     File::open(&path)?.read_to_end(&mut bytes)?;
-    if bytes.len() < SNAPSHOT_CRC_LEN {
+    if bytes.len() < SNAPSHOT_HEADER_LEN {
         return Err(WalError::Corrupt {
             path,
-            reason: "snapshot shorter than its checksum header".to_string(),
+            reason: "snapshot shorter than its header".to_string(),
         });
     }
-    let (crc_bytes, payload) = bytes.split_at(SNAPSHOT_CRC_LEN);
+    let (magic, rest) = bytes.split_at(SNAPSHOT_MAGIC.len());
+    if magic != SNAPSHOT_MAGIC {
+        return Err(WalError::Corrupt {
+            path,
+            reason: format!("bad snapshot magic {magic:02x?}; expected {SNAPSHOT_MAGIC:02x?}"),
+        });
+    }
+    let (crc_bytes, covered) = rest.split_at(4);
     let expected = u32::from_le_bytes(crc_bytes.try_into().expect("split length checked"));
-    if crc32fast::hash(payload) != expected {
+    if crc32fast::hash(covered) != expected {
         return Err(WalError::Corrupt {
             path,
             reason: "snapshot checksum mismatch".to_string(),
         });
     }
-    Ok(Some((seq, payload.to_vec())))
+    let (term_bytes, payload) = covered.split_at(8);
+    Ok(Some(WalSnapshot {
+        index: seq,
+        term: u64::from_le_bytes(term_bytes.try_into().expect("split length checked")),
+        payload: payload.to_vec(),
+    }))
 }
 
-fn leader_term_path(dir: &Path) -> PathBuf {
-    dir.join("leader-term.bin")
+fn hard_state_path(dir: &Path) -> PathBuf {
+    dir.join("hard-state.bin")
 }
 
-/// Durable leader term recorded in `dir`, or `0` if none has ever been
-/// claimed there (a fresh WAL directory, or one replication has never
-/// touched). Stored as 8 little-endian bytes, written the same
-/// temp-file-then-fsync-then-rename way as a snapshot - see
-/// [`claim_next_leader_term`] for why this exists.
-pub fn read_leader_term(dir: &Path) -> Result<u64, WalError> {
-    let path = leader_term_path(dir);
+/// The consensus state that must survive a crash for Raft's safety argument:
+/// the highest term this directory has ever seen, the candidate voted for in
+/// that term (`0` = none), and the highest known committed index (a recovery
+/// hint; commitment is re-derived, never trusted beyond the durable log).
+///
+/// This generalizes the earlier single-purpose leader-term file: recording a
+/// term durably *before* acting under it is what lets any replica reject a
+/// deposed leader that reconnects after a promotion, without the two ever
+/// talking to each other directly. Single-instance directories simply keep
+/// the zero value forever.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HardState {
+    pub term: u64,
+    pub vote: u64,
+    pub commit: u64,
+}
+
+/// Reads the durable hard state, or the zero state if none was ever written.
+pub fn read_hard_state(dir: &Path) -> Result<HardState, WalError> {
+    let path = hard_state_path(dir);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HardState::default());
+        }
         Err(error) => return Err(error.into()),
     };
-    let array: [u8; 8] = bytes.as_slice().try_into().map_err(|_| WalError::Corrupt {
+    let array: [u8; 24] = bytes.as_slice().try_into().map_err(|_| WalError::Corrupt {
         path,
-        reason: format!("leader term file is {} bytes, expected 8", bytes.len()),
+        reason: format!("hard state file is {} bytes, expected 24", bytes.len()),
     })?;
-    Ok(u64::from_le_bytes(array))
+    Ok(HardState {
+        term: u64::from_le_bytes(array[0..8].try_into().expect("sliced 8 bytes")),
+        vote: u64::from_le_bytes(array[8..16].try_into().expect("sliced 8 bytes")),
+        commit: u64::from_le_bytes(array[16..24].try_into().expect("sliced 8 bytes")),
+    })
 }
 
-/// Atomically records `term` as the durable leader term for `dir`.
-pub fn write_leader_term(dir: &Path, term: u64) -> Result<(), WalError> {
+/// Atomically and durably records `state`, written the same
+/// temp-file-then-fsync-then-rename way as a snapshot. Consensus rules,
+/// not this primitive, enforce monotonicity: callers persist a new term or
+/// vote *before* sending any message that depends on it.
+pub fn write_hard_state(dir: &Path, state: HardState) -> Result<(), WalError> {
     fs::create_dir_all(dir)?;
-    let final_path = leader_term_path(dir);
-    let tmp_path = dir.join("leader-term.bin.tmp");
+    let final_path = hard_state_path(dir);
+    let tmp_path = dir.join("hard-state.bin.tmp");
     {
         let mut file = File::create(&tmp_path)?;
-        file.write_all(&term.to_le_bytes())?;
+        let mut bytes = [0u8; 24];
+        bytes[0..8].copy_from_slice(&state.term.to_le_bytes());
+        bytes[8..16].copy_from_slice(&state.vote.to_le_bytes());
+        bytes[16..24].copy_from_slice(&state.commit.to_le_bytes());
+        file.write_all(&bytes)?;
         file.sync_data()?;
     }
     fs::rename(&tmp_path, &final_path)?;
@@ -190,22 +256,25 @@ pub fn write_leader_term(dir: &Path, term: u64) -> Result<(), WalError> {
     Ok(())
 }
 
-/// Reads the leader term currently recorded in `dir` and durably claims
-/// the next one, returning it. A process starting in the primary role
-/// calls this once, before shipping or accepting any replicated traffic,
-/// so every primary run against `dir` - whether an ordinary restart or a
-/// former standby being promoted after failover, since promotion reuses
-/// the standby's own `wal_dir` verbatim - is assigned a term strictly
-/// greater than any this directory has ever recorded. That includes
-/// terms recorded purely by receiving replication traffic (see
-/// `replication::serve`'s standby-side handshake, which durably records
-/// the connecting primary's term here too), not just terms this
-/// directory's own primary role has claimed - which is what lets a
-/// standby's recorded term reject a stale primary reconnecting after a
-/// promotion, without the two sides ever talking to each other directly.
+/// Reads the term currently recorded in `dir`'s hard state and durably
+/// claims the next one, returning it. A process starting in the primary
+/// role calls this once, before shipping or accepting any replicated
+/// traffic, so every primary run against `dir` - an ordinary restart or a
+/// former standby being promoted after failover - acts under a term
+/// strictly greater than any this directory has ever recorded. The vote is
+/// cleared: a claimed term is this node's own leadership term, not a vote
+/// granted to a peer.
 pub fn claim_next_leader_term(dir: &Path) -> Result<u64, WalError> {
-    let next = read_leader_term(dir)?.saturating_add(1);
-    write_leader_term(dir, next)?;
+    let state = read_hard_state(dir)?;
+    let next = state.term.saturating_add(1);
+    write_hard_state(
+        dir,
+        HardState {
+            term: next,
+            vote: 0,
+            commit: state.commit,
+        },
+    )?;
     Ok(next)
 }
 

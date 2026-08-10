@@ -90,8 +90,12 @@ pub fn replay_public_events(
         records_read: entries.len(),
         events_visited: 0,
     };
-    for (wal_sequence, bytes) in entries {
-        let record = record::decode(wal_sequence, &bytes)?;
+    for entry in entries {
+        if entry.kind != wal::EntryKind::Normal {
+            continue; // Consensus-only entries derive no public events.
+        }
+        let wal_sequence = entry.index;
+        let record = record::decode(wal_sequence, &entry.payload)?;
         visit_public_events(&record, |event_index, event| {
             if after.is_none_or(|cursor| is_after(cursor, wal_sequence, event_index)) {
                 result.events_visited += 1;
@@ -123,8 +127,12 @@ pub fn replay_private_events(
         records_read: entries.len(),
         events_visited: 0,
     };
-    for (wal_sequence, bytes) in entries {
-        let record = record::decode(wal_sequence, &bytes)?;
+    for entry in entries {
+        if entry.kind != wal::EntryKind::Normal {
+            continue; // Consensus-only entries derive no private events.
+        }
+        let wal_sequence = entry.index;
+        let record = record::decode(wal_sequence, &entry.payload)?;
         visit_private_events(&record, |event_index, event_count, event| {
             if after.is_none_or(|cursor| is_after(cursor, wal_sequence, event_index)) {
                 result.events_visited += 1;
@@ -160,27 +168,27 @@ fn is_after(cursor: RecoveryCursor, wal_sequence: u64, event_index: u32) -> bool
 fn validate_cursor(
     dir: &Path,
     after: Option<RecoveryCursor>,
-    entries: &[(u64, Vec<u8>)],
+    entries: &[wal::WalEntry],
 ) -> Result<(), ReplayError> {
     let Some(cursor) = after else {
         return Ok(());
     };
-    if let Some((snapshot_sequence, _)) = wal::load_latest_snapshot(dir)?
-        && (cursor.wal_sequence < snapshot_sequence
-            || (cursor.wal_sequence == snapshot_sequence && cursor.event_index != u32::MAX))
+    if let Some(snapshot) = wal::load_latest_snapshot(dir)?
+        && (cursor.wal_sequence < snapshot.index
+            || (cursor.wal_sequence == snapshot.index && cursor.event_index != u32::MAX))
     {
         return Err(ReplayError::CursorUnavailable {
             requested: cursor.wal_sequence,
-            first_available: snapshot_sequence.saturating_add(1),
+            first_available: snapshot.index.saturating_add(1),
         });
     }
-    if let Some((first, _)) = entries.first()
+    if let Some(first) = entries.first()
         && cursor.event_index != u32::MAX
-        && *first > cursor.wal_sequence
+        && first.index > cursor.wal_sequence
     {
         return Err(ReplayError::CursorUnavailable {
             requested: cursor.wal_sequence,
-            first_available: *first,
+            first_available: first.index,
         });
     }
     Ok(())
@@ -193,7 +201,7 @@ mod tests {
     #[test]
     fn a_snapshot_boundary_requires_a_completed_record_cursor() {
         let dir = tempfile::tempdir().unwrap();
-        wal::write_snapshot(dir.path(), 5, b"snapshot").unwrap();
+        wal::write_snapshot(dir.path(), 5, 0, b"snapshot").unwrap();
 
         assert!(matches!(
             validate_cursor(dir.path(), Some(RecoveryCursor::after_event(5, 0)), &[]),

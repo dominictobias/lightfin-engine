@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 use crate::error::WalError;
-use crate::recovery::latest_snapshot_seq;
+use crate::recovery::{latest_snapshot_seq, read_hard_state};
 use crate::segment::{
-    MAX_ENTRY_BYTES, prune_segments_through, repair_tail_and_max_seq, segment_path,
+    ENTRY_HEADER_BYTES, EntryKind, MAX_ENTRY_BYTES, SEGMENT_MAGIC, entry_crc,
+    prune_segments_through, repair_tail_and_max_seq, segment_path, truncate_entries_from,
 };
 
 /// Resolves once the entry it was returned alongside has been fsynced to
@@ -152,6 +153,8 @@ impl Default for WalConfig {
 
 struct Envelope {
     seq: u64,
+    term: u64,
+    kind: EntryKind,
     payload: Payload,
     ack: AppendAck,
 }
@@ -184,6 +187,15 @@ enum WriterMessage {
         next_start_seq: u64,
         ack: oneshot::Sender<()>,
     },
+    /// A FIFO barrier that discards every durable entry with
+    /// `index >= from_seq` - the consensus conflict path. Everything queued
+    /// before it is fsynced first (and, above the cut, immediately
+    /// discarded); the next append lands in a fresh segment starting at
+    /// `from_seq`.
+    Truncate {
+        from_seq: u64,
+        ack: oneshot::Sender<()>,
+    },
 }
 
 /// A single-writer append-only log with batched (group-commit) durability.
@@ -191,6 +203,10 @@ pub struct Wal {
     tx: mpsc::SyncSender<WriterMessage>,
     queue_capacity: usize,
     next_seq: Mutex<u64>,
+    /// Consensus term stamped on every subsequent append. `0` for the whole
+    /// life of a single-instance log; the consensus layer raises it (after
+    /// durably persisting the new hard state) when leadership changes.
+    term: AtomicU64,
     /// Highest sequence confirmed durable by the background writer. Unlike
     /// `entries_written`, this preserves the recovered sequence base, so it
     /// can be compared directly with a replica's durable sequence.
@@ -214,13 +230,16 @@ impl Wal {
         // position. This removes the otherwise ambiguous case where an
         // empty-state snapshot tagged zero would cause recovery to skip
         // the first real entry, which also used to be numbered zero.
-        let wal_next = repair_tail_and_max_seq(&config.dir)?
-            .map(next_sequence)
-            .transpose()?;
+        let wal_max = repair_tail_and_max_seq(&config.dir)?;
+        let wal_next = wal_max.map(|(index, _)| next_sequence(index)).transpose()?;
         let snapshot_next = latest_snapshot_seq(&config.dir)?
             .map(next_sequence)
             .transpose()?;
         let starting_seq = wal_next.into_iter().chain(snapshot_next).max().unwrap_or(1);
+        // Every term this directory has ever seen is recorded in its hard
+        // state before any entry carries it, so the recovered hard-state term
+        // is an upper bound on (and the successor of) every entry term.
+        let starting_term = read_hard_state(&config.dir)?.term;
 
         let queue_capacity = config.queue_capacity.max(1);
         let (tx, rx) = mpsc::sync_channel::<WriterMessage>(queue_capacity);
@@ -266,6 +285,7 @@ impl Wal {
             tx,
             queue_capacity,
             next_seq: Mutex::new(starting_seq),
+            term: AtomicU64::new(starting_term),
             durable_sequence,
             dir: config.dir,
             flush_count,
@@ -313,6 +333,8 @@ impl Wal {
         let following_seq = next_sequence(seq)?;
         self.enqueue(WriterMessage::Append(Envelope {
             seq,
+            term: self.term.load(Ordering::Relaxed),
+            kind: EntryKind::Normal,
             payload: Payload::Shared(payload),
             ack: AppendAck::Durable(ack_tx),
         }))?;
@@ -340,6 +362,8 @@ impl Wal {
         let following_seq = next_sequence(seq)?;
         self.enqueue(WriterMessage::Append(Envelope {
             seq,
+            term: self.term.load(Ordering::Relaxed),
+            kind: EntryKind::Normal,
             payload: Payload::Recyclable(payload),
             ack: AppendAck::Recycle(ack_tx),
         }))?;
@@ -375,6 +399,52 @@ impl Wal {
         };
         ack_rx.await.map_err(|_| WalError::Closed)?;
         Ok(durable_through)
+    }
+
+    /// The consensus term stamped on new appends.
+    pub fn term(&self) -> u64 {
+        self.term.load(Ordering::Relaxed)
+    }
+
+    /// Raises the term stamped on subsequent appends. The caller must have
+    /// durably recorded `term` in the directory's hard state first (see
+    /// [`crate::write_hard_state`]); terms in a log are non-decreasing, so
+    /// lowering the term is refused.
+    pub fn set_term(&self, term: u64) {
+        // Fetch-max keeps the invariant even if a stale caller races.
+        self.term.fetch_max(term, Ordering::Relaxed);
+    }
+
+    /// Discards every entry with `index >= from_seq` from memory and disk -
+    /// the consensus conflict path, where a new leader's log supersedes this
+    /// node's uncommitted suffix. Returns once the cut is durable; the next
+    /// append is assigned `from_seq` and [`Self::durable_sequence`] regresses
+    /// to at most `from_seq - 1`.
+    ///
+    /// The caller must not be awaiting durability of any entry at or above
+    /// `from_seq`: a consensus driver only truncates entries it has never
+    /// acknowledged upward, and commitment never reaches a truncated index.
+    pub async fn truncate_from(&self, from_seq: u64) -> Result<(), WalError> {
+        if from_seq == 0 {
+            return Err(WalError::Corrupt {
+                path: self.dir.clone(),
+                reason: "cannot truncate from sequence 0; sequences start at 1".to_string(),
+            });
+        }
+        let (ack_tx, ack_rx) = oneshot::channel();
+        {
+            let mut next_seq = self.next_seq.lock().expect("wal next_seq mutex poisoned");
+            if from_seq >= *next_seq {
+                return Ok(());
+            }
+            self.enqueue(WriterMessage::Truncate {
+                from_seq,
+                ack: ack_tx,
+            })?;
+            *next_seq = from_seq;
+        }
+        ack_rx.await.map_err(|_| WalError::Closed)?;
+        Ok(())
     }
 
     /// Deletes closed segments whose last entry is represented by a durable
@@ -484,10 +554,20 @@ impl SegmentWriter {
         if created {
             File::open(dir)?.sync_all()?;
         }
-        let size = file.metadata()?.len();
+        let mut size = file.metadata()?.len();
+        let mut file = BufWriter::new(file);
+        if size < SEGMENT_MAGIC.len() as u64 {
+            // Empty (fresh) segment, or one whose header write was cut short
+            // by a crash. Either way it holds no entries; (re)write the
+            // header. Recovery repaired mid-list truncated headers already;
+            // this handles the writer's own active file.
+            file.get_ref().set_len(0)?;
+            file.write_all(&SEGMENT_MAGIC)?;
+            size = SEGMENT_MAGIC.len() as u64;
+        }
         Ok(Self {
             dir: dir.to_path_buf(),
-            file: BufWriter::new(file),
+            file,
             size,
             max_size,
         })
@@ -498,7 +578,7 @@ impl SegmentWriter {
         next_entry_len: u64,
         next_start_seq: u64,
     ) -> Result<(), WalError> {
-        if self.size > 0 && self.size + next_entry_len > self.max_size {
+        if self.size > SEGMENT_MAGIC.len() as u64 && self.size + next_entry_len > self.max_size {
             self.file.flush()?;
             self.file.get_ref().sync_data()?;
             *self = Self::open_new(&self.dir, next_start_seq, self.max_size)?;
@@ -506,22 +586,29 @@ impl SegmentWriter {
         Ok(())
     }
 
-    fn write_entry(&mut self, seq: u64, payload: &[u8]) -> Result<(), WalError> {
+    fn write_entry(
+        &mut self,
+        seq: u64,
+        term: u64,
+        kind: EntryKind,
+        payload: &[u8],
+    ) -> Result<(), WalError> {
         if payload.len() > MAX_ENTRY_BYTES {
             return Err(WalError::EntryTooLarge {
                 size: payload.len(),
                 max: MAX_ENTRY_BYTES,
             });
         }
-        let entry_len = 4_u64 + 8 + 4 + payload.len() as u64;
+        let entry_len = ENTRY_HEADER_BYTES + payload.len() as u64;
         self.rotate_if_needed(entry_len, seq)?;
-        let seq_bytes = seq.to_le_bytes();
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&seq_bytes);
-        hasher.update(payload);
+        let index_bytes = seq.to_le_bytes();
+        let term_bytes = term.to_le_bytes();
+        let crc = entry_crc(&index_bytes, &term_bytes, kind as u8, payload);
         self.file.write_all(&(payload.len() as u32).to_le_bytes())?;
-        self.file.write_all(&seq_bytes)?;
-        self.file.write_all(&hasher.finalize().to_le_bytes())?;
+        self.file.write_all(&index_bytes)?;
+        self.file.write_all(&term_bytes)?;
+        self.file.write_all(&[kind as u8])?;
+        self.file.write_all(&crc.to_le_bytes())?;
         self.file.write_all(payload)?;
         self.size += entry_len;
         Ok(())
@@ -535,7 +622,7 @@ impl SegmentWriter {
 
     fn checkpoint(&mut self, next_start_seq: u64) -> Result<(), WalError> {
         self.fsync()?;
-        if self.size > 0 {
+        if self.size > SEGMENT_MAGIC.len() as u64 {
             *self = Self::open_new(&self.dir, next_start_seq, self.max_size)?;
         }
         Ok(())
@@ -568,31 +655,29 @@ fn run_flush_loop(
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
 
-        let WriterMessage::Append(first) = first else {
-            let WriterMessage::Checkpoint {
-                next_start_seq,
-                ack,
-            } = first
-            else {
-                unreachable!()
-            };
-            segment.checkpoint(next_start_seq)?;
-            let _ = ack.send(());
-            continue;
+        let first = match first {
+            WriterMessage::Append(first) => first,
+            control => {
+                handle_control(
+                    dir,
+                    segment_max_bytes,
+                    &mut segment,
+                    &durable_sequence,
+                    control,
+                )?;
+                continue;
+            }
         };
 
         let mut disconnected = false;
-        let mut checkpoint = None;
+        let mut control = None;
         let mut batch = Vec::with_capacity(max_batch);
         batch.push(first);
         while batch.len() < max_batch {
             match rx.try_recv() {
                 Ok(WriterMessage::Append(envelope)) => batch.push(envelope),
-                Ok(WriterMessage::Checkpoint {
-                    next_start_seq,
-                    ack,
-                }) => {
-                    checkpoint = Some((next_start_seq, ack));
+                Ok(message) => {
+                    control = Some(message);
                     break;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -604,7 +689,12 @@ fn run_flush_loop(
         }
 
         for envelope in &batch {
-            segment.write_entry(envelope.seq, envelope.payload.as_slice())?;
+            segment.write_entry(
+                envelope.seq,
+                envelope.term,
+                envelope.kind,
+                envelope.payload.as_slice(),
+            )?;
         }
         let fsync_started = Instant::now();
         segment.fsync()?;
@@ -631,13 +721,54 @@ fn run_flush_loop(
             }
         }
 
-        if let Some((next_start_seq, ack)) = checkpoint {
-            segment.checkpoint(next_start_seq)?;
-            let _ = ack.send(());
+        if let Some(control) = control {
+            handle_control(
+                dir,
+                segment_max_bytes,
+                &mut segment,
+                &durable_sequence,
+                control,
+            )?;
         }
 
         if disconnected {
             return Ok(());
         }
     }
+}
+
+/// Handles a non-append writer message. The caller has already written and
+/// fsynced every append queued before it (FIFO), so barrier semantics hold.
+fn handle_control(
+    dir: &Path,
+    segment_max_bytes: u64,
+    segment: &mut SegmentWriter,
+    durable_sequence: &AtomicU64,
+    control: WriterMessage,
+) -> Result<(), WalError> {
+    match control {
+        WriterMessage::Checkpoint {
+            next_start_seq,
+            ack,
+        } => {
+            segment.checkpoint(next_start_seq)?;
+            let _ = ack.send(());
+        }
+        WriterMessage::Truncate { from_seq, ack } => {
+            // Flush so the on-disk view (including any just-written entries
+            // above the cut) is exactly what `truncate_entries_from` scans.
+            segment.fsync()?;
+            truncate_entries_from(dir, from_seq)?;
+            // The active file may have been cut or removed; open a fresh
+            // segment starting at the truncation point.
+            *segment = SegmentWriter::open_new(dir, from_seq, segment_max_bytes)?;
+            // The durable head regresses: entries at and above `from_seq`
+            // are gone. Release-ordered like an ordinary flush publication.
+            let durable = durable_sequence.load(Ordering::Acquire);
+            durable_sequence.store(durable.min(from_seq - 1), Ordering::Release);
+            let _ = ack.send(());
+        }
+        WriterMessage::Append(_) => unreachable!("appends are batched by the caller"),
+    }
+    Ok(())
 }

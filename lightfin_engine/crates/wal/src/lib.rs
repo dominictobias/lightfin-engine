@@ -9,6 +9,13 @@
 //! alongside the assigned sequence number before acking further up the
 //! stack.
 //!
+//! Every entry carries a consensus term alongside its index, and the log
+//! supports the two operations a replicated-log role adds to an append-only
+//! file: durable [`HardState`] (term/vote/commit) and suffix truncation
+//! ([`Wal::truncate_from`]) for discarding an uncommitted tail a new
+//! leader's log supersedes. A single-instance deployment leaves the term at
+//! zero and never truncates; nothing else changes.
+//!
 //! Recovery ([`replay`], [`replay_after`]) and [`write_snapshot`] /
 //! [`load_latest_snapshot`] let a caller rebuild in-memory state
 //! deterministically after a crash: load the latest snapshot, then replay
@@ -25,9 +32,10 @@ mod writer;
 
 pub use error::WalError;
 pub use recovery::{
-    claim_next_leader_term, install_snapshot, load_latest_snapshot, read_leader_term, replay,
-    replay_after, write_leader_term, write_snapshot,
+    HardState, WalSnapshot, claim_next_leader_term, install_snapshot, load_latest_snapshot,
+    read_hard_state, replay, replay_after, write_hard_state, write_snapshot,
 };
+pub use segment::{EntryKind, WalEntry};
 pub use writer::{
     DEFAULT_QUEUE_CAPACITY, DurabilityFuture, DurableWatermark, FSYNC_LATENCY_BUCKETS_MICROS,
     FsyncLatencySnapshot, RecyclableDurabilityFuture, Wal, WalConfig,
@@ -51,6 +59,15 @@ mod tests {
         }
     }
 
+    fn entry(index: u64, term: u64, payload: &[u8]) -> WalEntry {
+        WalEntry {
+            index,
+            term,
+            kind: EntryKind::Normal,
+            payload: payload.to_vec(),
+        }
+    }
+
     #[tokio::test]
     async fn append_and_replay_round_trip_in_order() {
         let dir = tempdir().unwrap();
@@ -69,9 +86,11 @@ mod tests {
 
         let entries = replay(dir.path()).unwrap();
         assert_eq!(entries.len(), 10);
-        for (i, (seq, payload)) in entries.iter().enumerate() {
-            assert_eq!(*seq, i as u64 + 1);
-            assert_eq!(payload, format!("entry-{i}").as_bytes());
+        for (i, entry) in entries.iter().enumerate() {
+            assert_eq!(entry.index, i as u64 + 1);
+            assert_eq!(entry.term, 0, "single-instance appends carry term 0");
+            assert_eq!(entry.kind, EntryKind::Normal);
+            assert_eq!(entry.payload, format!("entry-{i}").as_bytes());
         }
 
         wal.close().unwrap();
@@ -114,7 +133,7 @@ mod tests {
         assert_eq!(returned, b"pooled-entry");
         assert_eq!(returned.as_ptr(), original_ptr);
         assert_eq!(returned.capacity(), original_capacity);
-        assert_eq!(replay(dir.path()).unwrap(), vec![(1, returned.clone())]);
+        assert_eq!(replay(dir.path()).unwrap(), vec![entry(1, 0, &returned)]);
         wal.close().unwrap();
     }
 
@@ -228,7 +247,7 @@ mod tests {
         );
         let entries = replay(dir.path()).unwrap();
         assert_eq!(entries.len(), entry_count as usize);
-        assert_eq!(entries.last().unwrap().0, entry_count);
+        assert_eq!(entries.last().unwrap().index, entry_count);
 
         // Reopening immediately after Drop must see the completed writer and
         // continue from its final sequence, never race its file handle.
@@ -315,8 +334,8 @@ mod tests {
 
         let entries = replay(dir.path()).unwrap();
         assert_eq!(entries.len(), 6);
-        assert_eq!(entries[5].0, 6);
-        assert_eq!(entries[5].1, b"second-0");
+        assert_eq!(entries[5].index, 6);
+        assert_eq!(entries[5].payload, b"second-0");
     }
 
     #[tokio::test]
@@ -348,7 +367,7 @@ mod tests {
 
         let entries = replay(dir.path()).unwrap();
         assert_eq!(entries.len(), 200);
-        assert_eq!(entries.last().unwrap().0, 200);
+        assert_eq!(entries.last().unwrap().index, 200);
     }
 
     #[tokio::test]
@@ -389,13 +408,13 @@ mod tests {
         wal.close().unwrap();
         let entries = replay(dir.path()).unwrap();
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries.last().unwrap(), &(3, b"replacement".to_vec()));
+        assert_eq!(entries.last().unwrap(), &entry(3, 0, b"replacement"));
     }
 
     #[tokio::test]
     async fn snapshot_sequence_advances_a_fresh_wal() {
         let dir = tempdir().unwrap();
-        write_snapshot(dir.path(), 41, b"state-at-41").unwrap();
+        write_snapshot(dir.path(), 41, 0, b"state-at-41").unwrap();
 
         let wal = Wal::open(config(dir.path())).unwrap();
         let seq = wal
@@ -421,7 +440,7 @@ mod tests {
         for durable in durability {
             durable.await.unwrap();
         }
-        write_snapshot(dir.path(), snapshot_seq, b"state-at-40").unwrap();
+        write_snapshot(dir.path(), snapshot_seq, wal.term(), b"state-at-40").unwrap();
 
         let removed = wal.compact_through(snapshot_seq).unwrap();
         assert!(removed > 0, "checkpointed segments should be reclaimed");
@@ -438,7 +457,7 @@ mod tests {
         assert_eq!(seq, 41);
         assert_eq!(
             replay_after(dir.path(), Some(snapshot_seq)).unwrap(),
-            vec![(41, b"after-checkpoint".to_vec())]
+            vec![entry(41, 0, b"after-checkpoint")]
         );
         wal.close().unwrap();
 
@@ -480,9 +499,137 @@ mod tests {
     }
 
     #[test]
+    fn a_segment_with_a_foreign_magic_fails_closed() {
+        let dir = tempdir().unwrap();
+        // An old-format (or foreign) segment must not be misread entry by
+        // entry; the header check reports it as corruption immediately.
+        std::fs::write(
+            crate::segment::list_segments(dir.path())
+                .unwrap()
+                .first()
+                .map(|(_, p)| p.clone())
+                .unwrap_or_else(|| dir.path().join(format!("{:020}.wal", 1))),
+            b"OLDFORMATnot-a-valid-segment",
+        )
+        .unwrap();
+
+        let error = replay(dir.path()).unwrap_err();
+        assert!(
+            matches!(error, WalError::Corrupt { .. }),
+            "expected a magic mismatch, got {error:?}"
+        );
+        assert!(matches!(
+            Wal::open(config(dir.path())),
+            Err(WalError::Corrupt { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn truncate_from_discards_the_suffix_and_reuses_its_indexes() {
+        let dir = tempdir().unwrap();
+        let wal = Wal::open(WalConfig {
+            // Small segments so the truncation spans segment files: later
+            // ones are deleted whole, the containing one is cut mid-file.
+            segment_max_bytes: 128,
+            ..config(dir.path())
+        })
+        .unwrap();
+        for i in 1..=20u32 {
+            wal.append_durable(format!("entry-{i:04}").into_bytes())
+                .await
+                .unwrap();
+        }
+        assert_eq!(wal.durable_sequence(), 20);
+
+        wal.truncate_from(8).await.unwrap();
+        assert_eq!(
+            wal.durable_sequence(),
+            7,
+            "the durable head regresses to the last surviving entry"
+        );
+
+        let entries = replay(dir.path()).unwrap();
+        assert_eq!(entries.len(), 7);
+        assert_eq!(entries.last().unwrap().index, 7);
+
+        // The freed indexes are reused by subsequent appends - this is the
+        // conflict path, where a new leader's entries replace the suffix.
+        let seq = wal.append_durable(b"replacement-8".to_vec()).await.unwrap();
+        assert_eq!(seq, 8);
+        wal.close().unwrap();
+
+        let entries = replay(dir.path()).unwrap();
+        assert_eq!(entries.len(), 8);
+        assert_eq!(entries.last().unwrap(), &entry(8, 0, b"replacement-8"));
+
+        // A reopen sees the repaired, contiguous log.
+        let reopened = Wal::open(config(dir.path())).unwrap();
+        assert_eq!(reopened.durable_sequence(), 8);
+        reopened.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncating_at_or_above_the_head_is_a_no_op() {
+        let dir = tempdir().unwrap();
+        let wal = Wal::open(config(dir.path())).unwrap();
+        wal.append_durable(b"one".to_vec()).await.unwrap();
+
+        wal.truncate_from(2).await.unwrap();
+        wal.truncate_from(999).await.unwrap();
+        assert_eq!(wal.durable_sequence(), 1);
+        assert_eq!(replay(dir.path()).unwrap().len(), 1);
+
+        assert!(matches!(
+            wal.truncate_from(0).await,
+            Err(WalError::Corrupt { .. })
+        ));
+        wal.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn appends_carry_the_current_term_and_recovery_restores_it() {
+        let dir = tempdir().unwrap();
+        {
+            let wal = Wal::open(config(dir.path())).unwrap();
+            assert_eq!(wal.term(), 0);
+            wal.append_durable(b"term-zero".to_vec()).await.unwrap();
+
+            // Consensus persists the new term durably before stamping it.
+            write_hard_state(
+                dir.path(),
+                HardState {
+                    term: 3,
+                    vote: 0,
+                    commit: 0,
+                },
+            )
+            .unwrap();
+            wal.set_term(3);
+            wal.set_term(2); // A stale caller cannot lower the term.
+            assert_eq!(wal.term(), 3);
+            wal.append_durable(b"term-three".to_vec()).await.unwrap();
+            wal.close().unwrap();
+        }
+
+        let entries = replay(dir.path()).unwrap();
+        assert_eq!(entries[0].term, 0);
+        assert_eq!(entries[1].term, 3);
+
+        // A reopened writer resumes stamping the recovered hard-state term.
+        let reopened = Wal::open(config(dir.path())).unwrap();
+        assert_eq!(reopened.term(), 3);
+        reopened
+            .append_durable(b"after-reopen".to_vec())
+            .await
+            .unwrap();
+        reopened.close().unwrap();
+        assert_eq!(replay(dir.path()).unwrap()[2].term, 3);
+    }
+
+    #[test]
     fn corrupt_snapshot_fails_loudly_instead_of_loading_garbage() {
         let dir = tempdir().unwrap();
-        write_snapshot(dir.path(), 5, b"good-state").unwrap();
+        write_snapshot(dir.path(), 5, 0, b"good-state").unwrap();
 
         let path = dir.path().join(format!("snapshot-{:020}.bin", 5));
         let mut bytes = std::fs::read(&path).unwrap();
@@ -500,12 +647,13 @@ mod tests {
     #[test]
     fn snapshot_round_trips_and_keeps_only_the_latest() {
         let dir = tempdir().unwrap();
-        write_snapshot(dir.path(), 10, b"state-at-10").unwrap();
-        write_snapshot(dir.path(), 20, b"state-at-20").unwrap();
+        write_snapshot(dir.path(), 10, 1, b"state-at-10").unwrap();
+        write_snapshot(dir.path(), 20, 2, b"state-at-20").unwrap();
 
-        let (seq, bytes) = load_latest_snapshot(dir.path()).unwrap().unwrap();
-        assert_eq!(seq, 20);
-        assert_eq!(bytes, b"state-at-20");
+        let snapshot = load_latest_snapshot(dir.path()).unwrap().unwrap();
+        assert_eq!(snapshot.index, 20);
+        assert_eq!(snapshot.term, 2);
+        assert_eq!(snapshot.payload, b"state-at-20");
 
         let snapshot_files = std::fs::read_dir(dir.path())
             .unwrap()
@@ -522,23 +670,42 @@ mod tests {
     }
 
     #[test]
-    fn leader_term_starts_at_zero_and_claims_advance_monotonically() {
+    fn hard_state_round_trips_and_defaults_to_zero() {
         let dir = tempdir().unwrap();
-        assert_eq!(read_leader_term(dir.path()).unwrap(), 0);
+        assert_eq!(read_hard_state(dir.path()).unwrap(), HardState::default());
 
-        assert_eq!(claim_next_leader_term(dir.path()).unwrap(), 1);
-        assert_eq!(claim_next_leader_term(dir.path()).unwrap(), 2);
-        assert_eq!(read_leader_term(dir.path()).unwrap(), 2);
+        let state = HardState {
+            term: 7,
+            vote: 2,
+            commit: 41,
+        };
+        write_hard_state(dir.path(), state).unwrap();
+        assert_eq!(read_hard_state(dir.path()).unwrap(), state);
     }
 
     #[test]
-    fn write_leader_term_is_durable_across_a_fresh_read() {
-        // write_leader_term itself is a plain setter with no monotonicity
-        // check - that's enforced by callers (claim_next_leader_term's
-        // read-then-write, and replication's stale-rejection check), not
-        // by this primitive.
+    fn leader_term_claims_advance_monotonically_and_clear_the_vote() {
         let dir = tempdir().unwrap();
-        write_leader_term(dir.path(), 7).unwrap();
-        assert_eq!(read_leader_term(dir.path()).unwrap(), 7);
+        write_hard_state(
+            dir.path(),
+            HardState {
+                term: 4,
+                vote: 3,
+                commit: 17,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(claim_next_leader_term(dir.path()).unwrap(), 5);
+        assert_eq!(
+            read_hard_state(dir.path()).unwrap(),
+            HardState {
+                term: 5,
+                vote: 0,
+                commit: 17,
+            },
+            "a claimed term keeps the commit hint and clears any granted vote"
+        );
+        assert_eq!(claim_next_leader_term(dir.path()).unwrap(), 6);
     }
 }

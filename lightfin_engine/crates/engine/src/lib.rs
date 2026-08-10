@@ -350,8 +350,9 @@ impl Engine {
         // snapshot is only ever written at a durable checkpoint boundary, so
         // this reproduces the exact state the process had when it stopped.
         let mut state = match wal::load_latest_snapshot(&config.dir)? {
-            Some((sequence, bytes)) => {
-                let mut state: EngineState = postcard::from_bytes(&bytes)
+            Some(snapshot) => {
+                let sequence = snapshot.index;
+                let mut state: EngineState = postcard::from_bytes(&snapshot.payload)
                     .map_err(|source| EngineError::Decode { sequence, source })?;
                 state.applied_through = sequence;
                 state
@@ -376,8 +377,16 @@ impl Engine {
 
         let entries = wal::replay_after(&config.dir, snapshot_seq)?;
         let mut saw_binding = snapshot_seq.is_some();
-        for (sequence, bytes) in entries {
-            let record = record::decode(sequence, &bytes)?;
+        for entry in entries {
+            let sequence = entry.index;
+            if entry.kind != wal::EntryKind::Normal {
+                // Consensus-only entries (membership changes) occupy a log
+                // index but carry no engine transition; state advances past
+                // them exactly as the live path does.
+                state.applied_through = sequence;
+                continue;
+            }
+            let record = record::decode(sequence, &entry.payload)?;
             // The binding is checked here rather than left to `apply` so a
             // venue/market-configuration change is reported as exactly that,
             // instead of as a generic replay failure.
@@ -919,7 +928,7 @@ impl Engine {
             return Ok(0);
         }
         let bytes = postcard::to_allocvec(&self.state).map_err(EngineError::Encode)?;
-        wal::write_snapshot(&self.dir, sequence, &bytes)?;
+        wal::write_snapshot(&self.dir, sequence, self.wal.term(), &bytes)?;
         self.wal.compact_through(sequence)?;
         Ok(sequence)
     }
