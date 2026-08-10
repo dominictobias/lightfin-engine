@@ -211,6 +211,18 @@ impl UdpServer {
         self.leader_addr = leader_addr;
     }
 
+    /// Retunes both feeds to `stream_epoch`, restarting their packet
+    /// sequences so consumers resnapshot. Under replication the epoch is the
+    /// raft term, set when this node becomes leader. A no-op when unchanged.
+    pub fn set_stream_epoch(&mut self, stream_epoch: u64) {
+        if let Some(publisher) = &mut self.market_data {
+            publisher.set_stream_epoch(stream_epoch);
+        }
+        if let Some(publisher) = &mut self.private_data {
+            publisher.set_stream_epoch(stream_epoch);
+        }
+    }
+
     /// Replaces the engine on a role change - a promoted follower installs a
     /// fresh leader engine numbering the next log index; a deposed leader
     /// installs a follower engine rebuilt from the committed prefix. Any

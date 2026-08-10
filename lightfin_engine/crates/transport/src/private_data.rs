@@ -75,6 +75,18 @@ impl PrivateDataPublisher {
         self.stream_epoch
     }
 
+    /// Retunes the stream to a new epoch, restarting its packet sequence. A
+    /// zero epoch is ignored (the epoch must stay non-zero). Under replication
+    /// the epoch is the raft term, so a new leader means a new epoch and every
+    /// consumer resnapshots and resumes. A no-op when the epoch is unchanged.
+    pub fn set_stream_epoch(&mut self, stream_epoch: u64) {
+        if stream_epoch == 0 || stream_epoch == self.stream_epoch {
+            return;
+        }
+        self.stream_epoch = stream_epoch;
+        self.next_packet_sequence = 1;
+    }
+
     pub fn next_packet_sequence(&self) -> u64 {
         self.next_packet_sequence
     }

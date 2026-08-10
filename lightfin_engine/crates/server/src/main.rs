@@ -350,6 +350,10 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
                 &failed,
             )?;
             server.swap_engine(leader);
+            // The feed stream epoch is the raft term: a new leader is a new
+            // epoch, so consumers resnapshot and resume rather than trusting
+            // packet sequences across the leadership change.
+            server.set_stream_epoch(driver.term());
             serving = true;
             tracing::info!(
                 term = driver.term(),
