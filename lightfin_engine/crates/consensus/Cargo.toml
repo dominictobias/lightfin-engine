@@ -1,0 +1,24 @@
+[package]
+name = "lightfin-consensus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Raft consensus integration for the Lightfin engine"
+
+# Published as `lightfin-consensus`, but embedded and tested under the short name.
+[lib]
+name = "consensus"
+
+[dependencies]
+wal = { package = "lightfin-wal", path = "../wal" }
+# Building `raft` requires a `protoc` binary on PATH (`brew install
+# protobuf` / distro package), the same prerequisite TiKV carries.
+raft = { version = "0.7", default-features = false, features = ["prost-codec", "default-logger"] }
+slog = "2"
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

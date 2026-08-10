@@ -123,17 +123,19 @@ Rename and re-point every external-visibility gate from "locally durable" to
 
 ### Phase 2 — WAL as Raft storage
 
-- [ ] Segment format: header (magic, version) + term-tagged entries
+- [x] Segment format: header (magic, version) + term-tagged entries
       `[len][index][term][crc][payload]`. Breaking format change, no
       migration (pre-alpha).
-- [ ] Suffix truncation: `truncate_from(index)` for leader-change conflicts —
+- [x] Suffix truncation: `truncate_from(index)` for leader-change conflicts —
       the one operation the append-only WAL never needed.
-- [ ] HardState `(term, vote, commit)` durably stored, replacing
+- [x] HardState `(term, vote, commit)` durably stored, replacing
       `leader-term.bin`; snapshot metadata gains last included (index, term)
       and membership.
-- [ ] Spike: implement `raft::Storage` (`initial_state`, `entries`, `term`,
+- [x] Spike: implement `raft::Storage` (`initial_state`, `entries`, `term`,
       `first_index`, `last_index`, `snapshot`) over the WAL. Decision gate:
-      raft-rs confirmed or fall back to OpenRaft.
+      raft-rs confirmed or fall back to OpenRaft. **Outcome: raft-rs
+      confirmed** - `crates/consensus` drives a RawNode over `WalStorage`
+      from a synchronous loop; note `protoc` is now a build prerequisite.
 
 ### Phase 3 — replication live, elections off
 

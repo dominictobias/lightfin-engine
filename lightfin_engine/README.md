@@ -31,9 +31,11 @@ retries are handled by a bounded per-client dedupe window at command ingress.
   modules behind the engine's single transition boundary.
 - `crates/protocol` - dependency-free, allocation-free fixed binary messages
   for trusted venue gateways and public market-data consumers.
-- `crates/transport` - polling UDP order ingress, durable acknowledgements,
-  durable balance reads, sequenced public and private event publication, and
+- `crates/transport` - polling UDP order ingress, committed acknowledgements,
+  committed balance reads, sequenced public and private event publication, and
   WAL-derived replay.
+- `crates/consensus` - Raft integration (raft-rs) with the WAL as the durable
+  Raft log store; see `docs/replication.md` for the replication plan.
 - `config/venue.example.toml` - example venue configuration.
 
 ## Order types
@@ -67,6 +69,9 @@ need day orders have their clients cancel at the close - which is what
 traditional venues largely do anyway.
 
 ## Build and test
+
+Building requires a `protoc` binary on PATH (`brew install protobuf` or your
+distro's package) for the `raft` crate's generated message types.
 
 ```sh
 cargo test --workspace
