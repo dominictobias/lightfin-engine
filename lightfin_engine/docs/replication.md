@@ -70,10 +70,18 @@ Decisions, with rationale:
   HardState; `wal::install_snapshot` becomes consensus snapshot install; the
   checkpoint barrier keeps its role. Snapshots additionally record last
   included (index, term) and membership.
-- **Orchestrator: Nomad + raw_exec.** Nomad places, restarts, and upgrades
-  the three replicas (distinct-hosts constraint, host volumes on local NVMe,
-  static ports). It never chooses the leader — consensus does. Leader
-  discovery is in-protocol (`NotLeader` + health), so no Consul dependency.
+- **Supervision: systemd per host, not a scheduler.** Membership is static —
+  three voters whose ids are bound to their WAL on a named host's local NVMe —
+  so there is nothing for a scheduler to place or reschedule: a node cannot
+  move off the disk its state lives on. Each host runs one `Restart=always`
+  systemd unit with backoff; that covers crash restarts, static ports, and
+  host-pinned storage with far less operational surface than a scheduler that
+  runs its own consensus alongside this one. The supervisor never chooses the
+  leader — consensus does — and leader discovery is in-protocol (`NotLeader` +
+  health), so there is no Consul or service-registry dependency. Rolling
+  upgrades restart one node at a time, waiting for the next node's health and
+  `leader_ready` between steps. A fleet already standardized on Nomad/k8s can
+  run the same three units under it, but nothing here needs one.
 
 ### Record lifecycle vocabulary
 
@@ -190,34 +198,47 @@ Rename and re-point every external-visibility gate from "locally durable" to
 - [ ] The defining invariant test, automated: acknowledged ⇒ survives every
       permitted single failure; uncommitted ⇒ never externally visible.
 
-## Deployment sketch (Nomad)
+## Deployment sketch (systemd)
 
-Three machines, independent local NVMe. One Nomad server + client per
-machine (Nomad's own Raft quorum is separate from Lightfin's). Lightfin runs
-as a `raw_exec` job: three instances, `distinct_hosts`, host volume per node
-for the WAL directory, static ports for the command and replication planes.
-Nomad restarts crashed processes and rolls upgrades; Lightfin elects its own
-leader. The gateway follows `NotLeader` redirects and health.
-
-Each instance is told its own id and replication bind, and every peer as
-`--peer id=replication_addr@command_addr` — the command address is what a
-`NotLeader` redirect points a client at. One node may carry `--force-leader`
-as a `bootstrap_campaign` hint so a fresh cluster elects promptly; it is not
-required and does not affect failover. A three-node job then looks like:
+Three machines, independent local NVMe. Each host runs one Lightfin process
+under a `Restart=always` systemd unit — its whole job is to keep the process
+alive with backoff. It is told its own id and replication bind, and every
+peer as `--peer id=replication_addr@command_addr` — the command address is
+what a `NotLeader` redirect points a client at. One node may carry
+`--force-leader` as a `bootstrap_campaign` hint so a fresh cluster elects
+promptly; it is not required and does not affect failover.
 
 ```
+# node 1 (analogous units on nodes 2 and 3, with matching --peer lists)
 lightfin --node-id 1 --repl-bind N1:7001 --bind N1:9000 \
+         --data-dir /var/lib/lightfin \
          --peer 2=N2:7001@N2:9000 --peer 3=N3:7001@N3:9000 --force-leader
-lightfin --node-id 2 --repl-bind N2:7001 --bind N2:9000 \
-         --peer 1=N1:7001@N1:9000 --peer 3=N3:7001@N3:9000
-lightfin --node-id 3 --repl-bind N3:7001 --bind N3:9000 \
-         --peer 1=N1:7001@N1:9000 --peer 2=N2:7001@N2:9000
 ```
 
-Nomad never chooses the leader — consensus does. Discovery is in-protocol
-(`NotLeader` plus health), so no Consul dependency: a gateway is configured
-with all three command addresses, sends to any, and is redirected to the
-current leader. `protoc` is a build prerequisite (the raft prost codec).
+```ini
+# /etc/systemd/system/lightfin.service
+[Service]
+ExecStart=/usr/local/bin/lightfin --node-id 1 --repl-bind N1:7001 --bind N1:9000 \
+  --data-dir /var/lib/lightfin \
+  --peer 2=N2:7001@N2:9000 --peer 3=N3:7001@N3:9000 --force-leader
+Restart=always
+RestartSec=1
+# Bound crash-loop restarts so a genuinely poisoned node fails loudly.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+[Install]
+WantedBy=multi-user.target
+```
+
+The unit never chooses the leader — consensus does. Discovery is in-protocol
+(`NotLeader` plus health), so there is no Consul or service-registry
+dependency: a gateway is configured with all three command addresses, sends
+to any, and is redirected to the current leader. A rolling upgrade restarts
+one node at a time, waiting for the next node's health and `leader_ready`
+between steps so quorum is never lost. `protoc` is a build prerequisite (the
+raft prost codec). A fleet already on Nomad/k8s can run these same three units
+under it, treating each as pinned to its host and volume — but nothing here
+requires a scheduler.
 
 ## Costs accepted
 

@@ -1,5 +1,22 @@
 # TODO
 
+## Operations / deployment
+
+- [ ] **Fixed 3-node venue core → systemd per host.** Membership is static
+      (three voters, ids bound to their WAL on a named host's NVMe), so there
+      is nothing for a scheduler to place — run one `Restart=always` systemd
+      unit per host with restart backoff (`RestartSec`, `StartLimitBurst`) so a
+      poisoned node fails loudly instead of crash-looping silently. The unit
+      never picks the leader; consensus does, and discovery is in-protocol
+      (`NotLeader` + health). Ship the three unit files, a rolling-upgrade
+      runbook (restart one node at a time, waiting for the next's health and
+      `leader_ready`), and drop the Nomad framing. Deployment sketch is in
+      `lightfin_engine/docs/replication.md`.
+
+Replication itself (elections, automatic failover, redirection) is done
+through phase 4; snapshot transfer / learner rejoin (phase 5) and torture
+testing (phase 6) remain, tracked in `lightfin_engine/docs/replication.md`.
+
 ## Performance / throughput
 
 The engine is a **single writer** by design: one thread owns every book and the
@@ -27,8 +44,8 @@ list is roughly in order of impact.
 
 - [ ] **Move I/O off the hot thread.** Feed publishing (serialize + `send_to`
       for both the market and private feeds) and response sending run inline in
-      `flush_durable` on the matching thread today. Hand durable records to a
-      publisher thread over an SPSC ring so the hot thread only does
+      `flush_committed` on the matching thread today. Hand committed records to
+      a publisher thread over an SPSC ring so the hot thread only does
       recv → match → journal. The WAL fsync is already offloaded to the
       group-commit thread; this finishes that idea.
 
