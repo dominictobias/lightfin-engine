@@ -11,7 +11,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,69 @@ pub struct WalConfig {
 
 /// Default for [`WalConfig::queue_capacity`].
 pub const DEFAULT_QUEUE_CAPACITY: usize = 8192;
+
+/// Deterministic disk-fault controller used by the replication torture suite.
+///
+/// The controller acts at the durability boundary, after a batch has reached
+/// the process page cache but before its `fsync`. A stall therefore behaves
+/// like a blocked device, while `fail_no_space` terminates the writer with the
+/// same `ENOSPC` an exhausted filesystem would return. Production callers
+/// never need to obtain this handle; its normal-state cost is one predictable
+/// branch per flush batch, not per append.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct WalFaultInjector {
+    inner: Arc<(Mutex<WalFault>, Condvar)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalFault {
+    Healthy,
+    Stalled,
+    NoSpace,
+}
+
+impl Default for WalFaultInjector {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(WalFault::Healthy), Condvar::new())),
+        }
+    }
+}
+
+impl WalFaultInjector {
+    /// Blocks subsequent flushes until [`Self::resume`] is called.
+    pub fn stall(&self) {
+        *self.inner.0.lock().expect("wal fault mutex poisoned") = WalFault::Stalled;
+    }
+
+    /// Releases a stalled flush.
+    pub fn resume(&self) {
+        let mut fault = self.inner.0.lock().expect("wal fault mutex poisoned");
+        if *fault == WalFault::Stalled {
+            *fault = WalFault::Healthy;
+            self.inner.1.notify_all();
+        }
+    }
+
+    /// Makes the next durability boundary fail permanently with `ENOSPC`.
+    pub fn fail_no_space(&self) {
+        *self.inner.0.lock().expect("wal fault mutex poisoned") = WalFault::NoSpace;
+        self.inner.1.notify_all();
+    }
+
+    fn before_fsync(&self) -> Result<(), WalError> {
+        let (state, changed) = &*self.inner;
+        let mut fault = state.lock().expect("wal fault mutex poisoned");
+        while *fault == WalFault::Stalled {
+            fault = changed.wait(fault).expect("wal fault mutex poisoned");
+        }
+        if *fault == WalFault::NoSpace {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into());
+        }
+        Ok(())
+    }
+}
 
 /// Read-only handle to the writer's durable watermark.
 ///
@@ -226,6 +289,7 @@ pub struct Wal {
     queue_rejections: Arc<AtomicU64>,
     write_failures: Arc<AtomicU64>,
     fsync_latency: Arc<FsyncLatencyHistogram>,
+    fault_injector: WalFaultInjector,
     handle: Option<thread::JoinHandle<Result<(), WalError>>>,
 }
 
@@ -258,6 +322,7 @@ impl Wal {
         let queue_rejections = Arc::new(AtomicU64::new(0));
         let write_failures = Arc::new(AtomicU64::new(0));
         let fsync_latency = Arc::new(FsyncLatencyHistogram::default());
+        let fault_injector = WalFaultInjector::default();
 
         let dir = config.dir.clone();
         let segment_max_bytes = config.segment_max_bytes;
@@ -268,6 +333,7 @@ impl Wal {
         let durable_sequence_bg = durable_sequence.clone();
         let write_failures_bg = write_failures.clone();
         let fsync_latency_bg = fsync_latency.clone();
+        let fault_injector_bg = fault_injector.clone();
 
         let handle = thread::Builder::new()
             .name("wal-flusher".to_string())
@@ -283,6 +349,7 @@ impl Wal {
                     entries_written_bg,
                     durable_sequence_bg,
                     fsync_latency_bg,
+                    fault_injector_bg,
                 );
                 if result.is_err() {
                     write_failures_bg.fetch_add(1, Ordering::Relaxed);
@@ -302,6 +369,7 @@ impl Wal {
             queue_rejections,
             write_failures,
             fsync_latency,
+            fault_injector,
             handle: Some(handle),
         })
     }
@@ -547,6 +615,12 @@ impl Wal {
         self.write_failures.load(Ordering::Relaxed)
     }
 
+    /// Returns the deterministic disk-fault controller used by torture tests.
+    #[doc(hidden)]
+    pub fn fault_injector(&self) -> WalFaultInjector {
+        self.fault_injector.clone()
+    }
+
     /// Fixed-bucket latency distribution for completed group-commit fsyncs.
     pub fn fsync_latency(&self) -> FsyncLatencySnapshot {
         self.fsync_latency.snapshot()
@@ -562,6 +636,11 @@ impl Wal {
         let Some(handle) = self.handle.take() else {
             return Ok(());
         };
+
+        // A test that unwinds while a stall is active must not deadlock in
+        // Drop. This only releases `Stalled`; an injected `NoSpace` remains a
+        // real writer failure.
+        self.fault_injector.resume();
 
         // Closing the final sender makes the flusher drain everything already
         // queued and then leave its receive loop. Replace rather than adding
@@ -694,6 +773,7 @@ fn run_flush_loop(
     entries_written: Arc<AtomicU64>,
     durable_sequence: Arc<AtomicU64>,
     fsync_latency: Arc<FsyncLatencyHistogram>,
+    fault_injector: WalFaultInjector,
 ) -> Result<(), WalError> {
     let mut segment = SegmentWriter::open_new(dir, starting_seq, segment_max_bytes)?;
 
@@ -745,6 +825,7 @@ fn run_flush_loop(
                 envelope.payload.as_slice(),
             )?;
         }
+        fault_injector.before_fsync()?;
         let fsync_started = Instant::now();
         segment.fsync()?;
         fsync_latency.observe(fsync_started.elapsed());

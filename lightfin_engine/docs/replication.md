@@ -194,13 +194,22 @@ Rename and re-point every external-visibility gate from "locally durable" to
 
 ### Phase 6 — torture testing
 
-- [ ] Partition matrix (leader isolated, follower isolated, full mesh loss).
-- [ ] Process pause (SIGSTOP) and resume — the deposed-leader case.
-- [ ] Disk stall and disk-full on each role.
-- [ ] Crash matrix at every stage boundary (proposed/durable/committed/
+- [x] Partition matrix (leader isolated, follower isolated, full mesh loss),
+      driven through bidirectional peer cuts on the real TCP replication plane.
+- [x] Process pause (SIGSTOP) and resume — the deposed-leader case; the test
+      stops polling the leader while its peers elect, then verifies resume
+      drains stale proposals and rebuilds from the committed prefix.
+- [x] Disk stall and disk-full on each role. A deterministic WAL fault
+      controller blocks immediately before `fsync` or returns `ENOSPC`;
+      watermarks and acknowledgements remain closed, and a healthy pair keeps
+      quorum when the failed role is a follower.
+- [x] Crash matrix at every stage boundary (proposed/durable/committed/
       applied/published), single-node and rolling.
-- [ ] The defining invariant test, automated: acknowledged ⇒ survives every
-      permitted single failure; uncommitted ⇒ never externally visible.
+- [x] The defining invariant test, automated: acknowledged ⇒ survives every
+      permitted single failure; uncommitted ⇒ never externally visible. The
+      consensus suite exercises recovery and retries; the transport suite
+      independently proves an applied-but-uncommitted record emits neither an
+      acknowledgement nor a private feed event and is dropped on demotion.
 
 ## Deployment sketch (systemd)
 

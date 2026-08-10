@@ -38,7 +38,7 @@ pub use recovery::{
 pub use segment::{EntryKind, WalEntry};
 pub use writer::{
     DEFAULT_QUEUE_CAPACITY, DurabilityFuture, DurableWatermark, FSYNC_LATENCY_BUCKETS_MICROS,
-    FsyncLatencySnapshot, RecyclableDurabilityFuture, Wal, WalConfig,
+    FsyncLatencySnapshot, RecyclableDurabilityFuture, Wal, WalConfig, WalFaultInjector,
 };
 
 #[cfg(test)]
@@ -215,6 +215,53 @@ mod tests {
             wal.append(b"after-failure".to_vec()),
             Err(WalError::Closed)
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn injected_disk_stall_blocks_durability_until_resumed() {
+        let dir = tempdir().unwrap();
+        let wal = std::sync::Arc::new(Wal::open(config(dir.path())).unwrap());
+        let faults = wal.fault_injector();
+        faults.stall();
+
+        let (_, durable) = wal.append(b"blocked-fsync".to_vec()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), async {
+                while wal.durable_sequence() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_err(),
+            "a stalled device must not advance the durable watermark"
+        );
+
+        faults.resume();
+        tokio::time::timeout(Duration::from_secs(1), durable)
+            .await
+            .expect("flush resumes promptly")
+            .expect("resumed flush succeeds");
+        assert_eq!(wal.durable_sequence(), 1);
+    }
+
+    #[tokio::test]
+    async fn injected_disk_full_fails_waiters_and_the_watermark() {
+        let dir = tempdir().unwrap();
+        let wal = Wal::open(config(dir.path())).unwrap();
+        let watermark = wal.watermark();
+        wal.fault_injector().fail_no_space();
+
+        let (_, durable) = wal.append(b"no-space".to_vec()).unwrap();
+        assert!(durable.await.is_err());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !watermark.failed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!watermark.reached(1));
+        assert!(matches!(wal.append(b"later".to_vec()), Err(WalError::Closed)));
     }
 
     #[test]

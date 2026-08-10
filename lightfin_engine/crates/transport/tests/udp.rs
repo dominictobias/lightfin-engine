@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use engine::{AccountId, AssetId, Engine, EngineConfig, VenueConfig, WalTuning};
+use engine::{AccountId, AssetId, Engine, EngineConfig, ReplicatedLog, VenueConfig, WalTuning};
 use lightfin_protocol::{
     AccountEvent, BalanceQuery, EventFrame, Frame, Funding, FundingDirection, LiquidityRole,
     MarketEvent, OrderType, Outcome, PlaceOrder, ProtocolErrorCode, Request, Response, Side,
@@ -113,6 +115,96 @@ async fn checkpointing_through_the_server_preserves_pending_durable_output() {
             wal_sequence,
             outcome: Outcome::Funded { .. },
         } if wal_sequence == checkpoint_sequence
+    ));
+}
+
+#[test]
+fn uncommitted_replica_state_is_never_acknowledged_or_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = engine_config(dir.path());
+    let wal = Arc::new(
+        wal::Wal::open(wal::WalConfig {
+            dir: config.dir.clone(),
+            segment_max_bytes: config.wal.segment_max_bytes,
+            flush_interval: config.wal.flush_interval,
+            max_batch: config.wal.max_batch,
+            queue_capacity: config.wal.queue_capacity,
+        })
+        .unwrap(),
+    );
+    let committed = Arc::new(AtomicU64::new(0));
+    let failed = Arc::new(AtomicU64::new(0));
+    let (proposal_tx, _proposal_rx) = std::sync::mpsc::sync_channel(8);
+    let log = ReplicatedLog::new(wal, 1, proposal_tx, 8, committed.clone(), failed);
+    // No binding proposal in this synthetic harness: sequence one is the
+    // command whose visibility gate we control directly.
+    let engine = Engine::open_replicated(config, log, 0, false).unwrap();
+
+    let private_receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    private_receiver.set_nonblocking(true).unwrap();
+    let publisher = PrivateDataPublisher::new(
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        private_receiver.local_addr().unwrap(),
+        1,
+    )
+    .unwrap();
+    let mut server = UdpServer::bind(
+        "127.0.0.1:0",
+        engine,
+        UdpServerConfig {
+            pending_capacity: 8,
+            receive_batch: 8,
+        },
+    )
+    .unwrap()
+    .with_private_data(publisher);
+    server.set_leadership(true, 1, 1, None);
+
+    let client = client();
+    let mut bytes = [0; lightfin_protocol::MAX_DATAGRAM_LEN];
+    let len = encode_request(&deposit(1, 100), &mut bytes).unwrap();
+    client
+        .send_to(&bytes[..len], server.local_addr().unwrap())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let polled = server.poll(1_700_000_000_000).unwrap();
+        if polled.received == 1 {
+            assert_eq!(polled.pending, 1);
+            break;
+        }
+        assert!(Instant::now() < deadline, "server did not ingest command");
+    }
+    assert_eq!(server.engine().applied_through(), 1);
+    assert_eq!(committed.load(Ordering::Acquire), 0);
+
+    // Repeated polls cannot cross the commit gate: neither the command-plane
+    // acknowledgement nor its private funding event exists externally.
+    for _ in 0..10 {
+        server.poll(1_700_000_000_000).unwrap();
+    }
+    assert!(matches!(
+        client.recv_from(&mut bytes),
+        Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    assert!(matches!(
+        private_receiver.recv_from(&mut bytes),
+        Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+
+    // Leadership loss is the crash-boundary equivalent at the publication
+    // stage: pending effects from the old term are discarded. Even a later
+    // watermark change cannot make this deposed process publish them.
+    server.set_leadership(false, 2, 2, None);
+    committed.store(1, Ordering::Release);
+    server.poll(1_700_000_000_000).unwrap();
+    assert!(matches!(
+        client.recv_from(&mut bytes),
+        Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    assert!(matches!(
+        private_receiver.recv_from(&mut bytes),
+        Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
     ));
 }
 

@@ -784,6 +784,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "criterion",
+ "libc",
  "tempfile",
  "thiserror 2.0.19",
  "tokio",

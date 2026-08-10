@@ -27,7 +27,7 @@
 //! minority - it steps down instead of serving stale state, and the server
 //! loop then rebuilds its engine from the committed prefix.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
@@ -134,6 +134,10 @@ pub struct ReplicaDriver {
     campaign_interval: Duration,
     inbox: mpsc::Receiver<Message>,
     peers: HashMap<u64, mpsc::Sender<Message>>,
+    /// Peers currently cut off by the deterministic partition controller.
+    /// Both ingress and egress are dropped, matching a bidirectional link
+    /// failure while leaving the replica itself alive and ticking.
+    blocked_peers: HashSet<u64>,
     proposals: Receiver<Proposal>,
     committed: Arc<AtomicU64>,
     failed: Arc<AtomicU64>,
@@ -206,6 +210,7 @@ impl ReplicaDriver {
             campaign_interval: config.campaign_interval,
             inbox: inbox_rx,
             peers,
+            blocked_peers: HashSet::new(),
             proposals,
             committed,
             failed,
@@ -246,6 +251,9 @@ impl ReplicaDriver {
         }
 
         while let Ok(message) = self.inbox.try_recv() {
+            if self.blocked_peers.contains(&message.from) {
+                continue;
+            }
             // Step errors (stale terms, unknown conf) are protocol noise,
             // not process faults.
             if let Err(error) = self.node.step(message) {
@@ -419,6 +427,21 @@ impl ReplicaDriver {
         self.shed_messages
     }
 
+    /// Enables or cuts this node's link to `peer_id` in both directions.
+    ///
+    /// Raft treats the dropped messages exactly like a real network
+    /// partition and retransmits after the link heals. This is primarily a
+    /// deterministic torture-test control, but deliberately lives at the
+    /// driver boundary so tests exercise the real TCP queues and poll loop.
+    #[doc(hidden)]
+    pub fn set_peer_reachable(&mut self, peer_id: u64, reachable: bool) {
+        if reachable {
+            self.blocked_peers.remove(&peer_id);
+        } else {
+            self.blocked_peers.insert(peer_id);
+        }
+    }
+
     /// Snapshots committed engine state at `applied` and compacts the log
     /// through it. The caller quiesces first: `applied` must equal the
     /// commit index so no speculative or uncommitted state can be covered.
@@ -456,6 +479,10 @@ impl ReplicaDriver {
 
     fn dispatch(&mut self, messages: Vec<Message>) {
         for message in messages {
+            if self.blocked_peers.contains(&message.to) {
+                self.shed_messages += 1;
+                continue;
+            }
             let Some(outbound) = self.peers.get(&message.to) else {
                 self.shed_messages += 1;
                 continue;
