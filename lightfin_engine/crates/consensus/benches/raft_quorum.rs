@@ -1,7 +1,11 @@
 //! Sustained committed throughput with and without Raft.
 //!
-//! Both cases use the same engine workload and 256-command ingress batches.
-//! The single-node case completes only after local fsync. The Raft case uses
+//! Both cases use the same engine workload and 256-command ingress batches,
+//! and neither stalls ingress on an earlier batch's durability - production
+//! acks each client when its own record commits while new commands keep
+//! flowing. The single-node case keeps a bounded window of batches in
+//! flight and completes only after every record's local fsync. The Raft
+//! case uses
 //! a real three-node cluster: every replica has its own WAL directory, Raft
 //! messages cross persistent localhost TCP connections, entries are
 //! group-fsynced on each node, and the leader is considered done only when
@@ -12,6 +16,7 @@
 //! add contention that separate hosts would not have. Treat the result as a
 //! local comparison/regression number, not a deployment capacity claim.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,6 +43,13 @@ const TAKER: AccountId = AccountId(2);
 // Match the production command-plane receive batch. Each server turn drains
 // at most this many requests before giving Raft another turn.
 const INGRESS_BATCH: u64 = 256;
+// Ingress batches whose group commit may still be pending while later
+// batches are submitted. Production acks each client when its own record
+// commits without stalling ingress, so the single-node case must not
+// serialize every batch against its fsync. The window (64 * 256 = 16384
+// queued entries) stays well under the WAL queue capacity, so a slow fsync
+// applies backpressure here instead of failing appends with QueueFull.
+const IN_FLIGHT_BATCHES: usize = 64;
 // Criterion calibrates in logical iterations. One command per iteration made
 // its early samples smaller than INGRESS_BATCH, turning this into a latency
 // test with almost no group-commit amortization. Keep every logical iteration
@@ -175,6 +187,7 @@ impl LocalEngine {
 
     async fn run(&mut self, commands: u64) {
         let mut submitted = 0;
+        let mut tails = VecDeque::with_capacity(IN_FLIGHT_BATCHES + 1);
         while submitted < commands {
             let batch_end = (submitted + INGRESS_BATCH).min(commands);
             let mut last_commit = None;
@@ -182,9 +195,15 @@ impl LocalEngine {
                 submitted += 1;
                 last_commit = Some(self.engine.submit(command(submitted), 0).unwrap());
             }
-            // WAL durability is sequence ordered: commitment of the last
-            // record proves the whole ingress batch was locally fsynced.
-            last_commit.unwrap().confirm().await.unwrap();
+            // WAL durability is sequence ordered: commitment of a batch's
+            // last record proves the whole ingress batch was locally fsynced.
+            tails.push_back(last_commit.unwrap());
+            if tails.len() > IN_FLIGHT_BATCHES {
+                tails.pop_front().unwrap().confirm().await.unwrap();
+            }
+        }
+        while let Some(tail) = tails.pop_front() {
+            tail.confirm().await.unwrap();
         }
     }
 }
