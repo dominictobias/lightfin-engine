@@ -239,7 +239,7 @@ pub struct OrderBook {
     orders: Vec<OrderNode>,
     levels: Vec<PriceLevel>,
     order_index: AHashMap<OrderId, u32>,
-    level_index: AHashMap<(u8, Price), u32>,
+    level_index: AHashMap<Price, u32>,
     bids: Vec<u32>,
     asks: Vec<u32>,
     free_order: u32,
@@ -616,10 +616,7 @@ impl OrderBook {
             if self.free_order == NONE && plan.makers_removed == 0 {
                 return Err(MatchError::OrderCapacity);
             }
-            if !self.has_level(incoming.side, price)
-                && self.free_level == NONE
-                && plan.levels_removed == 0
-            {
+            if !self.has_level(price) && self.free_level == NONE && plan.levels_removed == 0 {
                 return Err(MatchError::PriceLevelCapacity);
             }
         }
@@ -761,8 +758,14 @@ impl OrderBook {
         price: Price,
         quantity: Quantity,
     ) {
-        let level_index = match self.level_index.get(&level_key(side, price)).copied() {
-            Some(index) => index,
+        let level_index = match self.level_index.get(&price).copied() {
+            Some(index) => {
+                assert_eq!(
+                    self.levels[index as usize].side, side,
+                    "price {price} already exists on the opposite side"
+                );
+                index
+            }
             None => self.insert_level(side, price),
         };
         let node_index = self.take_order_slot();
@@ -818,7 +821,7 @@ impl OrderBook {
             }
         });
         levels.insert(position, level_index);
-        let old = self.level_index.insert(level_key(side, price), level_index);
+        let old = self.level_index.insert(price, level_index);
         debug_assert!(old.is_none());
         level_index
     }
@@ -840,7 +843,7 @@ impl OrderBook {
         });
         debug_assert_eq!(levels.get(position), Some(&level_index));
         levels.remove(position);
-        self.level_index.remove(&level_key(level.side, level.price));
+        self.level_index.remove(&level.price);
         self.release_level_slot(level_index);
     }
 
@@ -850,8 +853,8 @@ impl OrderBook {
         Some((level.price, level.total_quantity))
     }
 
-    fn has_level(&self, side: OrderSide, price: Price) -> bool {
-        self.level_index.contains_key(&level_key(side, price))
+    fn has_level(&self, price: Price) -> bool {
+        self.level_index.contains_key(&price)
     }
 
     fn side_levels(&self, side: OrderSide) -> &[u32] {
@@ -912,10 +915,6 @@ impl IncomingOrder {
             (OrderSide::Sell, OrderKind::Limit { price }) => maker_price >= price,
         }
     }
-}
-
-fn level_key(side: OrderSide, price: Price) -> (u8, Price) {
-    (side as u8, price)
 }
 
 #[cfg(test)]
@@ -1549,5 +1548,13 @@ mod tests {
         let (_, original_fills) = execute(&mut original, limit(4, OrderSide::Buy, 100, 3));
         let (_, rebuilt_fills) = execute(&mut rebuilt, limit(4, OrderSide::Buy, 100, 3));
         assert_eq!(original_fills, rebuilt_fills);
+    }
+
+    #[test]
+    #[should_panic(expected = "price 100 already exists on the opposite side")]
+    fn rebuilding_rejects_opposite_sides_at_the_same_price() {
+        let mut rebuilt = book(8, 4);
+        rebuilt.insert_resting(id(1), account(1), OrderSide::Buy, 100, 1);
+        rebuilt.insert_resting(id(2), account(2), OrderSide::Sell, 100, 1);
     }
 }
