@@ -5,6 +5,14 @@
 //! [`DurabilityFuture`] to know when their entry is actually durable;
 //! that's the point at which it's safe to ack anything gated on it (e.g.
 //! an order command "finishing").
+//!
+//! What that boundary forces is configurable per [`SyncLevel`]: from
+//! `fsync` semantics (the default) down to Aeron-style "page cache only",
+//! which trades power-loss durability of the acknowledged tail for
+//! throughput no longer bounded by `max_batch / fsync_latency`. Every
+//! guarantee below that mentions durability is relative to the configured
+//! level; the structural guarantees (ordering, batching, barriers) do not
+//! change with it.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -24,13 +32,47 @@ use crate::segment::{
     prune_segments_through, repair_tail_and_max_seq, segment_path, truncate_entries_from,
 };
 
-/// Resolves once the entry it was returned alongside has been fsynced to
-/// disk. Resolves to `Err` only if the writer shut down before flushing
-/// (e.g. it hit an unrecoverable IO error).
+/// Resolves once the entry it was returned alongside has crossed the
+/// group-commit boundary (fsynced to disk at the default [`SyncLevel`]).
+/// Resolves to `Err` only if the writer shut down before flushing (e.g. it
+/// hit an unrecoverable IO error).
 pub type DurabilityFuture = oneshot::Receiver<()>;
-/// Resolves with the original payload once it has been fsynced. Hot-path
-/// owners can clear and reuse the allocation without racing the WAL writer.
+/// Resolves with the original payload once it has crossed the group-commit
+/// boundary. Hot-path owners can clear and reuse the allocation without
+/// racing the WAL writer.
 pub type RecyclableDurabilityFuture = oneshot::Receiver<Vec<u8>>;
+
+/// What the group-commit flusher forces to storage at each batch boundary
+/// before acknowledging durability - Aeron Archive's `sync.level`, plus a
+/// macOS-specific middle ground.
+///
+/// Everything else is unaffected by the level: segment rotation, checkpoint,
+/// truncation, snapshot install, hard state, and clean shutdown always force
+/// fully. Those are rare (per segment or per checkpoint, not per batch), and
+/// keeping them forced bounds the window a weaker level can lose and keeps
+/// compaction from ever deleting the only durable copy of an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncLevel {
+    /// Aeron `sync.level=0`: write the batch into the OS page cache and
+    /// acknowledge; the kernel flushes to storage on its own schedule.
+    /// Survives any process crash (the page cache is kernel-owned) but an
+    /// OS crash or power loss can lose the acknowledged tail back to the
+    /// last forced boundary.
+    PageCache,
+    /// macOS only: `F_BARRIERFSYNC` - order everything written so far ahead
+    /// of later writes at the device without forcing the device cache
+    /// (~410us vs ~5.5ms for `F_FULLFSYNC` on Apple SSDs). Power loss can
+    /// lose the device cache's tail, but never reorders it: recovery sees a
+    /// clean prefix. On other platforms this is [`SyncLevel::Data`].
+    Barrier,
+    /// Aeron `sync.level=1`: force dirty data pages to storage
+    /// (`fdatasync`; `F_FULLFSYNC` on macOS). Acknowledged means
+    /// power-loss durable.
+    #[default]
+    Data,
+    /// Aeron `sync.level=2`: force data and file metadata (`fsync`).
+    All,
+}
 
 #[derive(Debug, Clone)]
 pub struct WalConfig {
@@ -53,6 +95,10 @@ pub struct WalConfig {
     /// growing without limit. This never blocks a caller - the queue
     /// either has room or the append fails fast.
     pub queue_capacity: usize,
+    /// What each group-commit boundary forces to storage. See
+    /// [`SyncLevel`]; the default, [`SyncLevel::Data`], is the classical
+    /// "acknowledged means power-loss durable" WAL.
+    pub sync: SyncLevel,
 }
 
 /// Default for [`WalConfig::queue_capacity`].
@@ -210,6 +256,7 @@ impl Default for WalConfig {
             flush_interval: Duration::from_micros(200),
             max_batch: 4096,
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
+            sync: SyncLevel::default(),
         }
     }
 }
@@ -328,6 +375,7 @@ impl Wal {
         let segment_max_bytes = config.segment_max_bytes;
         let flush_interval = config.flush_interval;
         let max_batch = config.max_batch.max(1);
+        let sync = config.sync;
         let flush_count_bg = flush_count.clone();
         let entries_written_bg = entries_written.clone();
         let durable_sequence_bg = durable_sequence.clone();
@@ -343,6 +391,7 @@ impl Wal {
                     segment_max_bytes,
                     flush_interval,
                     max_batch,
+                    sync,
                     starting_seq,
                     rx,
                     flush_count_bg,
@@ -571,8 +620,9 @@ impl Wal {
         prune_segments_through(&self.dir, snapshot_seq)
     }
 
-    /// Number of `fsync` calls issued so far - the metric that proves
-    /// group commit is working (it should grow far slower than the
+    /// Number of group-commit boundaries completed so far (one per flushed
+    /// batch, whatever the [`SyncLevel`] forces at each) - the metric that
+    /// proves group commit is working (it should grow far slower than the
     /// number of appended entries under load).
     pub fn flush_count(&self) -> u64 {
         self.flush_count.load(Ordering::Relaxed)
@@ -672,10 +722,16 @@ struct SegmentWriter {
     file: BufWriter<File>,
     size: u64,
     max_size: u64,
+    sync: SyncLevel,
 }
 
 impl SegmentWriter {
-    fn open_new(dir: &Path, start_seq: u64, max_size: u64) -> Result<Self, WalError> {
+    fn open_new(
+        dir: &Path,
+        start_seq: u64,
+        max_size: u64,
+        sync: SyncLevel,
+    ) -> Result<Self, WalError> {
         let path = segment_path(dir, start_seq);
         let created = !path.exists();
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
@@ -698,6 +754,7 @@ impl SegmentWriter {
             file,
             size,
             max_size,
+            sync,
         })
     }
 
@@ -707,9 +764,12 @@ impl SegmentWriter {
         next_start_seq: u64,
     ) -> Result<(), WalError> {
         if self.size > SEGMENT_MAGIC.len() as u64 && self.size + next_entry_len > self.max_size {
-            self.file.flush()?;
-            self.file.get_ref().sync_data()?;
-            *self = Self::open_new(&self.dir, next_start_seq, self.max_size)?;
+            // A closing segment is always fully forced, whatever the sync
+            // level: closed segments are what compaction deletes, and this
+            // bounds a weaker level's power-loss window to the active
+            // segment.
+            self.force()?;
+            *self = Self::open_new(&self.dir, next_start_seq, self.max_size, self.sync)?;
         }
         Ok(())
     }
@@ -742,19 +802,52 @@ impl SegmentWriter {
         Ok(())
     }
 
-    fn fsync(&mut self) -> Result<(), WalError> {
+    /// The per-batch group-commit boundary: forces whatever the configured
+    /// [`SyncLevel`] promises.
+    fn sync_batch(&mut self) -> Result<(), WalError> {
+        self.file.flush()?;
+        match self.sync {
+            SyncLevel::PageCache => {}
+            SyncLevel::Barrier => barrier_fsync(self.file.get_ref())?,
+            SyncLevel::Data => self.file.get_ref().sync_data()?,
+            SyncLevel::All => self.file.get_ref().sync_all()?,
+        }
+        Ok(())
+    }
+
+    /// Forces data pages to storage unconditionally. Segment boundaries and
+    /// control barriers use this so their guarantees do not weaken with the
+    /// configured level.
+    fn force(&mut self) -> Result<(), WalError> {
         self.file.flush()?;
         self.file.get_ref().sync_data()?;
         Ok(())
     }
 
     fn checkpoint(&mut self, next_start_seq: u64) -> Result<(), WalError> {
-        self.fsync()?;
+        self.force()?;
         if self.size > SEGMENT_MAGIC.len() as u64 {
-            *self = Self::open_new(&self.dir, next_start_seq, self.max_size)?;
+            *self = Self::open_new(&self.dir, next_start_seq, self.max_size, self.sync)?;
         }
         Ok(())
     }
+}
+
+/// `F_BARRIERFSYNC`: everything written before the barrier reaches the
+/// device before anything written after it, without waiting for the device
+/// to drain its cache the way `F_FULLFSYNC` does.
+#[cfg(target_os = "macos")]
+fn barrier_fsync(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn barrier_fsync(file: &File) -> std::io::Result<()> {
+    file.sync_data()
 }
 
 fn next_sequence(seq: u64) -> Result<u64, WalError> {
@@ -767,6 +860,7 @@ fn run_flush_loop(
     segment_max_bytes: u64,
     flush_interval: Duration,
     max_batch: usize,
+    sync: SyncLevel,
     starting_seq: u64,
     rx: mpsc::Receiver<WriterMessage>,
     flush_count: Arc<AtomicU64>,
@@ -775,13 +869,16 @@ fn run_flush_loop(
     fsync_latency: Arc<FsyncLatencyHistogram>,
     fault_injector: WalFaultInjector,
 ) -> Result<(), WalError> {
-    let mut segment = SegmentWriter::open_new(dir, starting_seq, segment_max_bytes)?;
+    let mut segment = SegmentWriter::open_new(dir, starting_seq, segment_max_bytes, sync)?;
 
     loop {
         let first = match rx.recv_timeout(flush_interval) {
             Ok(message) => message,
             Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            // A clean shutdown forces everything regardless of the sync
+            // level, so a stopped process never owes its acknowledged tail
+            // to the page cache.
+            Err(RecvTimeoutError::Disconnected) => return segment.force(),
         };
 
         let first = match first {
@@ -827,7 +924,7 @@ fn run_flush_loop(
         }
         fault_injector.before_fsync()?;
         let fsync_started = Instant::now();
-        segment.fsync()?;
+        segment.sync_batch()?;
         fsync_latency.observe(fsync_started.elapsed());
         flush_count.fetch_add(1, Ordering::Relaxed);
         entries_written.fetch_add(batch.len() as u64, Ordering::Relaxed);
@@ -862,7 +959,7 @@ fn run_flush_loop(
         }
 
         if disconnected {
-            return Ok(());
+            return segment.force();
         }
     }
 }
@@ -887,11 +984,11 @@ fn handle_control(
         WriterMessage::Truncate { from_seq, ack } => {
             // Flush so the on-disk view (including any just-written entries
             // above the cut) is exactly what `truncate_entries_from` scans.
-            segment.fsync()?;
+            segment.force()?;
             truncate_entries_from(dir, from_seq)?;
             // The active file may have been cut or removed; open a fresh
             // segment starting at the truncation point.
-            *segment = SegmentWriter::open_new(dir, from_seq, segment_max_bytes)?;
+            *segment = SegmentWriter::open_new(dir, from_seq, segment_max_bytes, segment.sync)?;
             // The durable head regresses: entries at and above `from_seq`
             // are gone. Release-ordered like an ordinary flush publication.
             let durable = durable_sequence.load(Ordering::Acquire);
@@ -905,9 +1002,10 @@ fn handle_control(
             // Flush the active segment before it is unlinked, then drop every
             // segment: the installed snapshot (already durable) supersedes the
             // whole log. The next append starts a fresh segment after it.
-            segment.fsync()?;
+            segment.force()?;
             discard_all_segments(dir)?;
-            *segment = SegmentWriter::open_new(dir, next_start_seq, segment_max_bytes)?;
+            *segment =
+                SegmentWriter::open_new(dir, next_start_seq, segment_max_bytes, segment.sync)?;
             let _ = ack.send(());
         }
         WriterMessage::Append(_) => unreachable!("appends are batched by the caller"),

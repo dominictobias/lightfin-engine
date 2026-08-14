@@ -386,7 +386,7 @@ async fn retrying_a_command_replays_its_outcome_instead_of_matching_again() {
     let first = engine.submit_committed(taker).await.unwrap();
     let sequence_after_first = engine.applied_through();
 
-    // The identical retry a client would send after a timeout.
+    // The identical retry a venue would send after a timeout.
     let second = engine.submit_committed(taker).await.unwrap();
 
     assert_eq!(first, second);

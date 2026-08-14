@@ -16,8 +16,8 @@ use super::model::{AssetSummary, AssetTotals, Balance, FundingTotals, Reservatio
 ///
 /// A single instance calls these methods inline, inside the same critical
 /// section that already appended one durable record covering the whole
-/// transition. Dedupe belongs at the client boundary (`engine::CommandLog`),
-/// where one `(client, sequence)` check covers the entire command rather than
+/// transition. Dedupe belongs at the venue boundary (`engine::CommandLog`),
+/// where one `(venue, sequence)` check covers the entire command rather than
 /// each of its individual balance movements.
 ///
 /// The practical consequence is that every method below either succeeds or

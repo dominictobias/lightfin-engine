@@ -23,11 +23,12 @@
 //!
 //! - **proposed** - accepted by the WAL queue and applied to in-memory state
 //!   so the next command plans against it;
-//! - **durable** - fsynced by the local WAL writer;
+//! - **durable** - forced to storage by the local WAL writer, per the
+//!   configured [`SyncLevel`] (default: fsynced);
 //! - **committed** - safe to expose externally. Acknowledgements, feed
 //!   events, and point-in-time reads all gate on [`Engine::commit_sequence`],
 //!   never on applied or merely-durable state;
-//! - **published** - acknowledged to the client and emitted to the feeds, in
+//! - **published** - acknowledged to the venue and emitted to the feeds, in
 //!   WAL order.
 //!
 //! In the single-instance configuration a record is committed exactly when it
@@ -42,7 +43,7 @@
 //! Stops cost a dormant-order slab, trigger indexes, and a cascade planner in
 //! the coordinator; GTD costs a durable deadline heap and a distinct
 //! sequenced-expiry transition with its own replay rule. A venue that wants
-//! day orders can have its clients cancel at the close, and a venue that
+//! day orders can have its venues cancel at the close, and a venue that
 //! wants stops can trigger them from a gateway watching the trade feed.
 
 mod accounting;
@@ -61,12 +62,13 @@ use std::time::Duration;
 
 use ahash::AHashMap;
 use matching::{Fill, IncomingOrder, MatchError, OrderKind, OrderSide};
+pub use wal::SyncLevel;
 use wal::{DurabilityFuture, DurableWatermark, Wal, WalConfig};
 
 pub use accounting::{
-    AccountId, Amount, AssetId, AssetSummary, AssetTotals, Balance, ClientId, CommandId, CoreError,
+    AccountId, Amount, AssetId, AssetSummary, AssetTotals, Balance, CommandId, CoreError,
     FundingTotals, Ledger, LevelQuantity, MarketId, OrderId, Price, Quantity, Reservation,
-    ReservationId, SCALE,
+    ReservationId, SCALE, VenueId,
 };
 pub use config::{ConfigError, Market, VenueConfig, parse_scaled};
 pub use error::{EngineError, ReadError, Rejection};
@@ -81,7 +83,7 @@ use state::{Books, MarketMeta, quote_amount, reservation_amount, reservation_ass
 /// meaning of durable state changes in a way old logs must not be read under.
 const STATE_SCHEMA: &str = "lightfin.single-instance.state.v4";
 
-/// A client order-entry request.
+/// A venue order-entry request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Place(PlaceOrder),
@@ -134,7 +136,7 @@ pub struct Funding {
 /// A journaled command, with the commitment its acknowledgement owes.
 ///
 /// The engine's in-memory state is updated before the record commits, so
-/// that the next command plans against it. **A client must not be told the
+/// that the next command plans against it. **A venue must not be told the
 /// command succeeded until commitment resolves** - use [`Commit::confirm`] or
 /// [`Engine::submit_committed`] unless you are deliberately batching
 /// acknowledgements against [`Engine::commit_sequence`].
@@ -345,7 +347,7 @@ impl Commit {
 pub struct EngineConfig {
     pub dir: PathBuf,
     pub venue: VenueConfig,
-    /// How many recent commands to retain per client for retry dedupe.
+    /// How many recent commands to retain per venue for retry dedupe.
     pub command_window: usize,
     pub wal: WalTuning,
 }
@@ -356,6 +358,11 @@ pub struct WalTuning {
     pub flush_interval: Duration,
     pub max_batch: usize,
     pub queue_capacity: usize,
+    /// What each group-commit boundary forces to storage. The default,
+    /// [`SyncLevel::Data`], makes an acknowledged command power-loss
+    /// durable; weaker levels trade that for throughput no longer bounded
+    /// by `max_batch / fsync_latency`. See `docs/engine.md`.
+    pub sync: SyncLevel,
 }
 
 impl Default for WalTuning {
@@ -365,6 +372,7 @@ impl Default for WalTuning {
             flush_interval: Duration::from_micros(200),
             max_batch: 1024,
             queue_capacity: wal::DEFAULT_QUEUE_CAPACITY,
+            sync: SyncLevel::default(),
         }
     }
 }
@@ -479,6 +487,7 @@ impl Engine {
             flush_interval: config.wal.flush_interval,
             max_batch: config.wal.max_batch,
             queue_capacity: config.wal.queue_capacity,
+            sync: config.wal.sync,
         })?;
         // Single-instance, every durable entry is committed, so replay is
         // unbounded and a fresh directory writes its own binding.
@@ -828,8 +837,8 @@ impl Engine {
         self.state.applied_through
     }
 
-    pub fn next_sequence(&self, client: ClientId) -> u64 {
-        self.state.next_sequence(client)
+    pub fn next_sequence(&self, venue: VenueId) -> u64 {
+        self.state.next_sequence(venue)
     }
 
     pub fn health(&self) -> EngineHealth {
@@ -866,7 +875,7 @@ impl Engine {
     ///
     /// `now_millis` is the acceptance timestamp journalled with a trade; it is
     /// supplied rather than read from a clock so replay reproduces exactly
-    /// what a client was told.
+    /// what a venue was told.
     pub fn submit(&mut self, command: Command, now_millis: u64) -> Result<Commit, EngineError> {
         if let Some(sequence) = self.poisoned {
             return Err(EngineError::Poisoned { sequence });
@@ -931,7 +940,7 @@ impl Engine {
         };
 
         // State advances before the record commits so the next command plans
-        // against it; the caller owes the client a `confirm()` before acking.
+        // against it; the caller owes the venue a `confirm()` before acking.
         // If applying our own record fails, the log and this process disagree
         // about what the record means - refuse to serve rather than continue.
         if let Err(reason) = self

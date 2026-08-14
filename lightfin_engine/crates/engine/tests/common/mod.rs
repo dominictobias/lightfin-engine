@@ -7,8 +7,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use engine::{
-    AccountId, Amount, AssetId, ClientId, Command, CommandId, Engine, EngineConfig, Funding,
-    MarketId, OrderId, OrderType, PlaceOrder, SCALE, Side, TimeInForce, VenueConfig, WalTuning,
+    AccountId, Amount, AssetId, Command, CommandId, Engine, EngineConfig, Funding, MarketId,
+    OrderId, OrderType, PlaceOrder, SCALE, Side, TimeInForce, VenueConfig, VenueId, WalTuning,
 };
 
 pub const BTC: AssetId = AssetId(1);
@@ -46,6 +46,7 @@ pub fn config(dir: &Path) -> EngineConfig {
         flush_interval: Duration::from_millis(1),
         max_batch: 64,
         queue_capacity: wal::DEFAULT_QUEUE_CAPACITY,
+        sync: wal::SyncLevel::Data,
     };
     config
 }
@@ -69,12 +70,12 @@ pub fn amt(units: u64) -> Amount {
     Amount::from(units * SCALE)
 }
 
-pub fn cmd(client: u32, sequence: u64) -> CommandId {
-    CommandId::new(ClientId(client), sequence)
+pub fn cmd(venue: u32, sequence: u64) -> CommandId {
+    CommandId::new(VenueId(venue), sequence)
 }
 
-pub fn order(client: u32, sequence: u64) -> OrderId {
-    OrderId::new(ClientId(client), sequence)
+pub fn order(venue: u32, sequence: u64) -> OrderId {
+    OrderId::new(VenueId(venue), sequence)
 }
 
 pub fn deposit(

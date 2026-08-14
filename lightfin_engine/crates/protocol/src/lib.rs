@@ -2,12 +2,12 @@
 //!
 //! The protocol deliberately does less than a general messaging stack:
 //!
-//! - the venue assigns each gateway a stable `client_id`;
-//! - command sequences begin at one and increase monotonically per client;
+//! - the venue assigns each gateway a stable `venue_id`;
+//! - command sequences begin at one and increase monotonically per venue;
 //! - one complete message occupies one datagram and is never fragmented;
 //! - authentication, authorization, encryption, and public API concerns stay
 //!   in the venue gateway;
-//! - a client retransmits when Lightfin reports the next expected sequence;
+//! - a venue retransmits when Lightfin reports the next expected sequence;
 //! - a business outcome is not sent until its engine record is durable.
 //!
 //! Every field is little-endian and decoded directly from a caller-owned
@@ -53,7 +53,7 @@ const PROTOCOL_ERROR: u16 = 0x80ff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frame<T> {
-    pub client_id: u32,
+    pub venue_id: u32,
     pub sequence: u64,
     pub message: T,
 }
@@ -82,7 +82,7 @@ pub enum TimeInForce {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaceOrder {
-    /// The order id is `(frame.client_id, order_sequence)`.
+    /// The order id is `(frame.venue_id, order_sequence)`.
     pub order_sequence: u64,
     pub account_id: u64,
     pub market_id: u16,
@@ -98,7 +98,7 @@ pub struct PlaceOrder {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CancelOrder {
-    /// The order id is `(frame.client_id, order_sequence)`.
+    /// The order id is `(frame.venue_id, order_sequence)`.
     pub order_sequence: u64,
     pub account_id: u64,
 }
@@ -238,7 +238,7 @@ pub enum Response {
         expected_sequence: u64,
     },
     /// This node does not lead the consensus group, so it will not serve
-    /// order entry. The client should retry the same `(client_id, sequence)`
+    /// order entry. The venue should retry the same `(venue_id, sequence)`
     /// against `leader` if present (dedupe makes the retry safe), or poll the
     /// nodes' health to rediscover the leader. `term` is the sender's current
     /// consensus term.
@@ -258,9 +258,9 @@ pub enum MarketEvent {
     Trade {
         market_id: u16,
         aggressor_side: Side,
-        maker_client_id: u32,
+        maker_venue_id: u32,
         maker_order_sequence: u64,
-        taker_client_id: u32,
+        taker_venue_id: u32,
         taker_order_sequence: u64,
         price: u64,
         quantity: u64,
@@ -270,14 +270,14 @@ pub enum MarketEvent {
     OrderRested {
         market_id: u16,
         side: Side,
-        order_client_id: u32,
+        order_venue_id: u32,
         order_sequence: u64,
         price: u64,
         quantity: u64,
     },
     OrderCancelled {
         market_id: u16,
-        order_client_id: u32,
+        order_venue_id: u32,
         order_sequence: u64,
         cancelled_quantity: u64,
     },
@@ -317,7 +317,7 @@ pub enum FundingDirection {
 pub enum AccountEvent {
     Reserved {
         account_id: u64,
-        order_client_id: u32,
+        order_venue_id: u32,
         order_sequence: u64,
         reservation_id: u64,
         asset_id: u32,
@@ -325,7 +325,7 @@ pub enum AccountEvent {
     },
     Released {
         account_id: u64,
-        order_client_id: u32,
+        order_venue_id: u32,
         order_sequence: u64,
         reservation_id: u64,
         asset_id: u32,
@@ -333,9 +333,9 @@ pub enum AccountEvent {
     },
     Fill {
         account_id: u64,
-        order_client_id: u32,
+        order_venue_id: u32,
         order_sequence: u64,
-        counterparty_client_id: u32,
+        counterparty_venue_id: u32,
         counterparty_order_sequence: u64,
         market_id: u16,
         side: Side,
@@ -466,7 +466,7 @@ pub fn encode_request(frame: &Frame<Request>, output: &mut [u8]) -> Result<usize
     };
     let total = HEADER_LEN + payload_len;
     let bytes = output.get_mut(..total).ok_or(CodecError::BufferTooSmall)?;
-    encode_header(bytes, kind, payload_len, frame.client_id, frame.sequence);
+    encode_header(bytes, kind, payload_len, frame.venue_id, frame.sequence);
     let mut writer = Writer::new(&mut bytes[HEADER_LEN..]);
     match frame.message {
         Request::Place(order) => {
@@ -553,7 +553,7 @@ pub fn decode_request(input: &[u8]) -> Result<Frame<Request>, CodecError> {
         kind => return Err(CodecError::UnsupportedMessage(kind)),
     };
     Ok(Frame {
-        client_id: header.client_id,
+        venue_id: header.venue_id,
         sequence: header.sequence,
         message,
     })
@@ -578,7 +578,7 @@ pub fn encode_response(frame: &Frame<Response>, output: &mut [u8]) -> Result<usi
     };
     let total = HEADER_LEN + payload_len;
     let bytes = output.get_mut(..total).ok_or(CodecError::BufferTooSmall)?;
-    encode_header(bytes, kind, payload_len, frame.client_id, frame.sequence);
+    encode_header(bytes, kind, payload_len, frame.venue_id, frame.sequence);
     let mut writer = Writer::new(&mut bytes[HEADER_LEN..]);
     match frame.message {
         Response::Committed {
@@ -690,7 +690,7 @@ pub fn decode_response(input: &[u8]) -> Result<Frame<Response>, CodecError> {
         kind => return Err(CodecError::UnsupportedMessage(kind)),
     };
     Ok(Frame {
-        client_id: header.client_id,
+        venue_id: header.venue_id,
         sequence: header.sequence,
         message,
     })
@@ -705,7 +705,7 @@ pub fn encode_event(frame: &EventFrame, output: &mut [u8]) -> Result<usize, Code
     let payload_len = 28 + event_len;
     let total = HEADER_LEN + payload_len;
     let bytes = output.get_mut(..total).ok_or(CodecError::BufferTooSmall)?;
-    // Event streams do not have a command client/sequence. Those header
+    // Event streams do not have a command venue/sequence. Those header
     // fields stay zero; the payload begins with the feed coordinates.
     encode_header(bytes, kind, payload_len, 0, 0);
     let mut writer = Writer::new(&mut bytes[HEADER_LEN..]);
@@ -717,9 +717,9 @@ pub fn encode_event(frame: &EventFrame, output: &mut [u8]) -> Result<usize, Code
         MarketEvent::Trade {
             market_id,
             aggressor_side,
-            maker_client_id,
+            maker_venue_id,
             maker_order_sequence,
-            taker_client_id,
+            taker_venue_id,
             taker_order_sequence,
             price,
             quantity,
@@ -729,9 +729,9 @@ pub fn encode_event(frame: &EventFrame, output: &mut [u8]) -> Result<usize, Code
             writer.u16(market_id);
             writer.u8(aggressor_side as u8);
             writer.u8(0);
-            writer.u32(maker_client_id);
+            writer.u32(maker_venue_id);
             writer.u64(maker_order_sequence);
-            writer.u32(taker_client_id);
+            writer.u32(taker_venue_id);
             writer.u64(taker_order_sequence);
             writer.u64(price);
             writer.u64(quantity);
@@ -741,7 +741,7 @@ pub fn encode_event(frame: &EventFrame, output: &mut [u8]) -> Result<usize, Code
         MarketEvent::OrderRested {
             market_id,
             side,
-            order_client_id,
+            order_venue_id,
             order_sequence,
             price,
             quantity,
@@ -749,20 +749,20 @@ pub fn encode_event(frame: &EventFrame, output: &mut [u8]) -> Result<usize, Code
             writer.u16(market_id);
             writer.u8(side as u8);
             writer.u8(0);
-            writer.u32(order_client_id);
+            writer.u32(order_venue_id);
             writer.u64(order_sequence);
             writer.u64(price);
             writer.u64(quantity);
         }
         MarketEvent::OrderCancelled {
             market_id,
-            order_client_id,
+            order_venue_id,
             order_sequence,
             cancelled_quantity,
         } => {
             writer.u16(market_id);
             writer.u16(0);
-            writer.u32(order_client_id);
+            writer.u32(order_venue_id);
             writer.u64(order_sequence);
             writer.u64(cancelled_quantity);
         }
@@ -772,7 +772,7 @@ pub fn encode_event(frame: &EventFrame, output: &mut [u8]) -> Result<usize, Code
 
 pub fn decode_event(input: &[u8]) -> Result<EventFrame, CodecError> {
     let header = decode_header(input)?;
-    if header.client_id != 0 || header.sequence != 0 || header.payload_len < 28 {
+    if header.venue_id != 0 || header.sequence != 0 || header.payload_len < 28 {
         return Err(CodecError::InvalidField);
     }
     let mut reader = Reader::new(&input[HEADER_LEN..]);
@@ -790,9 +790,9 @@ pub fn decode_event(input: &[u8]) -> Result<EventFrame, CodecError> {
             MarketEvent::Trade {
                 market_id,
                 aggressor_side,
-                maker_client_id: reader.u32()?,
+                maker_venue_id: reader.u32()?,
                 maker_order_sequence: reader.u64()?,
-                taker_client_id: reader.u32()?,
+                taker_venue_id: reader.u32()?,
                 taker_order_sequence: reader.u64()?,
                 price: reader.u64()?,
                 quantity: reader.u64()?,
@@ -809,7 +809,7 @@ pub fn decode_event(input: &[u8]) -> Result<EventFrame, CodecError> {
             MarketEvent::OrderRested {
                 market_id,
                 side,
-                order_client_id: reader.u32()?,
+                order_venue_id: reader.u32()?,
                 order_sequence: reader.u64()?,
                 price: reader.u64()?,
                 quantity: reader.u64()?,
@@ -822,7 +822,7 @@ pub fn decode_event(input: &[u8]) -> Result<EventFrame, CodecError> {
             }
             MarketEvent::OrderCancelled {
                 market_id,
-                order_client_id: reader.u32()?,
+                order_venue_id: reader.u32()?,
                 order_sequence: reader.u64()?,
                 cancelled_quantity: reader.u64()?,
             }
@@ -864,7 +864,7 @@ pub fn encode_private_event(
     match frame.event {
         AccountEvent::Reserved {
             account_id,
-            order_client_id,
+            order_venue_id,
             order_sequence,
             reservation_id,
             asset_id,
@@ -872,14 +872,14 @@ pub fn encode_private_event(
         }
         | AccountEvent::Released {
             account_id,
-            order_client_id,
+            order_venue_id,
             order_sequence,
             reservation_id,
             asset_id,
             amount,
         } => {
             writer.u64(account_id);
-            writer.u32(order_client_id);
+            writer.u32(order_venue_id);
             writer.u64(order_sequence);
             writer.u64(reservation_id);
             writer.u32(asset_id);
@@ -887,9 +887,9 @@ pub fn encode_private_event(
         }
         AccountEvent::Fill {
             account_id,
-            order_client_id,
+            order_venue_id,
             order_sequence,
-            counterparty_client_id,
+            counterparty_venue_id,
             counterparty_order_sequence,
             market_id,
             side,
@@ -903,9 +903,9 @@ pub fn encode_private_event(
             executed_at_millis,
         } => {
             writer.u64(account_id);
-            writer.u32(order_client_id);
+            writer.u32(order_venue_id);
             writer.u64(order_sequence);
-            writer.u32(counterparty_client_id);
+            writer.u32(counterparty_venue_id);
             writer.u64(counterparty_order_sequence);
             writer.u16(market_id);
             writer.u8(side as u8);
@@ -936,7 +936,7 @@ pub fn encode_private_event(
 
 pub fn decode_private_event(input: &[u8]) -> Result<PrivateEventFrame, CodecError> {
     let header = decode_header(input)?;
-    if header.client_id != 0 || header.sequence != 0 || header.payload_len < 32 {
+    if header.venue_id != 0 || header.sequence != 0 || header.payload_len < 32 {
         return Err(CodecError::InvalidField);
     }
     let mut reader = Reader::new(&input[HEADER_LEN..]);
@@ -951,7 +951,7 @@ pub fn decode_private_event(input: &[u8]) -> Result<PrivateEventFrame, CodecErro
     let event = match header.kind {
         ACCOUNT_RESERVED_EVENT | ACCOUNT_RELEASED_EVENT if header.payload_len == 80 => {
             let account_id = reader.u64()?;
-            let order_client_id = reader.u32()?;
+            let order_venue_id = reader.u32()?;
             let order_sequence = reader.u64()?;
             let reservation_id = reader.u64()?;
             let asset_id = reader.u32()?;
@@ -959,7 +959,7 @@ pub fn decode_private_event(input: &[u8]) -> Result<PrivateEventFrame, CodecErro
             if header.kind == ACCOUNT_RESERVED_EVENT {
                 AccountEvent::Reserved {
                     account_id,
-                    order_client_id,
+                    order_venue_id,
                     order_sequence,
                     reservation_id,
                     asset_id,
@@ -968,7 +968,7 @@ pub fn decode_private_event(input: &[u8]) -> Result<PrivateEventFrame, CodecErro
             } else {
                 AccountEvent::Released {
                     account_id,
-                    order_client_id,
+                    order_venue_id,
                     order_sequence,
                     reservation_id,
                     asset_id,
@@ -978,9 +978,9 @@ pub fn decode_private_event(input: &[u8]) -> Result<PrivateEventFrame, CodecErro
         }
         ACCOUNT_FILL_EVENT if header.payload_len == 132 => AccountEvent::Fill {
             account_id: reader.u64()?,
-            order_client_id: reader.u32()?,
+            order_venue_id: reader.u32()?,
             order_sequence: reader.u64()?,
-            counterparty_client_id: reader.u32()?,
+            counterparty_venue_id: reader.u32()?,
             counterparty_order_sequence: reader.u64()?,
             market_id: reader.u16()?,
             side: Side::try_from(reader.u8()?)?,
@@ -1096,17 +1096,17 @@ fn decode_outcome(reader: &mut Reader<'_>) -> Result<Outcome, CodecError> {
 struct Header {
     kind: u16,
     payload_len: usize,
-    client_id: u32,
+    venue_id: u32,
     sequence: u64,
 }
 
-fn encode_header(output: &mut [u8], kind: u16, payload_len: usize, client_id: u32, sequence: u64) {
+fn encode_header(output: &mut [u8], kind: u16, payload_len: usize, venue_id: u32, sequence: u64) {
     output[..4].copy_from_slice(&MAGIC);
     output[4..6].copy_from_slice(&VERSION.to_le_bytes());
     output[6..8].copy_from_slice(&kind.to_le_bytes());
     output[8..10].copy_from_slice(&(payload_len as u16).to_le_bytes());
     output[10..12].fill(0);
-    output[12..16].copy_from_slice(&client_id.to_le_bytes());
+    output[12..16].copy_from_slice(&venue_id.to_le_bytes());
     output[16..24].copy_from_slice(&sequence.to_le_bytes());
 }
 
@@ -1130,7 +1130,7 @@ fn decode_header(input: &[u8]) -> Result<Header, CodecError> {
     Ok(Header {
         kind: u16::from_le_bytes([bytes[6], bytes[7]]),
         payload_len,
-        client_id: u32::from_le_bytes(bytes[12..16].try_into().expect("fixed header")),
+        venue_id: u32::from_le_bytes(bytes[12..16].try_into().expect("fixed header")),
         sequence: u64::from_le_bytes(bytes[16..24].try_into().expect("fixed header")),
     })
 }
@@ -1313,7 +1313,7 @@ mod tests {
 
     fn round_trip_request(request: Request) {
         let frame = Frame {
-            client_id: 17,
+            venue_id: 17,
             sequence: 42,
             message: request,
         };
@@ -1325,7 +1325,7 @@ mod tests {
 
     fn round_trip_response(response: Response) {
         let frame = Frame {
-            client_id: 17,
+            venue_id: 17,
             sequence: 42,
             message: response,
         };
@@ -1464,7 +1464,7 @@ mod tests {
     fn every_private_event_round_trips_under_one_mtu() {
         round_trip_private_event(AccountEvent::Reserved {
             account_id: 1,
-            order_client_id: 2,
+            order_venue_id: 2,
             order_sequence: 3,
             reservation_id: 4,
             asset_id: 5,
@@ -1472,7 +1472,7 @@ mod tests {
         });
         round_trip_private_event(AccountEvent::Released {
             account_id: 1,
-            order_client_id: 2,
+            order_venue_id: 2,
             order_sequence: 3,
             reservation_id: 4,
             asset_id: 5,
@@ -1484,9 +1484,9 @@ mod tests {
         ] {
             round_trip_private_event(AccountEvent::Fill {
                 account_id: 1,
-                order_client_id: 2,
+                order_venue_id: 2,
                 order_sequence: 3,
-                counterparty_client_id: 4,
+                counterparty_venue_id: 4,
                 counterparty_order_sequence: 5,
                 market_id: 6,
                 side,
@@ -1537,7 +1537,7 @@ mod tests {
     #[test]
     fn malformed_frames_fail_closed() {
         let frame = Frame {
-            client_id: 1,
+            venue_id: 1,
             sequence: 1,
             message: Request::Health,
         };
@@ -1570,9 +1570,9 @@ mod tests {
             MarketEvent::Trade {
                 market_id: 1,
                 aggressor_side: Side::Buy,
-                maker_client_id: 2,
+                maker_venue_id: 2,
                 maker_order_sequence: 3,
-                taker_client_id: 4,
+                taker_venue_id: 4,
                 taker_order_sequence: 5,
                 price: 6,
                 quantity: 7,
@@ -1582,14 +1582,14 @@ mod tests {
             MarketEvent::OrderRested {
                 market_id: 1,
                 side: Side::Sell,
-                order_client_id: 2,
+                order_venue_id: 2,
                 order_sequence: 3,
                 price: 4,
                 quantity: 5,
             },
             MarketEvent::OrderCancelled {
                 market_id: 1,
-                order_client_id: 2,
+                order_venue_id: 2,
                 order_sequence: 3,
                 cancelled_quantity: 4,
             },
@@ -1612,7 +1612,7 @@ mod tests {
     #[test]
     fn place_is_exactly_one_cache_line() {
         let frame = Frame {
-            client_id: 1,
+            venue_id: 1,
             sequence: 1,
             message: Request::Place(PlaceOrder {
                 order_sequence: 1,

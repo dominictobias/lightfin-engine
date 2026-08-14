@@ -7,7 +7,7 @@
 //! record, enqueue it, and apply the transition to books and balances.
 //!
 //! `submit` deliberately does not await durability here - that is the
-//! caller's job before acking a client, and it happens off this thread. What
+//! caller's job before acking a venue, and it happens off this thread. What
 //! this measures is therefore sustained ingest: the writer thread's own work
 //! plus whatever backpressure the group-commit flusher applies when the disk
 //! cannot drain as fast as the engine can plan. On a machine whose `fsync` is
@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use engine::{
-    AccountId, AssetId, ClientId, Command, CommandId, Engine, EngineConfig, Funding, MarketId,
-    OrderId, OrderType, PlaceOrder, SCALE, Side, TimeInForce, VenueConfig, WalTuning,
+    AccountId, AssetId, Command, CommandId, Engine, EngineConfig, Funding, MarketId, OrderId,
+    OrderType, PlaceOrder, SCALE, Side, TimeInForce, VenueConfig, VenueId, WalTuning,
 };
 
 const BTC: AssetId = AssetId(1);
@@ -53,6 +53,7 @@ fn engine(dir: &std::path::Path) -> Engine {
         flush_interval: Duration::from_micros(200),
         max_batch: 4096,
         queue_capacity: 1 << 16,
+        sync: wal::SyncLevel::Data,
     };
     Engine::open(config).unwrap()
 }
@@ -68,7 +69,7 @@ fn fund(engine: &mut Engine) {
         engine
             .submit(
                 Command::Deposit(Funding {
-                    cmd_id: CommandId::new(ClientId(0), sequence as u64 + 1),
+                    cmd_id: CommandId::new(VenueId(0), sequence as u64 + 1),
                     account,
                     asset,
                     amount: amount.into(),
@@ -96,10 +97,10 @@ fn submit(engine: &mut Engine, command: Command) {
     }
 }
 
-fn place(client: u32, sequence: u64, account: AccountId, side: Side, price: u64) -> Command {
+fn place(venue: u32, sequence: u64, account: AccountId, side: Side, price: u64) -> Command {
     Command::Place(PlaceOrder {
-        cmd_id: CommandId::new(ClientId(client), sequence),
-        order_id: OrderId::new(ClientId(client), sequence),
+        cmd_id: CommandId::new(VenueId(venue), sequence),
+        order_id: OrderId::new(VenueId(venue), sequence),
         account,
         market_id: MARKET,
         side,

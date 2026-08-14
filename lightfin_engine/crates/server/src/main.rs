@@ -11,7 +11,7 @@
 //! The command plane is request/response and only acknowledges a command once
 //! its engine record is committed. The two feeds carry the committed effects
 //! of those records in WAL order. A venue gateway consumes all three; see
-//! `venue_go_example` for a worked client.
+//! `venue_go_example` for a worked example.
 //!
 //! # Replicated mode
 //!
@@ -90,6 +90,15 @@ struct Args {
     #[arg(long, default_value = "100")]
     idle_micros: u64,
 
+    /// What each WAL group-commit boundary forces to storage (Aeron-style
+    /// sync level): `page-cache` (0) acknowledges from the OS page cache,
+    /// `barrier` orders writes to the device without forcing its cache
+    /// (macOS), `data` (1) forces data pages, `all` (2) forces data and
+    /// metadata. Levels below `data` can lose acknowledged commands on
+    /// power loss; see docs/engine.md.
+    #[arg(long, default_value = "data", value_parser = parse_sync_level)]
+    sync_level: wal::SyncLevel,
+
     /// This node's consensus id. Enables replicated mode together with
     /// `--repl-bind` and `--peer`.
     #[arg(long, requires = "repl_bind")]
@@ -101,7 +110,7 @@ struct Args {
 
     /// A consensus peer as `id=replication_addr@command_addr`. The command
     /// address is where that peer serves order entry when it leads, sent to
-    /// clients in `NotLeader` redirects. Repeat once per peer.
+    /// venues in `NotLeader` redirects. Repeat once per peer.
     #[arg(long = "peer", value_parser = parse_peer, requires = "node_id")]
     peers: Vec<PeerSpec>,
 
@@ -119,6 +128,18 @@ struct PeerSpec {
     id: u64,
     replication: SocketAddr,
     command: SocketAddr,
+}
+
+fn parse_sync_level(value: &str) -> Result<wal::SyncLevel, String> {
+    match value {
+        "page-cache" | "0" => Ok(wal::SyncLevel::PageCache),
+        "barrier" => Ok(wal::SyncLevel::Barrier),
+        "data" | "1" => Ok(wal::SyncLevel::Data),
+        "all" | "2" => Ok(wal::SyncLevel::All),
+        other => Err(format!(
+            "unknown sync level {other:?}; expected page-cache, barrier, data, or all"
+        )),
+    }
 }
 
 fn parse_peer(value: &str) -> Result<PeerSpec, String> {
@@ -170,11 +191,20 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()
         .context("building runtime")?;
+    if args.sync_level != wal::SyncLevel::Data && args.sync_level != wal::SyncLevel::All {
+        tracing::warn!(
+            sync_level = ?args.sync_level,
+            "WAL sync level below `data`: acknowledged commands can be lost on OS crash or \
+             power failure (process crashes remain safe)",
+        );
+    }
+
     if args.node_id.is_some() {
         runtime.block_on(run_replicated(venue, &args))
     } else {
-        let engine =
-            Engine::open(EngineConfig::new(&args.data_dir, venue)).context("opening engine")?;
+        let mut engine_config = EngineConfig::new(&args.data_dir, venue);
+        engine_config.wal.sync = args.sync_level;
+        let engine = Engine::open(engine_config).context("opening engine")?;
         let server = build_server(engine, &args)?;
         runtime.block_on(run_local(server, &args))
     }
@@ -242,7 +272,8 @@ async fn run_local(mut server: UdpServer, args: &Args) -> anyhow::Result<()> {
 async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
     let node_id = args.node_id.expect("checked by caller");
     let repl_bind = args.repl_bind.expect("clap enforces repl_bind");
-    let engine_config = EngineConfig::new(&args.data_dir, venue);
+    let mut engine_config = EngineConfig::new(&args.data_dir, venue);
+    engine_config.wal.sync = args.sync_level;
 
     let consensus_peers: Vec<Peer> = args
         .peers
@@ -255,8 +286,11 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
 
     // Node id -> command-plane address, for turning the raft leader id into a
     // `NotLeader` redirect target. Includes this node's own bind address.
-    let mut leader_addresses: HashMap<u64, SocketAddr> =
-        args.peers.iter().map(|peer| (peer.id, peer.command)).collect();
+    let mut leader_addresses: HashMap<u64, SocketAddr> = args
+        .peers
+        .iter()
+        .map(|peer| (peer.id, peer.command))
+        .collect();
     leader_addresses.insert(node_id, args.bind);
 
     let mut voters: Vec<u64> = consensus_peers.iter().map(|peer| peer.id).collect();
@@ -269,6 +303,7 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
             flush_interval: engine_config.wal.flush_interval,
             max_batch: engine_config.wal.max_batch,
             queue_capacity: engine_config.wal.queue_capacity,
+            sync: engine_config.wal.sync,
         },
         voters,
     )
@@ -305,8 +340,14 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
     // redirection replaces the drop in a later step). We start as a follower
     // rebuilt from the committed prefix and let the loop promote us if and
     // when we win leadership.
-    let follower =
-        open_follower_engine(&driver, &storage, &engine_config, &proposal_tx, &committed, &failed)?;
+    let follower = open_follower_engine(
+        &driver,
+        &storage,
+        &engine_config,
+        &proposal_tx,
+        &committed,
+        &failed,
+    )?;
     let mut server = build_server(follower, args)?;
     server.set_leader(false);
     // Committed reads must be confirmed by a consensus ReadIndex before they

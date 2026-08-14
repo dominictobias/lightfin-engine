@@ -7,7 +7,7 @@ single-instance engine.
 
 One command produces exactly one durable record. The engine:
 
-1. **Deduplicates.** A `(client, sequence)` command id already in the retained
+1. **Deduplicates.** A `(venue, sequence)` command id already in the retained
    window replays its recorded outcome without matching again.
 2. **Validates and plans.** Tick/lot/collar/minimum checks, then a hold sized
    at the order's worst-case cost, then `OrderBook::preview_fills` - which
@@ -18,7 +18,9 @@ One command produces exactly one durable record. The engine:
    disposition.
 4. **Applies.** `EngineState::apply` mutates books, balances, and the command
    log together.
-5. **Acknowledges** - only after the record is fsynced.
+5. **Acknowledges** - only after the record is durable per the configured
+   [sync level](#sync-levels-what-the-durability-boundary-forces); by
+   default, fsynced.
 
 Steps 2 and 4 are separate on purpose. Planning is pure; applying is the only
 mutation. Recovery skips step 1-3 and calls step 4 with the decoded record.
@@ -54,6 +56,52 @@ If the append itself fails (a full queue), state is untouched and the command
 can be retried verbatim. If *applying* fails, the engine poisons itself: the
 log and the process disagree, and a restart recovering from the log is the
 only safe path.
+
+## Sync levels: what the durability boundary forces
+
+Group commit already keeps `fsync` off the hot path, but it cannot make the
+fsync free: sustained committed throughput is bounded by
+`max_batch / fsync_latency`, because each flush batch completes only when its
+one force-to-storage returns. On a dev Mac, where Rust's
+`sync_data`/`sync_all` issue `F_FULLFSYNC` (~5.5 ms), that is
+`4096 / 5.5 ms ≈ 745K TPS` - the disk, not the engine, is the ceiling.
+
+`WalTuning::sync` (server flag `--sync-level`) selects what that boundary
+forces, modeled on Aeron Archive's `sync.level`:
+
+| Level | Aeron | Boundary forces | Process crash | OS crash / power loss | Boundary cost (dev Mac, measured) |
+|---|---|---|---|---|---|
+| `page-cache` | 0 | Nothing; the batch reaches the OS page cache and the kernel flushes on its own schedule | No loss | Loses the un-flushed acknowledged tail (bounded by the active segment and kernel writeback, typically ≤ 30 s) | ~0 |
+| `barrier` (macOS) | - | Write *ordering* to the device (`F_BARRIERFSYNC`), not the device cache | No loss | Can lose the device cache's tail, but never reorders it: recovery always sees a clean prefix | ~410 µs |
+| `data` (default) | 1 | Dirty data pages (`fdatasync`; `F_FULLFSYNC` on macOS) | No loss | No loss | ~5.5 ms |
+| `all` | 2 | Data + file metadata (`fsync`) | No loss | No loss | ~5.5 ms |
+
+Two properties hold at every level:
+
+- **Loss is always a clean suffix.** Batches are written and acknowledged in
+  sequence order and recovery repairs a torn tail, so a crash at a weak level
+  rolls the log back to a consistent earlier state - acknowledged commands
+  can vanish, but state can never tear or reorder.
+- **Structural boundaries stay forced.** Segment rotation (closed segments
+  are what compaction deletes), checkpoints, truncation, snapshot install,
+  consensus hard state, and clean shutdown always force to storage,
+  regardless of the level. The level only weakens the per-batch
+  acknowledgement.
+
+Measured on the same dev Mac (committed-throughput bench, pipelined
+rest/fill workload): `data` sustains ~814K committed/s, while `barrier` and
+`page-cache` sustain ~2.2-2.4M committed/s - the single-writer ingest
+ceiling. The boundary is the entire gap between ingest and committed
+throughput on this hardware.
+
+The trade-off is exactly the acknowledgement's meaning. At `data` and above,
+an acked command survives power loss. At `page-cache`, an ack means "the OS
+has it": any process crash is still safe (the page cache is kernel-owned),
+but a kernel panic or power cut forgets the tail - acceptable for a venue
+only when something else carries the guarantee, such as a replication quorum
+(see `replication.md`) or a tolerance for replaying recent input. `barrier`
+is the macOS-specific middle ground, useful for development machines where
+`F_FULLFSYNC` dominates every benchmark.
 
 ## Settlement
 
@@ -134,13 +182,13 @@ field is an incompatible state change requiring a drain and reseed:
 
 ## Bounded identity retention
 
-Dedupe retains the last `command_window` commands per client. A retry inside
+Dedupe retains the last `command_window` commands per venue. A retry inside
 the window replays its outcome; a retry at or below the evicted floor returns
 `CommandExpired` rather than being re-run, because re-running it could
 double-apply.
 
-The engine has exactly one place a duplicate can enter: the client boundary.
-One `(client, sequence)` lookup therefore covers the complete command and all
+The engine has exactly one place a duplicate can enter: the venue boundary.
+One `(venue, sequence)` lookup therefore covers the complete command and all
 of its balance effects.
 
 ## Invariants worth asserting

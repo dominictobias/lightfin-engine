@@ -4,19 +4,19 @@ Lightfin receives already-authorized commands from a venue gateway. This is
 not a public API: authentication, entitlement checks, rate limits, REST,
 WebSocket, and FIX are the venue's responsibility.
 
-## Client contract
+## Venue contract
 
-- The venue assigns every gateway session a stable non-zero `client_id`.
-- A client persists its next command sequence and never reuses a
-  `(client_id, sequence)` for different command bytes.
+- The venue assigns every gateway session a stable non-zero `venue_id`.
+- A venue persists its next command sequence and never reuses a
+  `(venue_id, sequence)` for different command bytes.
 - Sequences start at one and increase by exactly one.
 - A complete message must fit in one datagram. Fragmentation is forbidden.
-- A client may pipeline commands. Lightfin does not buffer or reorder a gap:
+- A venue may pipeline commands. Lightfin does not buffer or reorder a gap:
   commands after a gap receive `NotApplied { expected_sequence }` and the
-  client retransmits from that sequence.
-- A client retains every unacknowledged command until it receives a durable
+  venue retransmits from that sequence.
+- A venue retains every unacknowledged command until it receives a durable
   `Committed` response.
-- A timeout is not evidence of failure. The client retransmits the identical
+- A timeout is not evidence of failure. The venue retransmits the identical
   command; Lightfin's durable command identity makes this idempotent.
 - Health and balance requests are unsequenced and do not participate in
   command ordering.
@@ -35,7 +35,7 @@ Every integer is little-endian. The 24-byte common header is:
 | 6 | 2 | Message kind |
 | 8 | 2 | Payload length |
 | 10 | 2 | Flags; must be zero in version 1 |
-| 12 | 4 | Client id |
+| 12 | 4 | Venue id |
 | 16 | 8 | Command sequence |
 
 Unknown versions, kinds, flags, enum values, non-zero reserved fields, and
@@ -43,7 +43,7 @@ incorrect lengths fail closed. Commands, responses, and public events remain
 below 128 bytes; the largest private event is below 192 bytes. Both are well
 below a normal Ethernet MTU.
 
-Order identifiers are `(client_id, order_sequence)`. Keeping the client id in
+Order identifiers are `(venue_id, order_sequence)`. Keeping the venue id in
 the common header makes the common place-order frame exactly 64 bytes.
 Lightfin stamps the acceptance time at ingress rather than trusting a remote
 clock or spending eight bytes on it in every place command.
@@ -134,7 +134,7 @@ ordering. Any acknowledgements or events made durable by that call remain
 queued until the next `poll`.
 
 The pending-response arena is allocated at startup and bounded. When it is
-full, new commands are not applied and receive `EngineUnavailable`; clients
+full, new commands are not applied and receive `EngineUnavailable`; venues
 retry them unchanged. A UDP send failure may drop an acknowledgement because
 the identical retry recovers the durable outcome.
 

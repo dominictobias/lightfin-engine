@@ -99,7 +99,7 @@ pub struct PlacedRecord {
     pub taker_release: Option<Amount>,
     pub disposition: Disposition,
     /// Wall-clock at acceptance, journalled so replay reproduces the exact
-    /// execution timestamps a client was told - never re-read from the clock.
+    /// execution timestamps a venue was told - never re-read from the clock.
     pub executed_at_millis: u64,
 }
 
@@ -140,7 +140,7 @@ pub enum Record {
     Cancelled(CancelledRecord),
     Deposited(FundingRecord),
     Withdrawn(FundingRecord),
-    /// A command that was refused. Journalled so a client's retry replays the
+    /// A command that was refused. Journalled so a venue's retry replays the
     /// same answer instead of being matched a second time.
     Rejected {
         cmd_id: CommandId,

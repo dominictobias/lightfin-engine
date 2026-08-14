@@ -10,7 +10,7 @@ use lightfin_protocol::{
 
 fn place() -> Frame<Request> {
     Frame {
-        client_id: 7,
+        venue_id: 7,
         sequence: 42,
         message: Request::Place(PlaceOrder {
             order_sequence: 99,

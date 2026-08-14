@@ -89,7 +89,7 @@ pub enum EngineError {
     Poisoned { sequence: u64 },
 
     #[error(
-        "command {0} is older than this client's retained command window; its outcome can no \
+        "command {0} is older than this venue's retained command window; its outcome can no \
          longer be replayed"
     )]
     CommandExpired(CommandId),

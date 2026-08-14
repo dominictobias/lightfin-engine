@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use consensus::{DriverConfig, Peer, ReplicaDriver, WalStorage};
 use engine::{
-    AccountId, Amount, AssetId, ClientId, Command, CommandId, Commit, Engine, EngineConfig,
-    Funding, MarketId, OrderId, OrderType, PlaceOrder, Proposal, ReplicatedLog, SCALE, Side,
-    TimeInForce, VenueConfig, WalTuning,
+    AccountId, Amount, AssetId, Command, CommandId, Commit, Engine, EngineConfig, Funding,
+    MarketId, OrderId, OrderType, PlaceOrder, Proposal, ReplicatedLog, SCALE, Side, TimeInForce,
+    VenueConfig, VenueId, WalTuning,
 };
 
 const BTC: AssetId = AssetId(1);
@@ -63,6 +63,7 @@ fn engine_config(dir: &Path) -> EngineConfig {
         flush_interval: Duration::from_millis(1),
         max_batch: 64,
         queue_capacity: wal::DEFAULT_QUEUE_CAPACITY,
+        sync: wal::SyncLevel::Data,
     };
     config
 }
@@ -75,6 +76,7 @@ fn wal_config(dir: &Path) -> wal::WalConfig {
         flush_interval: tuning.flush_interval,
         max_batch: tuning.max_batch,
         queue_capacity: tuning.queue_capacity,
+        sync: tuning.sync,
     }
 }
 
@@ -90,8 +92,8 @@ fn amt(units: u64) -> Amount {
     Amount::from(units * SCALE)
 }
 
-fn cmd(client: u32, sequence: u64) -> CommandId {
-    CommandId::new(ClientId(client), sequence)
+fn cmd(venue: u32, sequence: u64) -> CommandId {
+    CommandId::new(VenueId(venue), sequence)
 }
 
 fn deposit(cmd_id: CommandId, account: AccountId, asset: AssetId, amount: u64) -> Command {
@@ -113,7 +115,7 @@ fn limit(
 ) -> Command {
     Command::Place(PlaceOrder {
         cmd_id,
-        order_id: OrderId::new(ClientId(cmd_id.client.0), order_sequence),
+        order_id: OrderId::new(VenueId(cmd_id.venue.0), order_sequence),
         account,
         market_id: MARKET,
         side,
@@ -287,7 +289,8 @@ impl Node {
                 engine.apply_committed(entry.index, &entry.payload).unwrap();
             }
         }
-        self.confirmed_reads.extend(self.driver.take_confirmed_reads());
+        self.confirmed_reads
+            .extend(self.driver.take_confirmed_reads());
     }
 
     async fn stop(self) -> PathBuf {
@@ -393,7 +396,10 @@ async fn boot_cluster(root: &Path, addresses: &[(u64, SocketAddr)]) -> Cluster {
     }
     let mut cluster = Cluster { nodes };
     let leader = cluster.drive_until_leader().await;
-    assert_eq!(leader, 1, "the bootstrap node should win the first election");
+    assert_eq!(
+        leader, 1,
+        "the bootstrap node should win the first election"
+    );
     cluster.node_mut(2).open_follower_engine();
     cluster.node_mut(3).open_follower_engine();
     cluster
@@ -732,13 +738,24 @@ async fn automatic_failover_preserves_committed_state_and_dedupe() {
     assert_eq!(cluster.node(leader).driver.last_index(), head_before);
     duplicate.confirm().await.unwrap();
 
-    assert_converged(cluster.node(leader).engine(), cluster.node(follower).engine());
+    assert_converged(
+        cluster.node(leader).engine(),
+        cluster.node(follower).engine(),
+    );
     assert_eq!(
-        cluster.node(follower).engine().balance(BUYER, BTC).available,
+        cluster
+            .node(follower)
+            .engine()
+            .balance(BUYER, BTC)
+            .available,
         amt(4)
     );
     assert_eq!(
-        cluster.node(follower).engine().balance(SELLER, USD).available,
+        cluster
+            .node(follower)
+            .engine()
+            .balance(SELLER, USD)
+            .available,
         amt(400)
     );
 }

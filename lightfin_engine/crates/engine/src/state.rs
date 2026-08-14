@@ -9,8 +9,8 @@
 use std::collections::VecDeque;
 
 use crate::accounting::{
-    AccountId, Amount, AssetId, ClientId, CommandId, Ledger, MarketId, OrderId, Price, Quantity,
-    ReservationId, SCALE,
+    AccountId, Amount, AssetId, CommandId, Ledger, MarketId, OrderId, Price, Quantity,
+    ReservationId, SCALE, VenueId,
 };
 use crate::config::VenueConfig;
 use crate::matching::{MatchingConfig, OrderBook, OrderSide};
@@ -72,7 +72,7 @@ pub struct OpenOrder {
     pub priority_sequence: u64,
 }
 
-/// What a client is told, and what a retry of the same command replays.
+/// What a venue is told, and what a retry of the same command replays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Placed {
@@ -91,23 +91,23 @@ pub enum Outcome {
     Rejected(Rejection),
 }
 
-/// Bounded per-client dedupe.
+/// Bounded per-venue dedupe.
 ///
 /// Dedupe happens once at command ingress and is bounded by a fixed
-/// per-client window.
+/// per-venue window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandLog {
     window: usize,
-    clients: AHashMap<ClientId, ClientStream>,
+    venues: AHashMap<VenueId, VenueStream>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct ClientStream {
+struct VenueStream {
     /// Sequences at or below this have been compacted out of the window.
     floor: u64,
     outcomes: AHashMap<u64, RecordedOutcome>,
     order: VecDeque<u64>,
-    /// Highest command sequence applied for this client. Protocol ingress
+    /// Highest command sequence applied for this venue. Protocol ingress
     /// uses this to resume strict sequencing after recovery.
     high_water: u64,
 }
@@ -134,12 +134,12 @@ impl CommandLog {
     pub fn new(window: usize) -> Self {
         Self {
             window: window.max(1),
-            clients: AHashMap::new(),
+            venues: AHashMap::new(),
         }
     }
 
     pub fn lookup(&self, cmd_id: CommandId) -> Lookup {
-        let Some(stream) = self.clients.get(&cmd_id.client) else {
+        let Some(stream) = self.venues.get(&cmd_id.venue) else {
             return Lookup::Fresh;
         };
         if let Some(recorded) = stream.outcomes.get(&cmd_id.sequence) {
@@ -156,7 +156,7 @@ impl CommandLog {
 
     fn record(&mut self, cmd_id: CommandId, outcome: Outcome, wal_sequence: u64) {
         let window = self.window;
-        let stream = self.clients.entry(cmd_id.client).or_default();
+        let stream = self.venues.entry(cmd_id.venue).or_default();
         stream.high_water = stream.high_water.max(cmd_id.sequence);
         if stream
             .outcomes
@@ -179,13 +179,13 @@ impl CommandLog {
     }
 
     pub fn retained(&self) -> usize {
-        self.clients.values().map(|stream| stream.order.len()).sum()
+        self.venues.values().map(|stream| stream.order.len()).sum()
     }
 
-    /// Next sequence a strictly ordered protocol client must send.
-    pub fn next_sequence(&self, client: ClientId) -> u64 {
-        self.clients
-            .get(&client)
+    /// Next sequence a strictly ordered protocol venue must send.
+    pub fn next_sequence(&self, venue: VenueId) -> u64 {
+        self.venues
+            .get(&venue)
             .map_or(1, |stream| stream.high_water.saturating_add(1))
     }
 }
@@ -238,8 +238,8 @@ impl EngineState {
         &self.commands
     }
 
-    pub fn next_sequence(&self, client: ClientId) -> u64 {
-        self.commands.next_sequence(client)
+    pub fn next_sequence(&self, venue: VenueId) -> u64 {
+        self.commands.next_sequence(venue)
     }
 
     pub fn peek_next_reservation(&self) -> ReservationId {
@@ -608,10 +608,10 @@ mod tests {
     #[test]
     fn the_command_window_evicts_oldest_first_and_reports_expiry() {
         let mut log = CommandLog::new(2);
-        let client = ClientId(1);
+        let venue = VenueId(1);
         for sequence in 1..=2 {
             log.record(
-                CommandId::new(client, sequence),
+                CommandId::new(venue, sequence),
                 Outcome::Funded {
                     available_after: sequence.into(),
                 },
@@ -619,42 +619,42 @@ mod tests {
             );
         }
         assert!(matches!(
-            log.lookup(CommandId::new(client, 1)),
+            log.lookup(CommandId::new(venue, 1)),
             Lookup::Known { .. }
         ));
 
         log.record(
-            CommandId::new(client, 3),
+            CommandId::new(venue, 3),
             Outcome::Funded { available_after: 3 },
             3,
         );
-        assert_eq!(log.lookup(CommandId::new(client, 1)), Lookup::Expired);
+        assert_eq!(log.lookup(CommandId::new(venue, 1)), Lookup::Expired);
         assert!(matches!(
-            log.lookup(CommandId::new(client, 2)),
+            log.lookup(CommandId::new(venue, 2)),
             Lookup::Known { .. }
         ));
         assert_eq!(log.retained(), 2);
     }
 
     #[test]
-    fn separate_clients_do_not_evict_each_other() {
+    fn separate_venues_do_not_evict_each_other() {
         let mut log = CommandLog::new(1);
         log.record(
-            CommandId::new(ClientId(1), 1),
+            CommandId::new(VenueId(1), 1),
             Outcome::Funded { available_after: 1 },
             1,
         );
         log.record(
-            CommandId::new(ClientId(2), 1),
+            CommandId::new(VenueId(2), 1),
             Outcome::Funded { available_after: 2 },
             2,
         );
         assert!(matches!(
-            log.lookup(CommandId::new(ClientId(1), 1)),
+            log.lookup(CommandId::new(VenueId(1), 1)),
             Lookup::Known { .. }
         ));
         assert!(matches!(
-            log.lookup(CommandId::new(ClientId(2), 1)),
+            log.lookup(CommandId::new(VenueId(2), 1)),
             Lookup::Known { .. }
         ));
     }
@@ -663,13 +663,13 @@ mod tests {
     fn an_unseen_command_inside_the_window_is_fresh() {
         let mut log = CommandLog::new(4);
         log.record(
-            CommandId::new(ClientId(1), 5),
+            CommandId::new(VenueId(1), 5),
             Outcome::Funded { available_after: 1 },
             7,
         );
-        assert_eq!(log.lookup(CommandId::new(ClientId(1), 6)), Lookup::Fresh);
-        assert_eq!(log.lookup(CommandId::new(ClientId(9), 1)), Lookup::Fresh);
-        assert_eq!(log.next_sequence(ClientId(1)), 6);
-        assert_eq!(log.next_sequence(ClientId(9)), 1);
+        assert_eq!(log.lookup(CommandId::new(VenueId(1), 6)), Lookup::Fresh);
+        assert_eq!(log.lookup(CommandId::new(VenueId(9), 1)), Lookup::Fresh);
+        assert_eq!(log.next_sequence(VenueId(1)), 6);
+        assert_eq!(log.next_sequence(VenueId(9)), 1);
     }
 }

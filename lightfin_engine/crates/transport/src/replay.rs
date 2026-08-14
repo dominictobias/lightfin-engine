@@ -75,7 +75,7 @@ pub enum ReplayError {
 ///
 /// This is a cold recovery primitive, so reading the WAL into allocated
 /// buffers is intentional. The caller supplies the reliable unicast/TCP
-/// delivery mechanism and may stop collecting whenever its client catches
+/// delivery mechanism and may stop collecting whenever its venue catches
 /// the live multicast stream.
 pub fn replay_public_events(
     dir: &Path,

@@ -188,14 +188,13 @@ impl WalStorage {
     ///
     /// The caller (the driver) then rebuilds engine state from the snapshot
     /// payload, which is exactly the committed state at `index`.
-    pub(crate) async fn install_snapshot(
-        &self,
-        snapshot: &Snapshot,
-    ) -> Result<(), ConsensusError> {
+    pub(crate) async fn install_snapshot(&self, snapshot: &Snapshot) -> Result<(), ConsensusError> {
         let metadata = snapshot.get_metadata();
         let index = metadata.index;
         let term = metadata.term;
-        self.wal.install_snapshot(index, term, &snapshot.data).await?;
+        self.wal
+            .install_snapshot(index, term, &snapshot.data)
+            .await?;
         let mut core = self.write();
         core.entries.clear();
         core.snapshot_index = index;
@@ -401,6 +400,7 @@ mod tests {
             flush_interval: Duration::from_millis(1),
             max_batch: 64,
             queue_capacity: wal::DEFAULT_QUEUE_CAPACITY,
+            sync: wal::SyncLevel::Data,
         }
     }
 

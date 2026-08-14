@@ -58,71 +58,71 @@ impl fmt::Display for AccountId {
 /// A connected order-entry session.
 ///
 /// Each session owns one monotonic sequence, so a retry is recognised by
-/// `(client, sequence)` alone.
+/// `(venue, sequence)` alone.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[repr(transparent)]
-pub struct ClientId(pub u32);
+pub struct VenueId(pub u32);
 
-impl fmt::Display for ClientId {
+impl fmt::Display for VenueId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
 }
 
-/// A client-assigned command identity, unique within its session's stream.
+/// A venue-assigned command identity, unique within its session's stream.
 /// Retrying an identical `CommandId` replays the recorded outcome instead of
 /// matching again.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
 pub struct CommandId {
-    pub client: ClientId,
+    pub venue: VenueId,
     pub sequence: u64,
 }
 
 impl CommandId {
-    pub const fn new(client: ClientId, sequence: u64) -> Self {
-        Self { client, sequence }
+    pub const fn new(venue: VenueId, sequence: u64) -> Self {
+        Self { venue, sequence }
     }
 
-    /// Convenience constructor for tests and local tools using client zero.
+    /// Convenience constructor for tests and local tools using venue zero.
     pub const fn from_u64(sequence: u64) -> Self {
-        Self::new(ClientId(0), sequence)
+        Self::new(VenueId(0), sequence)
     }
 }
 
 impl fmt::Display for CommandId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.client, self.sequence)
+        write!(f, "{}:{}", self.venue, self.sequence)
     }
 }
 
-/// A client-assigned order identity. Distinct from [`CommandId`] because
+/// A venue-assigned order identity. Distinct from [`CommandId`] because
 /// several commands (place, then cancel) act on one order.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
 pub struct OrderId {
-    pub client: ClientId,
+    pub venue: VenueId,
     pub sequence: u64,
 }
 
 impl OrderId {
-    pub const fn new(client: ClientId, sequence: u64) -> Self {
-        Self { client, sequence }
+    pub const fn new(venue: VenueId, sequence: u64) -> Self {
+        Self { venue, sequence }
     }
 
-    /// Convenience constructor for tests and local tools using client zero.
+    /// Convenience constructor for tests and local tools using venue zero.
     pub const fn from_u64(sequence: u64) -> Self {
-        Self::new(ClientId(0), sequence)
+        Self::new(VenueId(0), sequence)
     }
 }
 
 impl fmt::Display for OrderId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.client, self.sequence)
+        write!(f, "{}:{}", self.venue, self.sequence)
     }
 }
 

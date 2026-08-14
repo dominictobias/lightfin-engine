@@ -11,7 +11,7 @@
 //! crash recovery deterministic.
 //!
 //! Accounting settles inline under the engine's durable record. Command
-//! idempotency belongs at the client boundary in `engine`, where one identity
+//! idempotency belongs at the venue boundary in `engine`, where one identity
 //! covers the complete transition.
 
 mod error;
@@ -21,8 +21,8 @@ mod model;
 
 pub use error::CoreError;
 pub use ids::{
-    AccountId, Amount, AssetId, ClientId, CommandId, LevelQuantity, MarketId, OrderId, Price,
-    Quantity, ReservationId, SCALE,
+    AccountId, Amount, AssetId, CommandId, LevelQuantity, MarketId, OrderId, Price, Quantity,
+    ReservationId, SCALE, VenueId,
 };
 pub use ledger::Ledger;
 pub use model::{AssetSummary, AssetTotals, Balance, FundingTotals, Reservation};

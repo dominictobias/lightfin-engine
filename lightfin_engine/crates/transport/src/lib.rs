@@ -10,9 +10,9 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 
 use engine::{
-    AccountId, AssetId, CancelOrder, ClientId, Command, CommandId, CommittedBalance, Disposition,
-    Engine, EngineError, Funding, MarketId, OrderId, OrderType, Outcome, PlaceOrder, ReadError,
-    Rejection, Side, TimeInForce,
+    AccountId, AssetId, CancelOrder, Command, CommandId, CommittedBalance, Disposition, Engine,
+    EngineError, Funding, MarketId, OrderId, OrderType, Outcome, PlaceOrder, ReadError, Rejection,
+    Side, TimeInForce, VenueId,
 };
 use lightfin_protocol as wire;
 use thiserror::Error;
@@ -102,7 +102,7 @@ struct PendingRead {
     /// Set once the driver confirms the read index for this token.
     confirmed: bool,
     destination: SocketAddr,
-    client_id: u32,
+    venue_id: u32,
     sequence: u64,
     account: AccountId,
     asset: AssetId,
@@ -125,7 +125,7 @@ pub struct UdpServer {
     /// instant it loses leadership.
     is_leader: bool,
     /// Consensus term of this node (zero single-instance). Reported in health
-    /// and `NotLeader` so a client can tell a stale redirect from a fresh one.
+    /// and `NotLeader` so a venue can tell a stale redirect from a fresh one.
     term: u64,
     /// Node id of the current leader, or zero if unknown. Reported in health
     /// for leader discovery.
@@ -211,7 +211,7 @@ impl UdpServer {
     /// Sets whether this node serves commands, without changing the redirect
     /// hints. Losing leadership drops any acknowledgements still queued against
     /// the old term's commit watermark: a deposed leader cannot honor them, and
-    /// the client's retry replays the durable outcome on the new leader (or is
+    /// the venue's retry replays the durable outcome on the new leader (or is
     /// processed fresh if it never committed). Feed publication follows the
     /// same watermark, so nothing is emitted for records the old leader never
     /// committed.
@@ -237,7 +237,7 @@ impl UdpServer {
         if lost_leadership {
             self.pending.clear();
             // Redirect in-flight reads to wherever leadership went (using the
-            // freshly set term/leader) instead of leaving clients to time out.
+            // freshly set term/leader) instead of leaving venues to time out.
             self.redirect_pending_reads();
         }
     }
@@ -264,20 +264,24 @@ impl UdpServer {
     /// by a later poll, once the engine is quiesced at or beyond the read
     /// index (`committed_balance` succeeds).
     pub fn confirm_read(&mut self, token: u64, _read_index: u64) {
-        if let Some(read) = self.pending_reads.iter_mut().find(|read| read.token == token) {
+        if let Some(read) = self
+            .pending_reads
+            .iter_mut()
+            .find(|read| read.token == token)
+        {
             read.confirmed = true;
         }
     }
 
     /// Answers every in-flight read with `NotLeader`; used when leadership is
-    /// lost so a client retries at the new leader instead of timing out.
+    /// lost so a venue retries at the new leader instead of timing out.
     fn redirect_pending_reads(&mut self) {
         let reads = std::mem::take(&mut self.pending_reads);
         for read in reads {
             let _ = self.send_immediate(
                 read.destination,
                 wire::Frame {
-                    client_id: read.client_id,
+                    venue_id: read.venue_id,
                     sequence: read.sequence,
                     message: wire::Response::NotLeader {
                         term: self.term,
@@ -360,7 +364,7 @@ impl UdpServer {
                         Err(_) => {
                             // Without a valid header there is no trustworthy
                             // destination identity or request sequence to
-                            // echo. The client times out and retransmits;
+                            // echo. The venue times out and retransmits;
                             // malformed input never reaches the engine.
                             self.counters.malformed_datagrams += 1;
                             continue;
@@ -402,8 +406,8 @@ impl UdpServer {
 
     /// Serves one receive batch while this node is not the leader. Health is
     /// answered from any node (it aids leader discovery); every command is
-    /// redirected with `NotLeader { term, leader }` so the client retries the
-    /// same `(client_id, sequence)` against the leader, where dedupe makes the
+    /// redirected with `NotLeader { term, leader }` so the venue retries the
+    /// same `(venue_id, sequence)` against the leader, where dedupe makes the
     /// retry safe. Malformed datagrams are dropped, as on the leader.
     fn serve_as_non_leader(&mut self, now_millis: u64) -> Result<PollResult, TransportError> {
         let _ = now_millis;
@@ -436,7 +440,7 @@ impl UdpServer {
                     self.send_immediate(
                         source,
                         wire::Frame {
-                            client_id: frame.client_id,
+                            venue_id: frame.venue_id,
                             sequence: frame.sequence,
                             message,
                         },
@@ -464,7 +468,7 @@ impl UdpServer {
             return self.send_immediate(
                 source,
                 wire::Frame {
-                    client_id: frame.client_id,
+                    venue_id: frame.venue_id,
                     sequence: frame.sequence,
                     message: wire::Response::Health(health),
                 },
@@ -492,7 +496,7 @@ impl UdpServer {
                     submitted: false,
                     confirmed: false,
                     destination: source,
-                    client_id: frame.client_id,
+                    venue_id: frame.venue_id,
                     sequence: frame.sequence,
                     account,
                     asset,
@@ -502,7 +506,7 @@ impl UdpServer {
             return match self.engine.committed_balance(account, asset) {
                 Ok(balance) => self.send_immediate(
                     source,
-                    balance_frame(frame.client_id, frame.sequence, balance),
+                    balance_frame(frame.venue_id, frame.sequence, balance),
                 ),
                 Err(_) => {
                     self.protocol_error(source, &frame, wire::ProtocolErrorCode::EngineUnavailable)
@@ -510,18 +514,18 @@ impl UdpServer {
             };
         }
 
-        if frame.client_id == 0 || frame.sequence == 0 {
+        if frame.venue_id == 0 || frame.sequence == 0 {
             return self.protocol_error(source, &frame, wire::ProtocolErrorCode::InvalidField);
         }
 
-        let client = ClientId(frame.client_id);
-        let expected = self.engine.next_sequence(client);
+        let venue = VenueId(frame.venue_id);
+        let expected = self.engine.next_sequence(venue);
         if frame.sequence > expected {
             self.counters.gaps_rejected += 1;
             return self.send_immediate(
                 source,
                 wire::Frame {
-                    client_id: frame.client_id,
+                    venue_id: frame.venue_id,
                     sequence: frame.sequence,
                     message: wire::Response::NotApplied {
                         expected_sequence: expected,
@@ -531,7 +535,7 @@ impl UdpServer {
         }
 
         if frame.sequence < expected {
-            return self.replay_duplicate(source, frame, client);
+            return self.replay_duplicate(source, frame, venue);
         }
 
         if self.pending.len() == self.config.pending_capacity {
@@ -548,7 +552,7 @@ impl UdpServer {
                 self.counters.commands_submitted += 1;
                 let record = commit.take_record();
                 let response = committed_response(
-                    frame.client_id,
+                    frame.venue_id,
                     frame.sequence,
                     commit.sequence,
                     commit.outcome,
@@ -568,12 +572,12 @@ impl UdpServer {
         &mut self,
         source: SocketAddr,
         frame: wire::Frame<wire::Request>,
-        client: ClientId,
+        venue: VenueId,
     ) -> Result<(), TransportError> {
         match self
             .engine
             .state()
-            .lookup(CommandId::new(client, frame.sequence))
+            .lookup(CommandId::new(venue, frame.sequence))
         {
             engine::Lookup::Known {
                 outcome,
@@ -582,7 +586,7 @@ impl UdpServer {
                 self.counters.duplicate_commands += 1;
                 self.queue_or_send(
                     source,
-                    committed_response(frame.client_id, frame.sequence, wal_sequence, outcome),
+                    committed_response(frame.venue_id, frame.sequence, wal_sequence, outcome),
                     None,
                 )
             }
@@ -592,10 +596,10 @@ impl UdpServer {
             engine::Lookup::Fresh => self.send_immediate(
                 source,
                 wire::Frame {
-                    client_id: frame.client_id,
+                    venue_id: frame.venue_id,
                     sequence: frame.sequence,
                     message: wire::Response::NotApplied {
-                        expected_sequence: self.engine.next_sequence(client),
+                        expected_sequence: self.engine.next_sequence(venue),
                     },
                 },
             ),
@@ -622,7 +626,7 @@ impl UdpServer {
         if self.pending.len() == self.config.pending_capacity {
             self.counters.pending_full += 1;
             // The durable outcome remains recoverable through an identical
-            // client retry, so dropping this acknowledgement is safe.
+            // venue retry, so dropping this acknowledgement is safe.
             self.counters.responses_dropped += 1;
             return Ok(());
         }
@@ -672,7 +676,7 @@ impl UdpServer {
                     self.counters.responses_dropped += 1;
                 }
                 Err(error) => {
-                    // The outcome stays recoverable through a client retry.
+                    // The outcome stays recoverable through a venue retry.
                     self.counters.responses_dropped += 1;
                     result = Err(error.into());
                     break;
@@ -699,7 +703,7 @@ impl UdpServer {
             let read = &self.pending_reads[index];
             match self.engine.committed_balance(read.account, read.asset) {
                 Ok(balance) => {
-                    let frame = balance_frame(read.client_id, read.sequence, balance);
+                    let frame = balance_frame(read.venue_id, read.sequence, balance);
                     let destination = read.destination;
                     self.pending_reads.remove(index);
                     self.send_immediate(destination, frame)?;
@@ -714,7 +718,7 @@ impl UdpServer {
                     self.send_immediate(
                         read.destination,
                         wire::Frame {
-                            client_id: read.client_id,
+                            venue_id: read.venue_id,
                             sequence: read.sequence,
                             message: wire::Response::ProtocolError(
                                 wire::ProtocolErrorCode::EngineUnavailable,
@@ -747,7 +751,7 @@ impl UdpServer {
         self.send_immediate(
             destination,
             wire::Frame {
-                client_id: request.client_id,
+                venue_id: request.venue_id,
                 sequence: request.sequence,
                 message: wire::Response::ProtocolError(error),
             },
@@ -775,12 +779,12 @@ impl UdpServer {
 fn to_engine_command(
     frame: &wire::Frame<wire::Request>,
 ) -> Result<Command, wire::ProtocolErrorCode> {
-    let client = ClientId(frame.client_id);
-    let cmd_id = CommandId::new(client, frame.sequence);
+    let venue = VenueId(frame.venue_id);
+    let cmd_id = CommandId::new(venue, frame.sequence);
     match frame.message {
         wire::Request::Place(order) => Ok(Command::Place(PlaceOrder {
             cmd_id,
-            order_id: OrderId::new(client, order.order_sequence),
+            order_id: OrderId::new(venue, order.order_sequence),
             account: AccountId(order.account_id),
             market_id: MarketId(order.market_id),
             side: match order.side {
@@ -803,7 +807,7 @@ fn to_engine_command(
         })),
         wire::Request::Cancel(cancel) => Ok(Command::Cancel(CancelOrder {
             cmd_id,
-            order_id: OrderId::new(client, cancel.order_sequence),
+            order_id: OrderId::new(venue, cancel.order_sequence),
             account: AccountId(cancel.account_id),
         })),
         wire::Request::Deposit(funding) | wire::Request::Withdraw(funding) => {
@@ -826,12 +830,12 @@ fn to_engine_command(
 }
 
 fn balance_frame(
-    client_id: u32,
+    venue_id: u32,
     sequence: u64,
     balance: CommittedBalance,
 ) -> wire::Frame<wire::Response> {
     wire::Frame {
-        client_id,
+        venue_id,
         sequence,
         message: wire::Response::Balance(wire::BalanceSnapshot {
             wal_sequence: balance.wal_sequence,
@@ -844,13 +848,13 @@ fn balance_frame(
 }
 
 fn committed_response(
-    client_id: u32,
+    venue_id: u32,
     sequence: u64,
     wal_sequence: u64,
     outcome: Outcome,
 ) -> wire::Frame<wire::Response> {
     wire::Frame {
-        client_id,
+        venue_id,
         sequence,
         message: wire::Response::Committed {
             wal_sequence,

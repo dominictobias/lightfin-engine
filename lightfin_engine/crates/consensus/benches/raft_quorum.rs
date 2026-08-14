@@ -2,7 +2,7 @@
 //!
 //! Both cases use the same engine workload and 256-command ingress batches,
 //! and neither stalls ingress on an earlier batch's durability - production
-//! acks each client when its own record commits while new commands keep
+//! acks each venue when its own record commits while new commands keep
 //! flowing. The single-node case keeps a bounded window of batches in
 //! flight and completes only after every record's local fsync. The Raft
 //! case uses
@@ -15,6 +15,12 @@
 //! Loopback removes production LAN latency, while three WALs sharing one disk
 //! add contention that separate hosts would not have. Treat the result as a
 //! local comparison/regression number, not a deployment capacity claim.
+//!
+//! Each case also runs at weaker WAL sync levels (see `wal::SyncLevel` and
+//! `docs/engine.md`), which is how Aeron-style deployments trade the
+//! group-commit fsync for throughput: on quorum commit the guarantee falls
+//! back to "in the page cache on a majority" rather than "forced to storage
+//! on a majority".
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -27,9 +33,9 @@ use std::time::{Duration, Instant};
 use consensus::{DriverConfig, Peer, ReplicaDriver, WalStorage};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use engine::{
-    AccountId, AssetId, ClientId, Command, CommandId, Engine, EngineConfig, Funding, MarketId,
-    OrderId, OrderType, PlaceOrder, Proposal, ReplicatedLog, SCALE, Side, TimeInForce, VenueConfig,
-    WalTuning,
+    AccountId, AssetId, Command, CommandId, Engine, EngineConfig, Funding, MarketId, OrderId,
+    OrderType, PlaceOrder, Proposal, ReplicatedLog, SCALE, Side, SyncLevel, TimeInForce,
+    VenueConfig, VenueId, WalTuning,
 };
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
@@ -44,7 +50,7 @@ const TAKER: AccountId = AccountId(2);
 // at most this many requests before giving Raft another turn.
 const INGRESS_BATCH: u64 = 256;
 // Ingress batches whose group commit may still be pending while later
-// batches are submitted. Production acks each client when its own record
+// batches are submitted. Production acks each venue when its own record
 // commits without stalling ingress, so the single-node case must not
 // serialize every batch against its fsync. The window (64 * 256 = 16384
 // queued entries) stays well under the WAL queue capacity, so a slow fsync
@@ -77,10 +83,10 @@ max_price_levels = 16
 
 fn command(sequence: u64) -> Command {
     let maker = sequence % 2 == 1;
-    let client = if maker { 1 } else { 2 };
+    let venue = if maker { 1 } else { 2 };
     Command::Place(PlaceOrder {
-        cmd_id: CommandId::new(ClientId(client), sequence.div_ceil(2)),
-        order_id: OrderId::new(ClientId(client), sequence.div_ceil(2)),
+        cmd_id: CommandId::new(VenueId(venue), sequence.div_ceil(2)),
+        order_id: OrderId::new(VenueId(venue), sequence.div_ceil(2)),
         account: if maker { MAKER } else { TAKER },
         market_id: MARKET,
         side: if maker { Side::Sell } else { Side::Buy },
@@ -97,25 +103,27 @@ fn venue() -> VenueConfig {
     VenueConfig::parse(VENUE).unwrap()
 }
 
-fn engine_config(dir: &Path) -> EngineConfig {
+fn engine_config(dir: &Path, sync: SyncLevel) -> EngineConfig {
     let mut config = EngineConfig::new(dir, venue());
     config.wal = WalTuning {
         segment_max_bytes: 256 * 1024 * 1024,
         flush_interval: Duration::from_micros(200),
         max_batch: 4096,
         queue_capacity: 1 << 16,
+        sync,
     };
     config
 }
 
-fn wal_config(dir: &Path) -> wal::WalConfig {
-    let tuning = engine_config(dir).wal;
+fn wal_config(dir: &Path, sync: SyncLevel) -> wal::WalConfig {
+    let tuning = engine_config(dir, sync).wal;
     wal::WalConfig {
         dir: dir.to_path_buf(),
         segment_max_bytes: tuning.segment_max_bytes,
         flush_interval: tuning.flush_interval,
         max_batch: tuning.max_batch,
         queue_capacity: tuning.queue_capacity,
+        sync: tuning.sync,
     }
 }
 
@@ -136,6 +144,7 @@ fn free_addresses() -> [(u64, SocketAddr); 3] {
 
 struct Node {
     dir: PathBuf,
+    sync: SyncLevel,
     driver: ReplicaDriver,
     storage: WalStorage,
     committed: Arc<AtomicU64>,
@@ -151,13 +160,13 @@ struct LocalEngine {
 }
 
 impl LocalEngine {
-    async fn boot() -> Self {
+    async fn boot(sync: SyncLevel) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(engine_config(root.path())).unwrap();
+        let mut engine = Engine::open(engine_config(root.path(), sync)).unwrap();
         engine
             .submit(
                 Command::Deposit(Funding {
-                    cmd_id: CommandId::new(ClientId(0), 1),
+                    cmd_id: CommandId::new(VenueId(0), 1),
                     account: MAKER,
                     asset: BTC,
                     amount: u128::MAX / 4,
@@ -168,7 +177,7 @@ impl LocalEngine {
         engine
             .submit(
                 Command::Deposit(Funding {
-                    cmd_id: CommandId::new(ClientId(0), 2),
+                    cmd_id: CommandId::new(VenueId(0), 2),
                     account: TAKER,
                     asset: USD,
                     amount: u128::MAX / 4,
@@ -209,9 +218,14 @@ impl LocalEngine {
 }
 
 impl Node {
-    async fn start(id: u64, dir: PathBuf, addresses: &[(u64, SocketAddr); 3]) -> Self {
+    async fn start(
+        id: u64,
+        dir: PathBuf,
+        addresses: &[(u64, SocketAddr); 3],
+        sync: SyncLevel,
+    ) -> Self {
         let voters = vec![1, 2, 3];
-        let storage = WalStorage::open(wal_config(&dir), voters).unwrap();
+        let storage = WalStorage::open(wal_config(&dir, sync), voters).unwrap();
         let committed = Arc::new(AtomicU64::new(0));
         let failed = Arc::new(AtomicU64::new(0));
         let (proposal_tx, proposal_rx) = sync_channel(PROPOSAL_QUEUE);
@@ -240,6 +254,7 @@ impl Node {
 
         Self {
             dir,
+            sync,
             driver,
             storage,
             committed,
@@ -264,7 +279,13 @@ impl Node {
             self.failed.clone(),
         );
         self.engine = Some(
-            Engine::open_replicated(engine_config(&self.dir), log, replay_through, leader).unwrap(),
+            Engine::open_replicated(
+                engine_config(&self.dir, self.sync),
+                log,
+                replay_through,
+                leader,
+            )
+            .unwrap(),
         );
     }
 
@@ -311,13 +332,13 @@ struct Cluster {
 }
 
 impl Cluster {
-    async fn boot() -> Self {
+    async fn boot(sync: SyncLevel) -> Self {
         let root = tempfile::tempdir().unwrap();
         let addresses = free_addresses();
         let mut nodes = [
-            Node::start(1, root.path().join("node-1"), &addresses).await,
-            Node::start(2, root.path().join("node-2"), &addresses).await,
-            Node::start(3, root.path().join("node-3"), &addresses).await,
+            Node::start(1, root.path().join("node-1"), &addresses, sync).await,
+            Node::start(2, root.path().join("node-2"), &addresses, sync).await,
+            Node::start(3, root.path().join("node-3"), &addresses, sync).await,
         ];
 
         let started = Instant::now();
@@ -364,7 +385,7 @@ impl Cluster {
         let maker = engine
             .submit(
                 Command::Deposit(Funding {
-                    cmd_id: CommandId::new(ClientId(0), 1),
+                    cmd_id: CommandId::new(VenueId(0), 1),
                     account: MAKER,
                     asset: BTC,
                     amount: u128::MAX / 4,
@@ -375,7 +396,7 @@ impl Cluster {
         let taker = engine
             .submit(
                 Command::Deposit(Funding {
-                    cmd_id: CommandId::new(ClientId(0), 2),
+                    cmd_id: CommandId::new(VenueId(0), 2),
                     account: TAKER,
                     asset: USD,
                     amount: u128::MAX / 4,
@@ -427,40 +448,56 @@ fn committed_throughput(criterion: &mut Criterion) {
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(2));
     group.measurement_time(Duration::from_secs(20));
-    group.bench_function("single_node_local_fsync", |bencher| {
-        bencher.iter_custom(|iterations| {
-            runtime.block_on(async {
-                let mut engine = LocalEngine::boot().await;
-                let started = Instant::now();
-                engine
-                    .run(
-                        iterations
-                            .checked_mul(COMMANDS_PER_ITERATION)
-                            .expect("benchmark command count overflow"),
-                    )
-                    .await;
-                started.elapsed()
-            })
+    // The sync-level spread quantifies what the group-commit boundary costs:
+    // `data` is the classical power-loss-durable WAL, `barrier` is the macOS
+    // ordered-write middle ground, and `page_cache` is Aeron's sync.level=0,
+    // where the boundary is free and commitment rests on the OS (and, in the
+    // Raft case, on the quorum) rather than on storage.
+    for (name, sync) in [
+        ("single_node_local_fsync", SyncLevel::Data),
+        ("single_node_barrier_fsync", SyncLevel::Barrier),
+        ("single_node_page_cache", SyncLevel::PageCache),
+    ] {
+        group.bench_function(name, |bencher| {
+            bencher.iter_custom(|iterations| {
+                runtime.block_on(async {
+                    let mut engine = LocalEngine::boot(sync).await;
+                    let started = Instant::now();
+                    engine
+                        .run(
+                            iterations
+                                .checked_mul(COMMANDS_PER_ITERATION)
+                                .expect("benchmark command count overflow"),
+                        )
+                        .await;
+                    started.elapsed()
+                })
+            });
         });
-    });
-    group.bench_function("three_node_raft_quorum", |bencher| {
-        bencher.iter_custom(|iterations| {
-            runtime.block_on(async {
-                let mut cluster = Cluster::boot().await;
-                let started = Instant::now();
-                cluster
-                    .run(
-                        iterations
-                            .checked_mul(COMMANDS_PER_ITERATION)
-                            .expect("benchmark command count overflow"),
-                    )
-                    .await;
-                let elapsed = started.elapsed();
-                cluster.shutdown().await;
-                elapsed
-            })
+    }
+    for (name, sync) in [
+        ("three_node_raft_quorum", SyncLevel::Data),
+        ("three_node_raft_page_cache", SyncLevel::PageCache),
+    ] {
+        group.bench_function(name, |bencher| {
+            bencher.iter_custom(|iterations| {
+                runtime.block_on(async {
+                    let mut cluster = Cluster::boot(sync).await;
+                    let started = Instant::now();
+                    cluster
+                        .run(
+                            iterations
+                                .checked_mul(COMMANDS_PER_ITERATION)
+                                .expect("benchmark command count overflow"),
+                        )
+                        .await;
+                    let elapsed = started.elapsed();
+                    cluster.shutdown().await;
+                    elapsed
+                })
+            });
         });
-    });
+    }
     group.finish();
 }
 

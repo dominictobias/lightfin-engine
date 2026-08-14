@@ -18,8 +18,8 @@ states: the record reached the log and the entire transition is present, or it
 did not and none of it is.
 
 There is no intermediate durable state: reservation, matching, settlement,
-collateral release, and any resting remainder are one transition. Client
-retries are handled by a bounded per-client dedupe window at command ingress.
+collateral release, and any resting remainder are one transition. Venue
+retries are handled by a bounded per-venue dedupe window at command ingress.
 
 ## Layout
 
@@ -66,7 +66,7 @@ which keeps that complexity out of the matching core entirely.
 **Good-til-date.** This cost a durable deadline min-heap, a distinct
 sequenced-expiry transition, and its own replay rule (replay must never remove
 an order merely because the wall clock has passed its deadline). Venues that
-need day orders have their clients cancel at the close - which is what
+need day orders have their traders cancel at the close - which is what
 traditional venues largely do anyway.
 
 ## Build and test
@@ -104,14 +104,17 @@ principles without carrying the full FIX message vocabulary.
 | `matching` add then fully take (no I/O) | ~48 ns / 2 ops | ~41 M/s |
 | `engine` place resting limit (local ingest, async durability) | ~366 ns | ~2.7 M/s |
 | `engine` rest then fully fill (local ingest, async durability) | ~706 ns / 2 cmds | ~2.8 M/s |
-| `engine` rest/fill, single-node local commit | ~5.4 ms / 4096 cmds | ~760 K/s |
-| `raft` rest/fill, three-node quorum commit | ~1.67 s / 4096 cmds | ~2.4 K/s |
+| `engine` rest/fill, single-node local commit | ~5.0 ms / 4096 cmds | ~814 K/s |
+| `engine` single-node commit, `barrier` sync (macOS) | ~1.7 ms / 4096 cmds | ~2.4 M/s |
+| `engine` single-node commit, `page-cache` sync | ~1.8 ms / 4096 cmds | ~2.2 M/s |
+| `raft` rest/fill, three-node quorum commit | ~1.66 s / 4096 cmds | ~2.5 K/s |
+| `raft` three-node quorum commit, `page-cache` sync | ~1.28 s / 4096 cmds | ~3.2 K/s |
 
 Wire decoding is below 1% of the full command path, and the matching core is
 roughly 6%. The rest is record encoding, the WAL queue, the ledger, and
 backpressure from group commit's `fsync`. Durability is not awaited per
 command - group commit batches it, and a caller awaits its own record before
-acking a client - so these are sustained ingest numbers, not per-command fsync
+acking a venue - so these are sustained ingest numbers, not per-command fsync
 latency. The two committed rows use the same alternating rest/fill workload,
 4096-command samples, 256-command ingress batches, and real `fsync`. Neither
 row stalls ingress on an earlier batch's durability: the single-node row
@@ -123,15 +126,21 @@ watermark. Election, initial funding, and shutdown are excluded. Neither row
 includes UDP order ingress or acknowledgement transmission.
 
 On this machine, waiting for local durability reduces the comparable rate
-from roughly 2.8 M ingest/s to ~760 K committed/s (~3.7x). The bound is the
+from roughly 2.8 M ingest/s to ~814 K committed/s (~3.5x). The bound is the
 durability boundary itself: on macOS, Rust's `sync_data` issues
 `F_FULLFSYNC` (~5 ms here, with much larger tails), and each flush covers at
 most one `max_batch` (4096) group commit, so committed throughput is
 `max_batch / fsync latency`. Linux `fdatasync` on server NVMe is far
-cheaper, so this is a conservative floor. Adding three-node Raft reduces
-committed throughput by a further ~300x, to roughly 2.4 K/s - with a
-pipelined single-node baseline, consensus is now essentially the entire
-gap from ingest to quorum commit.
+cheaper, so this is a conservative floor. The sync-level rows prove the
+point from the other side: weakening the boundary (`--sync-level barrier`
+or `page-cache`, see the durability model below) returns single-node
+committed throughput to the ingest ceiling (~2.2-2.4 M/s) - the boundary
+was the entire gap. Adding three-node Raft reduces committed throughput by
+a further ~300x, to roughly 2.5 K/s, and the page-cache row shows why sync
+levels cannot rescue it: removing every follower fsync recovers only ~1.3x,
+so with a pipelined single-node baseline, consensus batching - not
+persistence - is now essentially the entire gap from ingest to quorum
+commit.
 
 The Raft number is a local comparison and regression baseline, not a
 production capacity claim. Loopback removes LAN latency, while all three
@@ -170,11 +179,21 @@ WAL directory, and start with a fresh one.
   per-entry `fsync` latency.
 - **Acknowledgement.** `Engine::submit` returns a `Commit` carrying a
   commitment handle. In-memory state advances immediately so the next command
-  plans against it, but **a client must not be told the command succeeded
+  plans against it, but **a venue must not be told the command succeeded
   until that handle resolves**. `submit_committed` does both. Single-instance,
   a record commits when it is locally fsynced; under replication (see
   `docs/replication.md`) commitment additionally requires quorum durability,
   and every visibility gate already reads the commit watermark.
+- **Sync levels.** What each group-commit boundary forces is configurable
+  (`WalTuning::sync`, server flag `--sync-level`), following Aeron Archive's
+  `sync.level`: `page-cache` (0) acknowledges from the OS page cache,
+  `barrier` (macOS `F_BARRIERFSYNC`) orders writes without forcing the device
+  cache, `data` (1, the default) is the classical fsynced WAL, `all` (2) adds
+  file metadata. Levels below `data` survive any process crash but can lose
+  the acknowledged tail on power failure; segment rotation, checkpoints, and
+  consensus hard state remain fully forced at every level. See
+  `docs/engine.md` for the trade-off table and `docs/replication.md` for what
+  weaker levels mean under quorum commitment.
 - **Poisoning.** If applying the engine's own record fails, the log and the
   process disagree about what that record means. The engine refuses all
   further work rather than serving state the log does not back; a restart
@@ -185,7 +204,7 @@ WAL directory, and start with a fresh one.
   `priority_sequence` order, so FIFO priority never depends on hash-map
   iteration order.
 - **Rejections are durable.** A refused command is journalled with its reason,
-  so a client's retry replays the same answer instead of being matched again.
+  so a venue's retry replays the same answer instead of being matched again.
 
 ## Testing
 
@@ -218,5 +237,5 @@ operation.
   balance queries and snapshots are recovery/reconciliation tools, not the
   normal user-facing read path.
 - **Terminal order ids are not retained.** Open orders are the authority. A
-  client that reuses a terminal order id gets a fresh order rather than an
+  venue that reuses a terminal order id gets a fresh order rather than an
   `orderExpired` rejection.

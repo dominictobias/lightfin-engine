@@ -172,7 +172,7 @@ pub fn visit_private_events(
         Record::Placed(placed) => {
             emit(AccountEvent::Reserved {
                 account_id: placed.account.0,
-                order_client_id: placed.order_id.client.0,
+                order_venue_id: placed.order_id.venue.0,
                 order_sequence: placed.order_id.sequence,
                 reservation_id: placed.reservation_id.0,
                 asset_id: placed.reserved_asset.0,
@@ -187,9 +187,9 @@ pub fn visit_private_events(
                     settlement(placed, maker_side, fill.quantity, quote);
                 emit(AccountEvent::Fill {
                     account_id: fill.maker_account.0,
-                    order_client_id: fill.maker_order_id.client.0,
+                    order_venue_id: fill.maker_order_id.venue.0,
                     order_sequence: fill.maker_order_id.sequence,
-                    counterparty_client_id: placed.order_id.client.0,
+                    counterparty_venue_id: placed.order_id.venue.0,
                     counterparty_order_sequence: placed.order_id.sequence,
                     market_id: placed.market_id.0,
                     side: wire_side(maker_side),
@@ -204,9 +204,9 @@ pub fn visit_private_events(
                 });
                 emit(AccountEvent::Fill {
                     account_id: placed.account.0,
-                    order_client_id: placed.order_id.client.0,
+                    order_venue_id: placed.order_id.venue.0,
                     order_sequence: placed.order_id.sequence,
-                    counterparty_client_id: fill.maker_order_id.client.0,
+                    counterparty_venue_id: fill.maker_order_id.venue.0,
                     counterparty_order_sequence: fill.maker_order_id.sequence,
                     market_id: placed.market_id.0,
                     side: wire_side(placed.side),
@@ -223,7 +223,7 @@ pub fn visit_private_events(
             if let Some(amount) = placed.taker_release {
                 emit(AccountEvent::Released {
                     account_id: placed.account.0,
-                    order_client_id: placed.order_id.client.0,
+                    order_venue_id: placed.order_id.venue.0,
                     order_sequence: placed.order_id.sequence,
                     reservation_id: placed.reservation_id.0,
                     asset_id: placed.reserved_asset.0,
@@ -233,7 +233,7 @@ pub fn visit_private_events(
         }
         Record::Cancelled(cancelled) => emit(AccountEvent::Released {
             account_id: cancelled.account.0,
-            order_client_id: cancelled.order_id.client.0,
+            order_venue_id: cancelled.order_id.venue.0,
             order_sequence: cancelled.order_id.sequence,
             reservation_id: cancelled.reservation_id.0,
             asset_id: cancelled.reserved_asset.0,

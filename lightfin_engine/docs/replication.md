@@ -8,7 +8,7 @@ behavior, and deployment requirements.
 
 High availability is an engine guarantee rather than a deployment suggestion:
 
-> Whenever a client has received `Committed`, that command survives every
+> Whenever a venue has received `Committed`, that command survives every
 > permitted single-node failure, partition, election, and restart — and no
 > externally visible effect ever comes from an uncommitted record.
 
@@ -50,12 +50,12 @@ The cluster uses the following components and policies:
   from the committed snapshot/log prefix — never by rolling memory backward.
   This matches the existing poison/fail-stop philosophy.
 - **Replica transport: TCP.** Persistent connections between the three nodes,
-  length-prefixed frames carrying Raft messages. UDP remains for the client
+  length-prefixed frames carrying Raft messages. UDP remains for the venue
   planes only. The in-flight replication window is bounded with a cap-and-shed
   policy, and framed reads are serialized.
 - **Followers redirect, not proxy.** The wire protocol uses
   `NotLeader { term, leader }`. The gateway retries with the
-  same `(client_id, sequence)`, and dedupe makes retry-after-failover return
+  same `(venue_id, sequence)`, and dedupe makes retry-after-failover return
   the original durable outcome, so redirection is clean and latency honest.
 - **Feed epochs come from the Raft term**, not wall clock. A new leader means
   a new epoch; consumers resnapshot and resume. Term is monotonic and durable.
@@ -89,13 +89,42 @@ The cluster uses the following components and policies:
 | Stage     | Meaning                                                         |
 | --------- | --------------------------------------------------------------- |
 | proposed  | Appended to the local WAL queue; applied to leader memory       |
-| durable   | fsynced locally (per node)                                      |
+| durable   | Forced to local storage per the WAL sync level (per node)       |
 | committed | Durable on a quorum; may become externally visible              |
 | applied   | Reflected in a node's engine state (leader: at propose time)    |
 | published | Ack sent; market-data and private effects emitted, in WAL order |
 
 Single-instance mode is the degenerate case: committed == locally durable.
 The same commitment gates are used in both modes.
+
+### Sync levels weaken "durable", and therefore "committed"
+
+"Durable" above means whatever the WAL's configured sync level forces (see
+`docs/engine.md`; default `data` = fsync). Running a cluster at a weaker
+level is the Aeron Cluster trade: at `page-cache`, quorum commitment means
+"in the OS page cache on a majority", and the group-commit boundary stops
+costing an fsync on every node.
+
+What survives depends on the failure, not on luck:
+
+- **Any number of process crashes: safe.** The page cache is kernel-owned,
+  so a crashed node recovers everything it acknowledged.
+- **Power loss / kernel panic on a minority, with the leader healthy:
+  safe.** The recovering node's forgotten tail is re-replicated from the
+  leader's log.
+- **Power loss on a node combined with leader failure: can lose committed
+  records.** Raft's safety proof assumes acked entries persist; a node that
+  forgets its acknowledged tail may then vote for a candidate whose log
+  lacks entries the old quorum committed. This is the scenario `data` buys
+  immunity from, per node.
+
+So the honest positioning: sync levels below `data` change RPO = 0 from
+"any power event" to "any minority of simultaneous power events while a
+leader survives" - reasonable when the three replicas are on separate
+failure domains with independent power, which is the deployment shape this
+design assumes anyway. Consensus hard state (term/vote/commit) is always
+fully forced regardless of the level, so elections themselves never rest on
+the page cache.
 
 ### Ready to serve commands
 
@@ -202,7 +231,7 @@ Three machines, independent local NVMe. Each host runs one Lightfin process
 under a `Restart=always` systemd unit — its whole job is to keep the process
 alive with backoff. It is told its own id and replication bind, and every
 peer as `--peer id=replication_addr@command_addr` — the command address is
-what a `NotLeader` redirect points a client at. One node may carry
+what a `NotLeader` redirect points a venue at. One node may carry
 `--force-leader` as a `bootstrap_campaign` hint so a fresh cluster elects
 promptly; it is not required and does not affect failover.
 

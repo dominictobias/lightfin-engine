@@ -7,7 +7,10 @@
 //! latency. Callers that need "this can't be considered done until it's
 //! durable" semantics simply await the [`DurabilityFuture`] returned
 //! alongside the assigned sequence number before acking further up the
-//! stack.
+//! stack. What each batch boundary forces to storage is configurable
+//! ([`SyncLevel`], Aeron Archive's `sync.level`): weaker levels trade
+//! power-loss durability of the acknowledged tail for a boundary that no
+//! longer costs an `fsync`.
 //!
 //! Every entry carries a consensus term alongside its index, and the log
 //! supports the two operations a replicated-log role adds to an append-only
@@ -38,7 +41,7 @@ pub use recovery::{
 pub use segment::{EntryKind, WalEntry};
 pub use writer::{
     DEFAULT_QUEUE_CAPACITY, DurabilityFuture, DurableWatermark, FSYNC_LATENCY_BUCKETS_MICROS,
-    FsyncLatencySnapshot, RecyclableDurabilityFuture, Wal, WalConfig, WalFaultInjector,
+    FsyncLatencySnapshot, RecyclableDurabilityFuture, SyncLevel, Wal, WalConfig, WalFaultInjector,
 };
 
 #[cfg(test)]
@@ -56,6 +59,7 @@ mod tests {
             flush_interval: Duration::from_millis(1),
             max_batch: 64,
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
+            sync: SyncLevel::Data,
         }
     }
 
@@ -115,6 +119,41 @@ mod tests {
         assert_eq!(seq, 3);
         durable.await.unwrap();
         assert_eq!(wal.durable_sequence(), 3);
+    }
+
+    /// Whatever the sync level forces at the batch boundary, the observable
+    /// contract is identical: acknowledgements resolve in order, the durable
+    /// watermark advances, segment rotation still works, and a clean close
+    /// leaves every acknowledged entry replayable. (What a test cannot
+    /// observe is the power-loss window - the process's own reads are served
+    /// from the same page cache a weaker level leaves the tail in.)
+    #[tokio::test]
+    async fn every_sync_level_acknowledges_and_recovers_appends() {
+        for sync in [
+            SyncLevel::PageCache,
+            SyncLevel::Barrier,
+            SyncLevel::Data,
+            SyncLevel::All,
+        ] {
+            let dir = tempdir().unwrap();
+            let wal = Wal::open(WalConfig {
+                sync,
+                ..config(dir.path())
+            })
+            .unwrap();
+            // Enough volume to cross the 4096-byte segment boundary, so the
+            // always-forced rotation path runs under every level.
+            for index in 0..200u64 {
+                wal.append(index.to_le_bytes().to_vec()).unwrap();
+            }
+            let last = wal.append_durable(b"tail".to_vec()).await.unwrap();
+            assert_eq!(wal.durable_sequence(), last, "{sync:?}");
+            wal.close().unwrap();
+
+            let entries = replay(dir.path()).unwrap();
+            assert_eq!(entries.len(), 201, "{sync:?}");
+            assert_eq!(entries.last().unwrap().payload, b"tail", "{sync:?}");
+        }
     }
 
     #[tokio::test]
@@ -261,7 +300,10 @@ mod tests {
         .await
         .unwrap();
         assert!(!watermark.reached(1));
-        assert!(matches!(wal.append(b"later".to_vec()), Err(WalError::Closed)));
+        assert!(matches!(
+            wal.append(b"later".to_vec()),
+            Err(WalError::Closed)
+        ));
     }
 
     #[test]
@@ -543,7 +585,11 @@ mod tests {
             40,
             "the durable head jumps to the snapshot boundary"
         );
-        assert_eq!(wal.term(), 7, "the snapshot term is stamped onto the writer");
+        assert_eq!(
+            wal.term(),
+            7,
+            "the snapshot term is stamped onto the writer"
+        );
         assert!(
             replay_after(dir.path(), Some(40)).unwrap().is_empty(),
             "the superseded prefix is gone"
@@ -554,7 +600,10 @@ mod tests {
         assert_eq!(snapshot.payload, b"state-at-40");
 
         // The streamed suffix resumes exactly after the boundary.
-        let seq = wal.append_durable(b"after-snapshot".to_vec()).await.unwrap();
+        let seq = wal
+            .append_durable(b"after-snapshot".to_vec())
+            .await
+            .unwrap();
         assert_eq!(seq, 41);
         assert_eq!(
             replay_after(dir.path(), Some(40)).unwrap(),

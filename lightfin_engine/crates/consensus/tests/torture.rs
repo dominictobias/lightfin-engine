@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use consensus::{DriverConfig, DriverError, Peer, ReplicaDriver, WalStorage};
 use engine::{
-    AccountId, Amount, AssetId, ClientId, Command, CommandId, Commit, Engine, EngineConfig,
-    Funding, Proposal, ReadError, ReplicatedLog, SCALE, VenueConfig, WalTuning,
+    AccountId, Amount, AssetId, Command, CommandId, Commit, Engine, EngineConfig, Funding,
+    Proposal, ReadError, ReplicatedLog, SCALE, VenueConfig, VenueId, WalTuning,
 };
 
 const BTC: AssetId = AssetId(1);
@@ -46,6 +46,7 @@ fn engine_config(dir: &Path) -> EngineConfig {
         flush_interval: Duration::from_millis(1),
         max_batch: 64,
         queue_capacity: wal::DEFAULT_QUEUE_CAPACITY,
+        sync: wal::SyncLevel::Data,
     };
     config
 }
@@ -58,6 +59,7 @@ fn wal_config(dir: &Path) -> wal::WalConfig {
         flush_interval: tuning.flush_interval,
         max_batch: tuning.max_batch,
         queue_capacity: tuning.queue_capacity,
+        sync: tuning.sync,
     }
 }
 
@@ -73,7 +75,7 @@ fn free_addresses() -> Vec<(u64, SocketAddr)> {
 
 fn deposit(sequence: u64, amount: u64) -> Command {
     Command::Deposit(Funding {
-        cmd_id: CommandId::new(ClientId(1), sequence),
+        cmd_id: CommandId::new(VenueId(1), sequence),
         account: ACCOUNT,
         asset: BTC,
         amount: Amount::from(amount * SCALE),
@@ -640,7 +642,7 @@ async fn crash_boundaries_and_rolling_restarts_preserve_the_ack_invariant() {
     cluster.assert_balance(&[2, 3], 5);
 
     // Locally durable but partitioned from quorum: its suffix is not visible
-    // after the crash and the same client command is safe to retry.
+    // after the crash and the same venue command is safe to retry.
     let root = tempfile::tempdir().unwrap();
     let addresses = free_addresses();
     let mut cluster = Cluster::boot(root.path(), &addresses).await;

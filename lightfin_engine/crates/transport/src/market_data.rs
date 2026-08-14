@@ -159,9 +159,9 @@ pub fn visit_public_events(
                     MarketEvent::Trade {
                         market_id: placed.market_id.0,
                         aggressor_side: side(placed.side),
-                        maker_client_id: fill.maker_order_id.client.0,
+                        maker_venue_id: fill.maker_order_id.venue.0,
                         maker_order_sequence: fill.maker_order_id.sequence,
-                        taker_client_id: placed.order_id.client.0,
+                        taker_venue_id: placed.order_id.venue.0,
                         taker_order_sequence: placed.order_id.sequence,
                         price: fill.price,
                         quantity: fill.quantity,
@@ -179,7 +179,7 @@ pub fn visit_public_events(
                     MarketEvent::OrderRested {
                         market_id: placed.market_id.0,
                         side: side(placed.side),
-                        order_client_id: placed.order_id.client.0,
+                        order_venue_id: placed.order_id.venue.0,
                         order_sequence: placed.order_id.sequence,
                         price: placed.price,
                         quantity: placed.resting_quantity,
@@ -193,7 +193,7 @@ pub fn visit_public_events(
                 0,
                 MarketEvent::OrderCancelled {
                     market_id: cancelled.market_id.0,
-                    order_client_id: cancelled.order_id.client.0,
+                    order_venue_id: cancelled.order_id.venue.0,
                     order_sequence: cancelled.order_id.sequence,
                     cancelled_quantity: cancelled.cancelled_quantity,
                 },

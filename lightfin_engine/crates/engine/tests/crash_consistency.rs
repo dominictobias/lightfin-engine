@@ -12,7 +12,7 @@ use std::time::Duration;
 use common::*;
 use engine::{Balance, Command, Engine, SCALE, Side};
 
-/// What a client can actually observe. Raw snapshot bytes are not canonical
+/// What a venue can actually observe. Raw snapshot bytes are not canonical
 /// (the state's `AHashMap`s seed their iteration order per process), so
 /// recovery equality is asserted over this projection instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +109,7 @@ async fn write_entries(dir: &Path, entries: &[Vec<u8>]) {
         flush_interval: Duration::from_millis(1),
         max_batch: 64,
         queue_capacity: wal::DEFAULT_QUEUE_CAPACITY,
+        sync: wal::SyncLevel::Data,
     })
     .unwrap();
     for entry in entries {
@@ -235,7 +236,7 @@ async fn recovery_is_crash_consistent_at_every_durable_boundary() {
 
 #[tokio::test]
 async fn a_crash_mid_lifecycle_lets_the_same_commands_be_retried_cleanly() {
-    // A client that never got its acknowledgement retries after the restart.
+    // A venue that never got its acknowledgement retries after the restart.
     // Whether or not its command survived, the retry must leave the venue in
     // the same place - never a double fill.
     let source = tempfile::tempdir().unwrap();
@@ -251,7 +252,7 @@ async fn a_crash_mid_lifecycle_lets_the_same_commands_be_retried_cleanly() {
 
         let mut engine = open(dir.path());
         // Replay every command from the start, exactly as a reconnecting set
-        // of clients would.
+        // of venues would.
         for command in lifecycle() {
             engine.submit_committed(command).await.unwrap();
         }
