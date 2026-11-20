@@ -311,7 +311,9 @@ impl Follower {
         let task = tokio::spawn(async move {
             while !stop_task.load(Ordering::Acquire) {
                 node.pump().await;
-                tokio::task::yield_now().await;
+                // DIAGNOSTIC: a short idle sleep instead of a busy yield, to
+                // test whether spin-polling starves the TCP peer I/O tasks.
+                tokio::time::sleep(Duration::from_micros(50)).await;
             }
             node.driver.shutdown().await;
         });
@@ -437,6 +439,213 @@ impl Cluster {
     }
 }
 
+/// A1 validation: the leader's driver pumps in its own task, decoupled from
+/// the submit loop. `submit` only queues proposals; the driver advances the
+/// commit watermark independently and continuously, instead of being pumped
+/// once per 256-command ingress batch. This models the production target where
+/// the consensus driver owns its own thread and the matching thread never
+/// blocks on it. Everything else (three real WALs, TCP peer plane, follower
+/// fsync + apply) is identical to `Cluster`.
+struct DecoupledCluster {
+    _root: TempDir,
+    engine: Engine,
+    committed: Arc<AtomicU64>,
+    leader_stop: Arc<AtomicBool>,
+    leader_task: JoinHandle<()>,
+    followers: [Follower; 2],
+    leader_counters: Arc<consensus::DriverCounters>,
+    follower_counters: Arc<consensus::DriverCounters>,
+    run_started: Option<Instant>,
+    run_commands: u64,
+}
+
+impl DecoupledCluster {
+    async fn boot(sync: SyncLevel) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let addresses = free_addresses();
+        let mut nodes = [
+            Node::start(1, root.path().join("node-1"), &addresses, sync).await,
+            Node::start(2, root.path().join("node-2"), &addresses, sync).await,
+            Node::start(3, root.path().join("node-3"), &addresses, sync).await,
+        ];
+
+        let started = Instant::now();
+        loop {
+            let [first, second, third] = &mut nodes;
+            tokio::join!(first.pump(), second.pump(), third.pump());
+            if nodes[0].driver.leader_ready() {
+                break;
+            }
+            assert!(
+                started.elapsed() < START_TIMEOUT,
+                "timed out electing the benchmark leader"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        for (index, node) in nodes.iter_mut().enumerate() {
+            node.open_engine(index == 0);
+        }
+        let [leader, follower_1, follower_2] = nodes;
+        let follower_counters = follower_1.driver.counters();
+        let followers = [Follower::spawn(follower_1), Follower::spawn(follower_2)];
+
+        // Split the leader: its engine stays on this task to receive `submit`s,
+        // while its driver self-pumps in its own task, advancing `committed`.
+        let Node {
+            mut driver,
+            engine,
+            committed,
+            ..
+        } = leader;
+        let leader_counters = driver.counters();
+        let engine = engine.expect("leader engine opened above");
+        let leader_stop = Arc::new(AtomicBool::new(false));
+        let stop = leader_stop.clone();
+        let leader_task = tokio::spawn(async move {
+            while !stop.load(Ordering::Acquire) {
+                // The leader already applied these speculatively at submit time;
+                // dropping them here matches `apply_committed` skipping them.
+                let _ = driver.poll().await.unwrap();
+                // DIAGNOSTIC: short idle sleep instead of a busy yield.
+                tokio::time::sleep(Duration::from_micros(50)).await;
+            }
+            driver.shutdown().await;
+        });
+
+        let mut cluster = Self {
+            _root: root,
+            engine,
+            committed,
+            leader_stop,
+            leader_task,
+            followers,
+            leader_counters,
+            follower_counters,
+            run_started: None,
+            run_commands: 0,
+        };
+
+        // Commit the venue binding proposed while the leader engine opened, and
+        // the two funding deposits, by waiting on the self-pumping watermark.
+        let binding = cluster.engine.applied_through();
+        cluster.wait_committed(binding).await;
+        cluster.fund().await;
+        cluster
+    }
+
+    async fn wait_committed(&self, sequence: u64) {
+        let started = Instant::now();
+        while self.committed.load(Ordering::Acquire) < sequence {
+            tokio::task::yield_now().await;
+            assert!(
+                started.elapsed() < START_TIMEOUT,
+                "timed out waiting for commit watermark"
+            );
+        }
+    }
+
+    async fn fund(&mut self) {
+        let maker = self
+            .engine
+            .submit(
+                Command::Deposit(Funding {
+                    cmd_id: CommandId::new(VenueId(0), 1),
+                    account: MAKER,
+                    asset: BTC,
+                    amount: u128::MAX / 4,
+                }),
+                0,
+            )
+            .unwrap();
+        let taker = self
+            .engine
+            .submit(
+                Command::Deposit(Funding {
+                    cmd_id: CommandId::new(VenueId(0), 2),
+                    account: TAKER,
+                    asset: USD,
+                    amount: u128::MAX / 4,
+                }),
+                0,
+            )
+            .unwrap();
+        debug_assert!(maker.sequence < taker.sequence);
+        self.wait_committed(taker.sequence).await;
+    }
+
+    async fn run(&mut self, commands: u64) {
+        // Bound how far submission may race ahead of the self-pumping driver so
+        // the bounded proposal channel (PROPOSAL_QUEUE) never overflows. This
+        // is backpressure, exactly as production applies it per venue; it keeps
+        // a deep pipeline without unbounded queueing.
+        const IN_FLIGHT_WINDOW: u64 = (PROPOSAL_QUEUE as u64) / 2;
+        let mut submitted = 0;
+        let mut last_sequence = self.engine.applied_through();
+        self.run_started = Some(Instant::now());
+        self.run_commands = commands;
+        while submitted < commands {
+            submitted += 1;
+            last_sequence = self.engine.submit(command(submitted), 0).unwrap().sequence;
+            if submitted % INGRESS_BATCH == 0 {
+                while last_sequence.saturating_sub(self.committed.load(Ordering::Acquire))
+                    > IN_FLIGHT_WINDOW
+                {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        self.wait_committed(last_sequence).await;
+    }
+
+    async fn shutdown(self) {
+        self.report_counters();
+        self.leader_stop.store(true, Ordering::Release);
+        self.leader_task.await.unwrap();
+        let [first, second] = self.followers;
+        tokio::join!(first.shutdown(), second.shutdown());
+        drop(self._root);
+    }
+
+    fn report_counters(&self) {
+        let elapsed = self
+            .run_started
+            .map(|at| at.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        let dump = |label: &str, c: &consensus::DriverCounters| {
+            let polls = c.polls.load(Ordering::Relaxed).max(1);
+            let readies = c.readies.load(Ordering::Relaxed);
+            let committed = c.committed.load(Ordering::Relaxed);
+            let proposals = c.proposals.load(Ordering::Relaxed);
+            let stepped = c.msgs_stepped.load(Ordering::Relaxed);
+            let sent = c.msgs_sent.load(Ordering::Relaxed);
+            let append_entries = c.append_entries.load(Ordering::Relaxed).max(1);
+            let append_nanos = c.append_nanos.load(Ordering::Relaxed);
+            let poll_nanos = c.poll_nanos.load(Ordering::Relaxed);
+            eprintln!(
+                "  [{label:>8}] polls={polls} readies={readies} ({:.1}%) \
+                 committed={committed} proposals={proposals} \
+                 stepped={stepped} sent={sent} \
+                 committed/poll={:.2} entries/ready={:.1} \
+                 append={:.1}us/batch poll_avg={:.1}us",
+                100.0 * readies as f64 / polls as f64,
+                committed as f64 / polls as f64,
+                append_entries as f64 / readies.max(1) as f64,
+                append_nanos as f64 / 1000.0 / readies.max(1) as f64,
+                poll_nanos as f64 / 1000.0 / polls as f64,
+            );
+        };
+        eprintln!(
+            "=== decoupled counters (run {:.3}s, {} cmds, {:.0}/s) ===",
+            elapsed,
+            self.run_commands,
+            self.run_commands as f64 / elapsed.max(1e-9),
+        );
+        dump("leader", &self.leader_counters);
+        dump("follower", &self.follower_counters);
+    }
+}
+
 fn committed_throughput(criterion: &mut Criterion) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -483,6 +692,29 @@ fn committed_throughput(criterion: &mut Criterion) {
             bencher.iter_custom(|iterations| {
                 runtime.block_on(async {
                     let mut cluster = Cluster::boot(sync).await;
+                    let started = Instant::now();
+                    cluster
+                        .run(
+                            iterations
+                                .checked_mul(COMMANDS_PER_ITERATION)
+                                .expect("benchmark command count overflow"),
+                        )
+                        .await;
+                    let elapsed = started.elapsed();
+                    cluster.shutdown().await;
+                    elapsed
+                })
+            });
+        });
+    }
+    for (name, sync) in [
+        ("three_node_raft_quorum_decoupled", SyncLevel::Data),
+        ("three_node_raft_page_cache_decoupled", SyncLevel::PageCache),
+    ] {
+        group.bench_function(name, |bencher| {
+            bencher.iter_custom(|iterations| {
+                runtime.block_on(async {
+                    let mut cluster = DecoupledCluster::boot(sync).await;
                     let started = Instant::now();
                     cluster
                         .run(

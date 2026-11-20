@@ -31,7 +31,9 @@ use raft::{GetEntriesContext, RaftState, Storage, StorageError};
 use thiserror::Error;
 use wal::{EntryKind, Wal, WalConfig, WalEntry};
 
-pub use driver::{CommittedEntry, DriverConfig, DriverError, Peer, ReplicaDriver};
+pub use driver::{
+    CommittedEntry, DriverConfig, DriverCounters, DriverError, Peer, ReplicaDriver,
+};
 
 #[derive(Debug, Error)]
 pub enum ConsensusError {

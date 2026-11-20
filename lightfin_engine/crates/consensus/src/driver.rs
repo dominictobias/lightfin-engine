@@ -53,6 +53,22 @@ const HEARTBEAT_TICKS: usize = 3;
 /// always reset a follower's clock before it times out.
 const ELECTION_TICKS: usize = 10;
 
+/// Maximum bytes of log entries per `MsgAppend`. **Critically non-zero:**
+/// raft-rs's default is `0`, and its `limit_size` treats a `0` limit as
+/// "exactly one entry per message", so a leader ships one entry per round
+/// trip and the in-flight window (`MAX_INFLIGHT_MSGS`) caps committed
+/// throughput at ~one wave of single entries per LAN round trip. With a real
+/// limit each `MsgAppend` batches thousands of ~100-byte records, so one round
+/// trip commits a whole batch. 1 MiB stays well under the peer frame cap
+/// (64 MiB) and the WAL entry bound.
+const MAX_SIZE_PER_MSG: u64 = 1024 * 1024;
+
+/// In-flight `MsgAppend` messages a leader may have unacked per follower before
+/// it must wait. With `MAX_SIZE_PER_MSG` batching entries, even a modest window
+/// pipelines far more than the old one-entry-per-message default did; the
+/// larger window just keeps the pipe full under bursty ingress.
+const MAX_INFLIGHT_MSGS: usize = 1024;
+
 #[derive(Debug, Clone)]
 pub struct Peer {
     pub id: u64,
@@ -108,6 +124,31 @@ pub struct CommittedEntry {
     pub payload: Vec<u8>,
 }
 
+/// Per-poll diagnostic counters. Cheap relaxed atomics so a driver on its own
+/// thread can expose them without locking. Used to localize the replicated-path
+/// throughput stall (see `docs/replication-throughput.md`).
+#[derive(Debug, Default)]
+pub struct DriverCounters {
+    /// Total `poll()` calls.
+    pub polls: AtomicU64,
+    /// Polls where `has_ready()` was true (real work happened).
+    pub readies: AtomicU64,
+    /// Proposals drained from the engine and proposed into raft.
+    pub proposals: AtomicU64,
+    /// Committed entries handed back to the caller.
+    pub committed: AtomicU64,
+    /// Inbound peer messages stepped.
+    pub msgs_stepped: AtomicU64,
+    /// Outbound peer messages dispatched (not shed).
+    pub msgs_sent: AtomicU64,
+    /// Entries appended to the local WAL across all ready cycles.
+    pub append_entries: AtomicU64,
+    /// Nanoseconds spent awaiting `storage.append` (the group-commit boundary).
+    pub append_nanos: AtomicU64,
+    /// Nanoseconds spent inside `poll()` in total (wall, including awaits).
+    pub poll_nanos: AtomicU64,
+}
+
 #[derive(Debug, Error)]
 pub enum DriverError {
     #[error(transparent)]
@@ -153,6 +194,13 @@ pub struct ReplicaDriver {
     /// replica the leader fast-forwarded past its compacted log; the caller
     /// rebuilds its engine from the freshly installed snapshot on disk.
     installed_snapshot: Option<u64>,
+    counters: Arc<DriverCounters>,
+    /// Diagnostic: when `LIGHTFIN_TRACE_COMMIT` is set, log the wall-clock gap
+    /// between consecutive commit-index advances to localize the per-batch
+    /// stall. Off by default (one env read at construction).
+    commit_trace: bool,
+    last_commit_index: u64,
+    last_commit_at: Instant,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -175,6 +223,10 @@ impl ReplicaDriver {
             heartbeat_tick: HEARTBEAT_TICKS,
             applied,
             pre_vote: true,
+            // Batch many entries per append and keep a deep in-flight window;
+            // the raft-rs defaults (0 / 256) ship one entry per round trip.
+            max_size_per_msg: MAX_SIZE_PER_MSG,
+            max_inflight_msgs: MAX_INFLIGHT_MSGS,
             // A leader that stops hearing from a quorum steps down on its own
             // election timeout, so a partitioned or superseded leader stops
             // acting as one. The server loop then rebuilds the deposed node's
@@ -219,8 +271,18 @@ impl ReplicaDriver {
             shed_messages: 0,
             confirmed_reads: Vec::new(),
             installed_snapshot: None,
+            counters: Arc::new(DriverCounters::default()),
+            commit_trace: std::env::var_os("LIGHTFIN_TRACE_COMMIT").is_some(),
+            last_commit_index: 0,
+            last_commit_at: Instant::now(),
             tasks,
         })
+    }
+
+    /// Shared diagnostic counters. Clone-able so a caller that moves the driver
+    /// onto its own thread can still read them.
+    pub fn counters(&self) -> Arc<DriverCounters> {
+        self.counters.clone()
     }
 
     /// One turn of the replication plane. Returns the newly committed
@@ -228,6 +290,8 @@ impl ReplicaDriver {
     /// catching-up leader; a live leader already applied them at propose
     /// time and `apply_committed` skips them).
     pub async fn poll(&mut self) -> Result<Vec<CommittedEntry>, DriverError> {
+        let poll_start = Instant::now();
+        self.counters.polls.fetch_add(1, Ordering::Relaxed);
         while self.last_tick.elapsed() >= self.tick_interval {
             self.node.tick();
             self.last_tick += self.tick_interval;
@@ -254,6 +318,7 @@ impl ReplicaDriver {
             if self.blocked_peers.contains(&message.from) {
                 continue;
             }
+            self.counters.msgs_stepped.fetch_add(1, Ordering::Relaxed);
             // Step errors (stale terms, unknown conf) are protocol noise,
             // not process faults.
             if let Err(error) = self.node.step(message) {
@@ -271,6 +336,7 @@ impl ReplicaDriver {
                     self.fail();
                     return Err(error.into());
                 }
+                self.counters.proposals.fetch_add(1, Ordering::Relaxed);
                 let assigned = self.node.raft.raft_log.last_index();
                 if assigned != proposal.sequence {
                     self.fail();
@@ -291,8 +357,12 @@ impl ReplicaDriver {
 
         let mut committed_entries = Vec::new();
         if !self.node.has_ready() {
+            self.counters
+                .poll_nanos
+                .fetch_add(poll_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return Ok(committed_entries);
         }
+        self.counters.readies.fetch_add(1, Ordering::Relaxed);
         let mut ready = self.node.ready();
 
         // Linearizable-read confirmations: a quorum has acknowledged this
@@ -327,9 +397,19 @@ impl ReplicaDriver {
         // Persistence obligations, in raft's required order: entries reach
         // the group-fsynced WAL and the hard state its file before any
         // message that acknowledges them is sent.
+        let append_start = Instant::now();
+        let appended = ready.entries().len() as u64;
         if let Err(error) = self.storage.append(ready.entries()).await {
             self.fail();
             return Err(error.into());
+        }
+        if appended > 0 {
+            self.counters
+                .append_entries
+                .fetch_add(appended, Ordering::Relaxed);
+            self.counters
+                .append_nanos
+                .fetch_add(append_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         if let Some(hard_state) = ready.hs() {
             let hard_state = hard_state.clone();
@@ -359,8 +439,28 @@ impl ReplicaDriver {
         self.dispatch(light.take_messages());
         self.node.advance_apply();
 
-        self.committed
-            .fetch_max(self.node.raft.raft_log.committed, Ordering::Release);
+        let commit_now = self.node.raft.raft_log.committed;
+        self.committed.fetch_max(commit_now, Ordering::Release);
+        if self.commit_trace && commit_now > self.last_commit_index {
+            let now = Instant::now();
+            let gap = now.duration_since(self.last_commit_at);
+            eprintln!(
+                "COMMITGAP node={} gap_us={} advanced={} to={} leader={}",
+                self.node.raft.id,
+                gap.as_micros(),
+                commit_now - self.last_commit_index,
+                commit_now,
+                self.node.raft.state == StateRole::Leader,
+            );
+            self.last_commit_index = commit_now;
+            self.last_commit_at = now;
+        }
+        self.counters
+            .committed
+            .fetch_add(committed_entries.len() as u64, Ordering::Relaxed);
+        self.counters
+            .poll_nanos
+            .fetch_add(poll_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Ok(committed_entries)
     }
 
@@ -489,6 +589,8 @@ impl ReplicaDriver {
             };
             if outbound.try_send(message).is_err() {
                 self.shed_messages += 1;
+            } else {
+                self.counters.msgs_sent.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
