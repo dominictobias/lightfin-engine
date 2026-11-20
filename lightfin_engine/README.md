@@ -35,8 +35,11 @@ retries are handled by a bounded per-venue dedupe window at command ingress.
   committed balance reads, sequenced public and private event publication, and
   WAL-derived replay.
 - `crates/consensus` - Raft integration (raft-rs): the WAL as the durable
-  Raft log store, the TCP peer plane, and the replica driver that turns
-  quorum commit into the engine's visibility gate; see `docs/replication.md`.
+  Raft log store, the TCP peer plane, the replica driver that turns quorum
+  commit into the engine's visibility gate, and the `DriverService` that runs
+  it off the matching thread; see `docs/replication.md`.
+- `crates/loadgen` - `lightfin-loadgen`, a UDP command-plane load generator
+  that measures committed throughput and latency; see `docs/ec2-cluster.md`.
 - `config/venue.example.toml` - example venue configuration.
 
 ## Order types

@@ -746,6 +746,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightfin-loadgen"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "lightfin-protocol",
+ "socket2",
+]
+
+[[package]]
 name = "lightfin-protocol"
 version = "0.1.0"
 dependencies = [

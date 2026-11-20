@@ -99,6 +99,17 @@ struct Args {
     #[arg(long, default_value = "data", value_parser = parse_sync_level)]
     sync_level: wal::SyncLevel,
 
+    /// WAL group-commit flush interval, microseconds. The group-commit thread
+    /// forces a batch at least this often; a smaller value lowers commit
+    /// latency at the cost of more flushes. Omit to use the WAL default.
+    #[arg(long)]
+    flush_micros: Option<u64>,
+
+    /// Maximum records per WAL group-commit batch. A larger batch amortizes the
+    /// flush over more records under load. Omit to use the WAL default.
+    #[arg(long)]
+    max_batch: Option<usize>,
+
     /// This node's consensus id. Enables replicated mode together with
     /// `--repl-bind` and `--peer`.
     #[arg(long, requires = "repl_bind")]
@@ -204,6 +215,12 @@ fn main() -> anyhow::Result<()> {
     } else {
         let mut engine_config = EngineConfig::new(&args.data_dir, venue);
         engine_config.wal.sync = args.sync_level;
+    if let Some(micros) = args.flush_micros {
+        engine_config.wal.flush_interval = Duration::from_micros(micros);
+    }
+    if let Some(batch) = args.max_batch {
+        engine_config.wal.max_batch = batch;
+    }
         let engine = Engine::open(engine_config).context("opening engine")?;
         let server = build_server(engine, &args)?;
         runtime.block_on(run_local(server, &args))
@@ -274,6 +291,12 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
     let repl_bind = args.repl_bind.expect("clap enforces repl_bind");
     let mut engine_config = EngineConfig::new(&args.data_dir, venue);
     engine_config.wal.sync = args.sync_level;
+    if let Some(micros) = args.flush_micros {
+        engine_config.wal.flush_interval = Duration::from_micros(micros);
+    }
+    if let Some(batch) = args.max_batch {
+        engine_config.wal.max_batch = batch;
+    }
 
     let consensus_peers: Vec<Peer> = args
         .peers

@@ -1,0 +1,16 @@
+[package]
+name = "lightfin-loadgen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UDP command-plane load generator for measuring Lightfin committed throughput and latency"
+
+[[bin]]
+name = "lightfin-loadgen"
+path = "src/main.rs"
+
+[dependencies]
+lightfin-protocol = { path = "../protocol" }
+clap = { workspace = true }
+anyhow = { workspace = true }
+socket2 = "0.6"
