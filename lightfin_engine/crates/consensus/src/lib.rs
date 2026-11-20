@@ -22,6 +22,7 @@
 
 mod driver;
 mod peer;
+mod service;
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -34,6 +35,7 @@ use wal::{EntryKind, Wal, WalConfig, WalEntry};
 pub use driver::{
     CommittedEntry, DriverConfig, DriverCounters, DriverError, Peer, ReplicaDriver,
 };
+pub use service::{DriverService, DriverShared};
 
 #[derive(Debug, Error)]
 pub enum ConsensusError {

@@ -36,7 +36,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use clap::Parser;
-use consensus::{DriverConfig, Peer, ReplicaDriver, WalStorage};
+use consensus::{CommittedEntry, DriverConfig, DriverService, DriverShared, Peer, WalStorage};
 use engine::{Engine, EngineConfig, ReplicatedLog, VenueConfig};
 use lightfin_transport::{MarketDataPublisher, PrivateDataPublisher, UdpServer, UdpServerConfig};
 
@@ -322,7 +322,11 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
 
     let mut driver_config = DriverConfig::new(node_id, repl_bind, consensus_peers);
     driver_config.bootstrap_campaign = args.force_leader;
-    let mut driver = ReplicaDriver::start(
+    // The consensus driver runs on its own thread (see
+    // `docs/replication-throughput.md`, A1). The matching loop below never
+    // blocks on it: it submits commands, reads the published `DriverShared`
+    // view, drains committed records, and reads the commit watermark.
+    let service = DriverService::spawn(
         driver_config,
         storage.clone(),
         replay_through,
@@ -330,8 +334,7 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
         committed.clone(),
         failed.clone(),
     )
-    .await
-    .context("starting consensus driver")?;
+    .context("starting consensus service")?;
     tracing::info!(node_id, %repl_bind, bootstrap_campaign = args.force_leader, "replication plane ready");
 
     // The command plane binds once for the process's whole life. The engine
@@ -341,7 +344,7 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
     // rebuilt from the committed prefix and let the loop promote us if and
     // when we win leadership.
     let follower = open_follower_engine(
-        &driver,
+        service.shared(),
         &storage,
         &engine_config,
         &proposal_tx,
@@ -354,6 +357,9 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
     // are served, so a deposed or partitioned leader cannot answer stale.
     server.set_confirm_reads(true);
     let mut serving = false;
+    let mut snapshot_gen = service.shared().installed_snapshot_generation();
+    let mut committed_buf: Vec<CommittedEntry> = Vec::new();
+    let mut confirmed_buf: Vec<(u64, u64)> = Vec::new();
 
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -362,16 +368,19 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
 
     loop {
         let received = server.poll(now_millis())?.received;
-        let entries = driver.poll().await.context("replication")?;
+        let shared = service.shared();
 
         // Snapshot transfer: a replica that fell behind the leader's compacted
-        // log is fast-forwarded by the leader's snapshot. Its local engine is
-        // now stale, so rebuild it from the freshly installed snapshot on disk
-        // before applying the streamed suffix. A snapshot only ever lands on a
-        // follower, so this also drops any serving state.
-        if let Some(index) = driver.take_installed_snapshot() {
+        // log is fast-forwarded by the leader's snapshot. The service installs
+        // it and bumps the generation; our engine is now stale, so rebuild it
+        // from the freshly installed snapshot on disk before applying the
+        // streamed suffix. A snapshot only ever lands on a follower, so this
+        // also drops any serving state.
+        let current_gen = shared.installed_snapshot_generation();
+        if current_gen != snapshot_gen {
+            snapshot_gen = current_gen;
             let follower = open_follower_engine(
-                &driver,
+                shared,
                 &storage,
                 &engine_config,
                 &proposal_tx,
@@ -381,7 +390,7 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
             server.swap_engine(follower);
             serving = false;
             tracing::warn!(
-                snapshot_index = index,
+                snapshot_index = shared.installed_snapshot_index(),
                 "installed a consensus snapshot; rebuilt engine from it"
             );
         }
@@ -391,9 +400,9 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
         // term barrier is committed (`leader_ready`). A deposed leader
         // rebuilds a follower engine from the committed prefix - discarding
         // the speculative suffix it can no longer commit - and stops serving.
-        if serving && !driver.is_leader() {
+        if serving && !shared.is_leader() {
             let follower = open_follower_engine(
-                &driver,
+                shared,
                 &storage,
                 &engine_config,
                 &proposal_tx,
@@ -403,12 +412,12 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
             server.swap_engine(follower);
             serving = false;
             tracing::warn!(
-                term = driver.term(),
+                term = shared.term(),
                 "stepped down; rebuilt engine from the committed prefix"
             );
-        } else if !serving && driver.leader_ready() {
+        } else if !serving && shared.leader_ready() {
             let leader = open_leader_engine(
-                &driver,
+                shared,
                 &storage,
                 &engine_config,
                 &proposal_tx,
@@ -419,20 +428,20 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
             // The feed stream epoch is the raft term: a new leader is a new
             // epoch, so consumers resnapshot and resume rather than trusting
             // packet sequences across the leadership change.
-            server.set_stream_epoch(driver.term());
+            server.set_stream_epoch(shared.term());
             serving = true;
             tracing::info!(
-                term = driver.term(),
+                term = shared.term(),
                 "leadership established; serving command plane"
             );
         }
 
         // Publish the current consensus view so the command plane serves as
         // leader or redirects with `NotLeader` to wherever leadership now is.
-        let leader_id = driver.leader_id();
+        let leader_id = shared.leader_id();
         server.set_leadership(
             serving,
-            driver.term(),
+            shared.term(),
             leader_id,
             leader_addresses.get(&leader_id).copied(),
         );
@@ -440,17 +449,22 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
         // Linearizable committed reads: hand each queued read a ReadIndex, and
         // feed back confirmations for the transport to serve on a later poll.
         for token in server.take_unsubmitted_read_tokens() {
-            driver.request_read_index(token);
+            service.request_read(token);
         }
-        for (token, read_index) in driver.take_confirmed_reads() {
+        confirmed_buf.clear();
+        service.drain_confirmed_reads(&mut confirmed_buf);
+        for (token, read_index) in confirmed_buf.drain(..) {
             server.confirm_read(token, read_index);
         }
 
-        let applied_any = !entries.is_empty();
-        for entry in entries {
-            // A live leader applied these speculatively at propose time; a
-            // follower (or a just-rebuilt engine) applies them here.
-            // `apply_committed` skips anything at or below `applied_through`.
+        // Apply committed records handed back by the service. A live leader
+        // applied these speculatively at propose time; a follower (or a
+        // just-rebuilt engine) applies them here. `apply_committed` skips
+        // anything at or below `applied_through`.
+        committed_buf.clear();
+        service.drain_committed(&mut committed_buf);
+        let applied_any = !committed_buf.is_empty();
+        for entry in committed_buf.drain(..) {
             server
                 .apply_committed(entry.index, &entry.payload)
                 .context("applying committed record")?;
@@ -465,13 +479,13 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
             biased;
             _ = &mut ctrl_c => break,
             _ = checkpoint.tick() => {
-                checkpoint_replicated(&mut driver, server.engine()).await;
+                checkpoint_replicated(&service, server.engine());
             }
             _ = tokio::time::sleep(wait) => {}
         }
     }
 
-    driver.shutdown().await;
+    service.shutdown();
     tracing::info!("shutdown complete");
     Ok(())
 }
@@ -479,9 +493,11 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
 /// Opens a leader engine numbering the next log index from the current head,
 /// replaying through the commit index. `propose_binding` is true so a fresh
 /// cluster's first leader writes the venue binding; a re-elected leader finds
-/// it already committed and does not re-propose.
+/// it already committed and does not re-propose. The head and commit index come
+/// from the service's published view - safe to read here because leadership is
+/// only opened at `leader_ready`, when nothing is in flight to move them.
 fn open_leader_engine(
-    driver: &ReplicaDriver,
+    shared: &DriverShared,
     storage: &WalStorage,
     config: &EngineConfig,
     proposals: &std::sync::mpsc::SyncSender<engine::Proposal>,
@@ -490,29 +506,29 @@ fn open_leader_engine(
 ) -> anyhow::Result<engine::Engine> {
     let log = ReplicatedLog::new(
         storage.shared_wal(),
-        driver.last_index() + 1,
+        shared.last_index() + 1,
         proposals.clone(),
         PROPOSAL_QUEUE_CAPACITY,
         committed.clone(),
         failed.clone(),
     );
-    engine::Engine::open_replicated(config.clone(), log, driver.commit_index(), true)
+    engine::Engine::open_replicated(config.clone(), log, shared.commit_index(), true)
         .context("opening leader engine")
 }
 
 /// Opens a follower engine that only applies committed records. Replay stops
 /// at the commit index (bounded by the local head), so a deposed leader's
-/// uncommitted speculative suffix never shapes visible state; the driver
+/// uncommitted speculative suffix never shapes visible state; the service
 /// re-feeds those records if and when raft commits them.
 fn open_follower_engine(
-    driver: &ReplicaDriver,
+    shared: &DriverShared,
     storage: &WalStorage,
     config: &EngineConfig,
     proposals: &std::sync::mpsc::SyncSender<engine::Proposal>,
     committed: &Arc<AtomicU64>,
     failed: &Arc<AtomicU64>,
 ) -> anyhow::Result<engine::Engine> {
-    let replay_through = driver.commit_index().min(storage.last_log_index());
+    let replay_through = shared.commit_index().min(storage.last_log_index());
     let log = ReplicatedLog::new(
         storage.shared_wal(),
         storage.last_log_index() + 1,
@@ -526,23 +542,22 @@ fn open_follower_engine(
 }
 
 /// Checkpoints committed state when the engine is quiesced (applied ==
-/// commit). Under sustained ingress on a leader the speculative gap rarely
-/// closes at the timer tick; skipping is safe - only segment reclamation is
-/// deferred, never correctness.
-async fn checkpoint_replicated(driver: &mut ReplicaDriver, engine: &Engine) {
-    if engine.applied_through() != driver.commit_index() {
+/// commit). The engine owns the state, so it serializes it here and hands the
+/// bytes to the service thread to compact under. Under sustained ingress on a
+/// leader the speculative gap rarely closes at the timer tick; skipping is
+/// safe - only segment reclamation is deferred, never correctness.
+fn checkpoint_replicated(service: &DriverService, engine: &Engine) {
+    let commit = service.shared().commit_index();
+    if engine.applied_through() != commit {
         tracing::debug!(
             applied = engine.applied_through(),
-            commit = driver.commit_index(),
+            commit,
             "skipping checkpoint: not quiesced"
         );
         return;
     }
     match engine.committed_state_bytes() {
-        Ok((applied, bytes)) => match driver.checkpoint(applied, &bytes).await {
-            Ok(sequence) => tracing::info!(committed_through = sequence, "checkpoint"),
-            Err(error) => tracing::warn!(%error, "checkpoint failed"),
-        },
+        Ok((applied, bytes)) => service.request_checkpoint(applied, bytes),
         Err(error) => tracing::warn!(%error, "checkpoint state serialization failed"),
     }
 }

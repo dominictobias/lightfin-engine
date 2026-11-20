@@ -165,6 +165,9 @@ pub enum DriverError {
 
     #[error("a checkpoint requires applied == commit; applied {applied}, commit {commit}")]
     NotQuiesced { applied: u64, commit: u64 },
+
+    #[error("consensus service failed to start: {0}")]
+    StartFailed(String),
 }
 
 pub struct ReplicaDriver {

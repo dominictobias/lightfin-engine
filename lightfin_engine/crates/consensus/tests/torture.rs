@@ -564,7 +564,12 @@ async fn disk_stall_and_disk_full_fail_closed_on_each_role() {
     let sequence = commit.sequence;
     cluster.node_mut(1).pump().await.unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // The follower only has to *eventually* attempt the append and hit the
+    // injected ENOSPC; a wall-clock bound just guards against a hang. Keep it
+    // generous so a slow/contended run (debug builds under parallel test load)
+    // does not fail a correctness test on scheduling latency. Matches the
+    // DRIVE_TIMEOUT philosophy used elsewhere in this suite.
+    let deadline = Instant::now() + DRIVE_TIMEOUT;
     loop {
         match cluster.node_mut(3).pump().await {
             Ok(()) => {

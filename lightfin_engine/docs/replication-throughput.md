@@ -7,6 +7,26 @@ single-node committed throughput and three-node quorum-committed throughput,
 sequencer / primary-backup redesign (Option B); both are deliberately out of
 scope here.
 
+### Progress
+
+- **Config fix — done** (commit "Fix raft message batching…"). `max_size_per_msg`
+  `0 -> 1 MiB`, `max_inflight_msgs` `256 -> 1024`. ~15-17x on the decoupled
+  path. See the diagnosis below.
+- **A1 (decouple the driver) — done.** `DriverService` runs the `ReplicaDriver`
+  on its own thread (a 2-worker runtime) behind `DriverShared` atomics + a
+  committed-entry channel; `main.rs`'s matching loop no longer `.await`s the
+  driver. New `tests/service.rs` proves 3-node commit + follower convergence
+  through the service. End-to-end committed throughput through the real service
+  path: **~39 K/s** (page-cache), up from the coupled baseline's 10.5 K/s — the
+  full ~4x the diagnosis predicted. All torture/cluster suites green in release.
+  - *Note:* the torture suite uses wall-clock deadlines and is timing-flaky
+    under heavy **parallel debug** load (`cargo test --workspace` in debug). It
+    is rock-solid in release (6/6 repeated runs) and when run alone in debug
+    (12/12). Run the heavy timing suites in release (or with bounded
+    `--test-threads`); the one clearly-tight deadline (a 2 s ENOSPC bound) was
+    widened to `DRIVE_TIMEOUT`.
+- **Next:** transport bake-off, on a real multi-host LAN (A3).
+
 ## The diagnosis
 
 Measured on this machine (`README.md`, committed-throughput bench):
