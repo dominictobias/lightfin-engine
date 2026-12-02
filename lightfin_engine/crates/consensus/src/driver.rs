@@ -34,7 +34,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use engine::Proposal;
-use raft::prelude::{Config as RaftConfig, Message, RawNode};
+use raft::prelude::{Config as RaftConfig, Entry, Message, MessageType, RawNode};
 use raft::{StateRole, Storage as _};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -163,7 +163,7 @@ pub enum DriverError {
     #[error("engine proposal for sequence {expected} landed at raft index {assigned}")]
     ProposalDiverged { expected: u64, assigned: u64 },
 
-    #[error("a checkpoint requires applied == commit; applied {applied}, commit {commit}")]
+    #[error("a checkpoint requires applied <= commit; applied {applied}, commit {commit}")]
     NotQuiesced { applied: u64, commit: u64 },
 
     #[error("consensus service failed to start: {0}")]
@@ -197,6 +197,8 @@ pub struct ReplicaDriver {
     /// replica the leader fast-forwarded past its compacted log; the caller
     /// rebuilds its engine from the freshly installed snapshot on disk.
     installed_snapshot: Option<u64>,
+    /// Whether the last poll had raft work (a ready to process).
+    active: bool,
     counters: Arc<DriverCounters>,
     /// Diagnostic: when `LIGHTFIN_TRACE_COMMIT` is set, log the wall-clock gap
     /// between consecutive commit-index advances to localize the per-batch
@@ -230,6 +232,9 @@ impl ReplicaDriver {
             // the raft-rs defaults (0 / 256) ship one entry per round trip.
             max_size_per_msg: MAX_SIZE_PER_MSG,
             max_inflight_msgs: MAX_INFLIGHT_MSGS,
+            // Appends raft queues to the same follower within one ready (a
+            // proposal batch, then more after each ack) merge into one.
+            batch_append: true,
             // A leader that stops hearing from a quorum steps down on its own
             // election timeout, so a partitioned or superseded leader stops
             // acting as one. The server loop then rebuilds the deposed node's
@@ -274,6 +279,7 @@ impl ReplicaDriver {
             shed_messages: 0,
             confirmed_reads: Vec::new(),
             installed_snapshot: None,
+            active: false,
             counters: Arc::new(DriverCounters::default()),
             commit_trace: std::env::var_os("LIGHTFIN_TRACE_COMMIT").is_some(),
             last_commit_index: 0,
@@ -334,20 +340,50 @@ impl ReplicaDriver {
         // before opening it), and proposing as a non-leader would drop
         // records the engine already applied speculatively.
         if self.node.raft.state == StateRole::Leader {
+            // Everything queued is proposed as one multi-entry `MsgPropose`
+            // (exactly what `RawNode::propose` steps, one entry at a time):
+            // raft broadcasts one append per follower per batch instead of
+            // one per entry. Raft assigns the batch dense indexes from
+            // `last_index + 1`, so each proposal's sequence is checked first.
+            let mut next_index = self.node.raft.raft_log.last_index() + 1;
+            let mut entries = Vec::new();
             while let Ok(proposal) = self.proposals.try_recv() {
-                if let Err(error) = self.node.propose(vec![], proposal.payload.to_vec()) {
-                    self.fail();
-                    return Err(error.into());
-                }
-                self.counters.proposals.fetch_add(1, Ordering::Relaxed);
-                let assigned = self.node.raft.raft_log.last_index();
-                if assigned != proposal.sequence {
+                if proposal.sequence != next_index {
                     self.fail();
                     return Err(DriverError::ProposalDiverged {
                         expected: proposal.sequence,
+                        assigned: next_index,
+                    });
+                }
+                entries.push(Entry {
+                    data: proposal.payload.to_vec(),
+                    ..Default::default()
+                });
+                next_index += 1;
+            }
+            if !entries.is_empty() {
+                let proposed = entries.len() as u64;
+                let mut message = Message {
+                    from: self.node.raft.id,
+                    ..Default::default()
+                };
+                message.set_msg_type(MessageType::MsgPropose);
+                message.set_entries(entries);
+                if let Err(error) = self.node.step(message) {
+                    self.fail();
+                    return Err(error.into());
+                }
+                let assigned = self.node.raft.raft_log.last_index();
+                if assigned != next_index - 1 {
+                    self.fail();
+                    return Err(DriverError::ProposalDiverged {
+                        expected: next_index - 1,
                         assigned,
                     });
                 }
+                self.counters
+                    .proposals
+                    .fetch_add(proposed, Ordering::Relaxed);
             }
         } else {
             // A deposed leader may have proposals queued by an engine that has
@@ -359,7 +395,8 @@ impl ReplicaDriver {
         }
 
         let mut committed_entries = Vec::new();
-        if !self.node.has_ready() {
+        self.active = self.node.has_ready();
+        if !self.active {
             self.counters
                 .poll_nanos
                 .fetch_add(poll_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -401,8 +438,11 @@ impl ReplicaDriver {
         // the group-fsynced WAL and the hard state its file before any
         // message that acknowledges them is sent.
         let append_start = Instant::now();
-        let appended = ready.entries().len() as u64;
-        if let Err(error) = self.storage.append(ready.entries()).await {
+        // raft marks entries stable from its own record of the ready, so the
+        // payloads can move into the WAL.
+        let entries = ready.take_entries();
+        let appended = entries.len() as u64;
+        if let Err(error) = self.storage.append(entries).await {
             self.fail();
             return Err(error.into());
         }
@@ -425,9 +465,9 @@ impl ReplicaDriver {
 
         let mut light = self.node.advance(ready);
         if let Some(commit) = light.commit_index() {
-            // Persist the advanced commit so a restart's replay bound
-            // covers it; entries below it are already fsynced (their
-            // append completed before this advance).
+            // Record the advanced commit as the restart replay hint (persisted
+            // lazily); entries below it are already durable (their append
+            // completed before this advance).
             let hard_state = raft::prelude::HardState {
                 term: self.node.raft.term,
                 vote: self.node.raft.vote,
@@ -478,6 +518,12 @@ impl ReplicaDriver {
 
     pub fn is_leader(&self) -> bool {
         self.node.raft.state == StateRole::Leader
+    }
+
+    /// Whether the last [`Self::poll`] had raft work, for the caller's idle
+    /// strategy.
+    pub fn was_active(&self) -> bool {
+        self.active
     }
 
     pub fn term(&self) -> u64 {
@@ -546,15 +592,16 @@ impl ReplicaDriver {
     }
 
     /// Snapshots committed engine state at `applied` and compacts the log
-    /// through it. The caller quiesces first: `applied` must equal the
-    /// commit index so no speculative or uncommitted state can be covered.
+    /// through it. `applied` must not exceed the commit index, so no
+    /// speculative or uncommitted state can be covered; the commit index may
+    /// have moved past it since the caller serialized.
     pub async fn checkpoint(
         &mut self,
         applied: u64,
         state_bytes: &[u8],
     ) -> Result<u64, DriverError> {
         let commit = self.node.raft.raft_log.committed;
-        if applied != commit {
+        if applied > commit {
             return Err(DriverError::NotQuiesced { applied, commit });
         }
         if applied == 0 || applied <= self.storage.first_index()?.saturating_sub(1) {
@@ -567,9 +614,12 @@ impl ReplicaDriver {
         Ok(applied)
     }
 
-    /// Stops the peer tasks. The node's durable state needs no shutdown
-    /// step - every obligation was persisted inside `poll`.
+    /// Stops the peer tasks. Every safety obligation was persisted inside
+    /// `poll`; only the deferred commit hint is flushed here.
     pub async fn shutdown(mut self) {
+        if let Err(error) = self.storage.flush_hard_state() {
+            tracing::warn!(%error, "flushing the commit hint at shutdown failed");
+        }
         for task in self.tasks.drain(..) {
             task.abort();
             let _ = task.await;

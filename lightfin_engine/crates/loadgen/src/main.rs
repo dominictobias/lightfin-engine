@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow, bail};
 use clap::Parser;
 use lightfin_protocol as wire;
+use lightfin_transport::udp;
 
 /// The engine's fixed-point scale (1e8). Decimal `--price`/`--quantity` are
 /// converted to this, matching the venue config's conversion.
@@ -100,6 +101,12 @@ struct Args {
     /// burst of acks is not dropped by the kernel.
     #[arg(long, default_value_t = 16 * 1024 * 1024)]
     sockbuf: usize,
+
+    /// Commands packed back to back into each datagram (capped by what fits
+    /// in `MAX_PACKED_DATAGRAM_LEN`; 21 place commands do). 1 sends one
+    /// command per datagram.
+    #[arg(long, default_value_t = 21)]
+    frames_per_datagram: usize,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -144,12 +151,16 @@ fn main() -> anyhow::Result<()> {
 /// resting sell, odd is the taker's crossing buy. `sequence` is both the
 /// command sequence and the order sequence (so order ids are unique).
 fn place_request(args: &Args, price: u64, quantity: u64, i: u64, sequence: u64) -> wire::Request {
-    let maker = i % 2 == 0;
+    let maker = i.is_multiple_of(2);
     wire::Request::Place(wire::PlaceOrder {
         order_sequence: sequence,
         account_id: if maker { args.maker } else { args.taker },
         market_id: args.market_id,
-        side: if maker { wire::Side::Sell } else { wire::Side::Buy },
+        side: if maker {
+            wire::Side::Sell
+        } else {
+            wire::Side::Buy
+        },
         order_type: wire::OrderType::Limit,
         time_in_force: wire::TimeInForce::GoodTilCancelled,
         post_only: false,
@@ -235,16 +246,27 @@ fn run_load(
     let mut last_progress = Instant::now();
     let mut last_report = Instant::now();
 
-    let mut send_buf = [0u8; wire::MAX_COMMAND_DATAGRAM_LEN];
-    let mut recv_buf = [0u8; wire::MAX_DATAGRAM_LEN];
+    let per_datagram = args.frames_per_datagram.max(1);
+    let mut encoded = vec![[0u8; wire::MAX_PACKED_DATAGRAM_LEN]; udp::BATCH];
+    let mut encoded_len = [0usize; udp::BATCH];
+    let mut encoded_frames = [0u64; udp::BATCH];
+    let mut sender = udp::SendBatch::new();
+    let mut receiver = udp::RecvBatch::new(wire::MAX_PACKED_DATAGRAM_LEN);
     let stall = Duration::from_millis(args.stall_ms);
 
     while base <= last_seq {
         // 1. Drain all available responses.
         loop {
-            match socket.recv_from(&mut recv_buf) {
-                Ok((n, _)) => {
-                    let Ok(frame) = wire::decode_response(&recv_buf[..n]) else {
+            let received = receiver.recv(socket, udp::BATCH).context("recv")?;
+            if received == 0 {
+                break;
+            }
+            for index in 0..received {
+                for frame in wire::frames(receiver.get(index).0) {
+                    let Ok(frame) = frame else {
+                        break;
+                    };
+                    let Ok(frame) = wire::decode_response(frame) else {
                         continue;
                     };
                     match frame.message {
@@ -271,9 +293,7 @@ fn run_load(
                                 last_progress = Instant::now();
                             }
                         }
-                        wire::Response::NotApplied {
-                            expected_sequence,
-                        } => {
+                        wire::Response::NotApplied { expected_sequence } => {
                             // The node has a gap; rewind the send pointer so we
                             // resend from what it expects. Already-committed
                             // resends replay their recorded outcome (dedupe).
@@ -305,8 +325,6 @@ fn run_load(
                         _ => {}
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e).context("recv_from"),
             }
         }
 
@@ -317,27 +335,55 @@ fn run_load(
             last_progress = Instant::now();
         }
 
-        // 3. Fill the window. In-flight = sent_upto + 1 - base (base <=
+        // 3. Fill the window: commands packed into datagrams, a batch of
+        // datagrams per syscall. In-flight = sent_upto + 1 - base (base <=
         // sent_upto + 1 always), computed without underflow.
         while sent_upto < last_seq && (sent_upto + 1 - base) < window {
-            let seq = sent_upto + 1;
-            let i = seq - FIRST_PLACE_SEQ;
-            let request = place_request(args, price, quantity, i, seq);
-            let frame = wire::Frame {
-                venue_id: args.venue_id,
-                sequence: seq,
-                message: request,
-            };
-            let len = wire::encode_request(&frame, &mut send_buf)
-                .map_err(|e| anyhow!("encoding place command: {e:?}"))?;
-            match socket.send_to(&send_buf[..len], *leader) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e).context("send_to"),
+            let room = (window - (sent_upto + 1 - base))
+                .min(last_seq - sent_upto)
+                .min((udp::BATCH * per_datagram) as u64);
+            let last = sent_upto + room;
+            let mut seq = sent_upto + 1;
+            let mut count = 0;
+            while seq <= last && count < udp::BATCH {
+                let (mut len, mut frames) = (0, 0);
+                while seq <= last && frames < per_datagram as u64 {
+                    let frame = wire::Frame {
+                        venue_id: args.venue_id,
+                        sequence: seq,
+                        message: place_request(args, price, quantity, seq - FIRST_PLACE_SEQ, seq),
+                    };
+                    match wire::encode_request(&frame, &mut encoded[count][len..]) {
+                        Ok(frame_len) => len += frame_len,
+                        Err(wire::CodecError::BufferTooSmall) if frames > 0 => break,
+                        Err(e) => bail!("encoding place command: {e:?}"),
+                    }
+                    frames += 1;
+                    seq += 1;
+                }
+                encoded_len[count] = len;
+                encoded_frames[count] = frames;
+                count += 1;
             }
-            sent_at[(seq as usize) & mask] = Instant::now();
-            acked[(seq as usize) & mask] = false;
-            sent_upto = seq;
+            let mut datagrams = [(&[][..], udp::UNSPECIFIED); udp::BATCH];
+            for slot in 0..count {
+                datagrams[slot] = (&encoded[slot][..encoded_len[slot]], *leader);
+            }
+            let sent = match sender.send(socket, &datagrams[..count]) {
+                Ok(sent) => sent,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e).context("send"),
+            };
+            let commands: u64 = encoded_frames[..sent].iter().sum();
+            let now = Instant::now();
+            for seq in sent_upto + 1..=sent_upto + commands {
+                sent_at[(seq as usize) & mask] = now;
+                acked[(seq as usize) & mask] = false;
+            }
+            sent_upto += commands;
+            if sent < count {
+                break; // The socket buffer is full; drain acks first.
+            }
         }
 
         // 4. Periodic progress line.
@@ -378,7 +424,7 @@ fn await_committed(
     build: impl Fn() -> wire::Request,
 ) -> anyhow::Result<()> {
     let mut send_buf = [0u8; wire::MAX_COMMAND_DATAGRAM_LEN];
-    let mut recv_buf = [0u8; wire::MAX_DATAGRAM_LEN];
+    let mut recv_buf = [0u8; wire::MAX_PACKED_DATAGRAM_LEN];
     let mut cand_idx = 0usize;
     let overall_deadline = Instant::now() + Duration::from_secs(30);
 
@@ -390,46 +436,55 @@ fn await_committed(
         };
         let len = wire::encode_request(&frame, &mut send_buf)
             .map_err(|e| anyhow!("encoding command: {e:?}"))?;
-        socket.send_to(&send_buf[..len], *leader).context("send_to")?;
+        socket
+            .send_to(&send_buf[..len], *leader)
+            .context("send_to")?;
 
         let resend_at = Instant::now() + Duration::from_millis(500);
-        loop {
+        'wait: loop {
             if Instant::now() > resend_at {
                 break; // resend
             }
             match socket.recv_from(&mut recv_buf) {
                 Ok((n, _)) => {
-                    let Ok(response) = wire::decode_response(&recv_buf[..n]) else {
-                        continue;
-                    };
-                    if response.sequence != sequence {
-                        continue;
-                    }
-                    match response.message {
-                        wire::Response::Committed { .. } => return Ok(()),
-                        // expected past us ⇒ already applied on an earlier try.
-                        wire::Response::NotApplied {
-                            expected_sequence,
-                        } if expected_sequence > sequence => return Ok(()),
-                        wire::Response::NotApplied { .. } => break,
-                        wire::Response::NotLeader { leader: to, .. } => {
-                            match to {
-                                Some(addr) => *leader = addr,
-                                None if !candidates.is_empty() => {
-                                    cand_idx = (cand_idx + 1) % candidates.len();
-                                    *leader = candidates[cand_idx];
-                                }
-                                None => {}
-                            }
+                    for frame in wire::frames(&recv_buf[..n]) {
+                        let Ok(frame) = frame else {
                             break;
+                        };
+                        let Ok(response) = wire::decode_response(frame) else {
+                            continue;
+                        };
+                        if response.sequence != sequence {
+                            continue;
                         }
-                        wire::Response::ProtocolError(
-                            wire::ProtocolErrorCode::EngineUnavailable,
-                        ) => break,
-                        wire::Response::ProtocolError(code) => {
-                            bail!("protocol error {code:?} while funding sequence {sequence}")
+                        match response.message {
+                            wire::Response::Committed { .. } => return Ok(()),
+                            // expected past us ⇒ already applied on an earlier try.
+                            wire::Response::NotApplied { expected_sequence }
+                                if expected_sequence > sequence =>
+                            {
+                                return Ok(());
+                            }
+                            wire::Response::NotApplied { .. } => break 'wait,
+                            wire::Response::NotLeader { leader: to, .. } => {
+                                match to {
+                                    Some(addr) => *leader = addr,
+                                    None if !candidates.is_empty() => {
+                                        cand_idx = (cand_idx + 1) % candidates.len();
+                                        *leader = candidates[cand_idx];
+                                    }
+                                    None => {}
+                                }
+                                break 'wait;
+                            }
+                            wire::Response::ProtocolError(
+                                wire::ProtocolErrorCode::EngineUnavailable,
+                            ) => break 'wait,
+                            wire::Response::ProtocolError(code) => {
+                                bail!("protocol error {code:?} while funding sequence {sequence}")
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -466,12 +521,16 @@ fn to_fixed(input: &str) -> anyhow::Result<u64> {
     if frac_part.len() > 8 {
         bail!("{input}: more than 8 fractional digits");
     }
-    let int: u64 = int_part.parse().with_context(|| format!("integer part of {input}"))?;
+    let int: u64 = int_part
+        .parse()
+        .with_context(|| format!("integer part of {input}"))?;
     let frac: u64 = if frac_part.is_empty() {
         0
     } else {
         let padded = format!("{frac_part:0<8}");
-        padded.parse().with_context(|| format!("fractional part of {input}"))?
+        padded
+            .parse()
+            .with_context(|| format!("fractional part of {input}"))?
     };
     int.checked_mul(SCALE)
         .and_then(|scaled| scaled.checked_add(frac))

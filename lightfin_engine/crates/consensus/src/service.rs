@@ -30,18 +30,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use engine::Proposal;
 
-use crate::{CommittedEntry, DriverConfig, DriverError, ReplicaDriver, WalStorage};
+use crate::{CommittedEntry, DriverConfig, DriverError, Idle, ReplicaDriver, WalStorage};
 
-/// How long the service thread sleeps after a poll that committed nothing,
-/// before polling again. Keeps an idle node off a spinning core while adding
-/// at most this much latency to picking up a fresh proposal or peer message.
-/// Under load, polls that commit skip the sleep entirely, so the pipeline
-/// never pays it.
-const DEFAULT_IDLE: Duration = Duration::from_micros(50);
+/// How often the service logs its counters (at debug level).
+const STATS_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Consensus state the driver republishes each poll for the matching thread to
 /// read without touching the driver.
@@ -71,7 +67,8 @@ impl DriverShared {
         self.leader_id.store(driver.leader_id(), Ordering::Relaxed);
         self.commit_index
             .store(driver.commit_index(), Ordering::Relaxed);
-        self.last_index.store(driver.last_index(), Ordering::Relaxed);
+        self.last_index
+            .store(driver.last_index(), Ordering::Relaxed);
         // Flags last, with Release, to fence the index fields above.
         self.is_leader.store(driver.is_leader(), Ordering::Release);
         self.leader_ready
@@ -163,7 +160,15 @@ impl DriverService {
         committed: Arc<AtomicU64>,
         failed: Arc<AtomicU64>,
     ) -> Result<Self, DriverError> {
-        Self::spawn_with_idle(config, storage, applied, proposals, committed, failed, DEFAULT_IDLE)
+        Self::spawn_with_idle(
+            config,
+            storage,
+            applied,
+            proposals,
+            committed,
+            failed,
+            Idle::default(),
+        )
     }
 
     pub fn spawn_with_idle(
@@ -173,7 +178,7 @@ impl DriverService {
         proposals: Receiver<Proposal>,
         committed: Arc<AtomicU64>,
         failed: Arc<AtomicU64>,
-        idle: Duration,
+        idle: Idle,
     ) -> Result<Self, DriverError> {
         let shared = Arc::new(DriverShared::default());
         let (committed_tx, committed_rx) = channel();
@@ -290,10 +295,21 @@ impl DriverService {
     }
 
     /// Ask the driver to checkpoint at `applied` with the engine's serialized
-    /// committed `state`. The caller must have confirmed quiescence
-    /// (`applied == commit_index`); the driver re-checks and skips otherwise.
+    /// committed `state`. The caller must have confirmed `applied` is
+    /// committed (`applied <= commit_index`); the driver re-checks and skips
+    /// otherwise.
     pub fn request_checkpoint(&self, applied: u64, state: Vec<u8>) {
-        let _ = self.checkpoint_tx.send(CheckpointRequest { applied, state });
+        let _ = self
+            .checkpoint_tx
+            .send(CheckpointRequest { applied, state });
+    }
+
+    /// False once the service thread has exited: the driver failed or
+    /// panicked, so this node no longer participates in consensus.
+    pub fn is_running(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
     }
 
     /// Stop the service thread and join it.
@@ -328,17 +344,42 @@ async fn run_loop(
     confirmed_tx: Sender<(u64, u64)>,
     checkpoint_rx: Receiver<CheckpointRequest>,
     shutdown: Arc<AtomicBool>,
-    idle: Duration,
+    mut idle: Idle,
 ) {
+    let counters = driver.counters();
+    let mut next_stats = Instant::now() + STATS_INTERVAL;
+    let mut max_pass = Duration::ZERO;
     while !shutdown.load(Ordering::Acquire) {
+        let pass_started = Instant::now();
+        if pass_started >= next_stats {
+            next_stats += STATS_INTERVAL;
+            tracing::debug!(
+                max_pass_micros = std::mem::take(&mut max_pass).as_micros() as u64,
+                polls = counters.polls.load(Ordering::Relaxed),
+                readies = counters.readies.load(Ordering::Relaxed),
+                proposals = counters.proposals.load(Ordering::Relaxed),
+                committed = counters.committed.load(Ordering::Relaxed),
+                msgs_stepped = counters.msgs_stepped.load(Ordering::Relaxed),
+                msgs_sent = counters.msgs_sent.load(Ordering::Relaxed),
+                msgs_shed = driver.shed_messages(),
+                commit_index = driver.commit_index(),
+                "consensus stats",
+            );
+        }
         // Read-index requests and checkpoints both mutate the driver, so they
         // run here on the service thread before the poll.
         while let Ok(token) = read_rx.try_recv() {
             driver.request_read_index(token);
         }
         while let Ok(request) = checkpoint_rx.try_recv() {
-            if let Err(error) = driver.checkpoint(request.applied, &request.state).await {
-                tracing::warn!(%error, "consensus service checkpoint skipped");
+            let started = Instant::now();
+            match driver.checkpoint(request.applied, &request.state).await {
+                Ok(index) => tracing::info!(
+                    index,
+                    micros = started.elapsed().as_micros() as u64,
+                    "consensus checkpoint installed"
+                ),
+                Err(error) => tracing::warn!(%error, "consensus service checkpoint skipped"),
             }
         }
 
@@ -362,13 +403,11 @@ async fn run_loop(
             shared.record_installed_snapshot(index);
         }
         shared.publish(&driver);
+        max_pass = max_pass.max(pass_started.elapsed());
 
-        // Spin while committing; back off briefly when idle so a quiet node
-        // does not burn its core. Peer I/O still runs during the sleep because
-        // this is an async sleep on the service runtime.
-        if !committed_any {
-            tokio::time::sleep(idle).await;
-        }
+        // Blocking here is fine: this thread only drives the poll loop, and
+        // the peer I/O tasks run on the runtime's worker threads.
+        idle.after_pass(committed_any || driver.was_active());
     }
     driver.shutdown().await;
 }

@@ -21,20 +21,24 @@
 //! maintains the quorum commit watermark the engine's visibility gates read.
 
 mod driver;
+mod idle;
+mod memlog;
 mod peer;
 mod service;
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use raft::prelude::{ConfState, Entry, EntryType, Snapshot};
 use raft::{GetEntriesContext, RaftState, Storage, StorageError};
 use thiserror::Error;
-use wal::{EntryKind, Wal, WalConfig, WalEntry};
+use wal::{EntryKind, Wal, WalConfig};
 
-pub use driver::{
-    CommittedEntry, DriverConfig, DriverCounters, DriverError, Peer, ReplicaDriver,
-};
+use crate::memlog::MemLog;
+
+pub use driver::{CommittedEntry, DriverConfig, DriverCounters, DriverError, Peer, ReplicaDriver};
+pub use idle::Idle;
 pub use service::{DriverService, DriverShared};
 
 #[derive(Debug, Error)]
@@ -62,6 +66,10 @@ pub enum ConsensusError {
     UnsupportedEntryKind,
 }
 
+/// Longest a commit-only hard-state change waits before it is persisted.
+/// Term and vote are never deferred.
+const COMMIT_HINT_INTERVAL: Duration = Duration::from_secs(1);
+
 /// The raft-rs [`Storage`] implementation backed by the Lightfin WAL.
 ///
 /// Cheaply cloneable; every clone shares the same underlying log. One clone
@@ -71,6 +79,9 @@ pub enum ConsensusError {
 pub struct WalStorage {
     wal: Arc<Wal>,
     dir: PathBuf,
+    /// Entries [`Self::append`] may queue on the WAL writer before waiting
+    /// for them to drain.
+    queue_capacity: usize,
     core: Arc<RwLock<Core>>,
 }
 
@@ -79,11 +90,16 @@ struct Core {
     /// This is the read side raft consults; the WAL underneath is the
     /// durability. Bounded by WAL compaction: a checkpoint snapshot moves
     /// `snapshot_index` forward and drops the covered prefix.
-    entries: Vec<WalEntry>,
+    log: MemLog,
     snapshot_index: u64,
     snapshot_term: u64,
     snapshot_payload: Vec<u8>,
+    /// The latest hard state raft handed over.
     hard_state: wal::HardState,
+    /// What `hard-state.bin` holds: equal to `hard_state` in term and vote,
+    /// possibly behind it in commit.
+    durable_hard_state: wal::HardState,
+    durable_at: Instant,
     voters: Vec<u64>,
 }
 
@@ -93,7 +109,7 @@ impl Core {
     }
 
     fn last_index(&self) -> u64 {
-        self.snapshot_index + self.entries.len() as u64
+        self.log.last_index()
     }
 }
 
@@ -102,6 +118,7 @@ impl WalStorage {
     /// snapshot boundary, log suffix, and hard state.
     pub fn open(config: WalConfig, voters: Vec<u64>) -> Result<Self, ConsensusError> {
         let dir = config.dir.clone();
+        let queue_capacity = config.queue_capacity.max(1);
         // `Wal::open` repairs torn tails first, so the replay below only
         // sees complete entries.
         let wal = Wal::open(config)?;
@@ -110,17 +127,39 @@ impl WalStorage {
                 Some(snapshot) => (snapshot.index, snapshot.term, snapshot.payload),
                 None => (0, 0, Vec::new()),
             };
-        let entries = wal::replay_after(&dir, (snapshot_index > 0).then_some(snapshot_index))?;
-        let hard_state = wal::read_hard_state(&dir)?;
+        let mut log = MemLog::new(snapshot_index + 1);
+        for entry in wal::replay_after(&dir, (snapshot_index > 0).then_some(snapshot_index))? {
+            if entry.kind != EntryKind::Normal {
+                return Err(ConsensusError::UnsupportedEntryKind);
+            }
+            if entry.index != log.last_index() + 1 {
+                return Err(ConsensusError::IndexMismatch {
+                    expected: log.last_index() + 1,
+                    assigned: entry.index,
+                });
+            }
+            log.push(entry.term, &entry.payload);
+        }
+        let durable_hard_state = wal::read_hard_state(&dir)?;
+        // The persisted commit is a lazy hint and may predate the latest
+        // snapshot, but a snapshot only ever covers committed entries - and
+        // raft refuses to start with a commit below its snapshot.
+        let hard_state = wal::HardState {
+            commit: durable_hard_state.commit.max(snapshot_index),
+            ..durable_hard_state
+        };
         Ok(Self {
             wal: Arc::new(wal),
             dir,
+            queue_capacity,
             core: Arc::new(RwLock::new(Core {
-                entries,
+                log,
                 snapshot_index,
                 snapshot_term,
                 snapshot_payload,
                 hard_state,
+                durable_hard_state,
+                durable_at: Instant::now(),
                 voters,
             })),
         })
@@ -160,10 +199,10 @@ impl WalStorage {
     }
 
     /// Establishes a committed snapshot boundary at `index`: fsyncs and
-    /// rotates the WAL, durably writes the state snapshot, reclaims covered
-    /// segments, and drops the covered in-memory suffix. The caller (the
-    /// driver) guarantees `index` is committed and the state bytes describe
-    /// exactly the state at `index`.
+    /// rotates the WAL, durably writes the state snapshot, and drops the
+    /// covered in-memory prefix. Covered segments are reclaimed in the
+    /// background. The caller (the driver) guarantees `index` is committed
+    /// and the state bytes describe exactly the state at `index`.
     pub(crate) async fn install_checkpoint(
         &self,
         index: u64,
@@ -172,15 +211,40 @@ impl WalStorage {
     ) -> Result<(), ConsensusError> {
         // Barrier first: everything queued locally becomes durable and the
         // active segment rotates, so compaction never touches a live file.
+        let started = Instant::now();
         self.wal.checkpoint().await?;
+        let barrier = started.elapsed();
         wal::write_snapshot(&self.dir, index, term, state_bytes)?;
-        self.wal.compact_through(index)?;
-        let mut core = self.write();
-        let covered = (index - core.snapshot_index) as usize;
-        core.entries.drain(..covered);
-        core.snapshot_index = index;
-        core.snapshot_term = term;
-        core.snapshot_payload = state_bytes.to_vec();
+        tracing::debug!(
+            barrier_micros = barrier.as_micros() as u64,
+            snapshot_micros = (started.elapsed() - barrier).as_micros() as u64,
+            "checkpoint installed"
+        );
+        let freed = {
+            let mut core = self.write();
+            let freed = core.log.compact_through(index);
+            core.snapshot_index = index;
+            core.snapshot_term = term;
+            core.snapshot_payload = state_bytes.to_vec();
+            freed
+        };
+        // Unlinking covered segments costs milliseconds per checkpoint; keep
+        // it (and the freed blocks) off the consensus thread. The snapshot is
+        // durable, so a segment that outlives a crash is only skipped by
+        // replay.
+        let wal = Arc::clone(&self.wal);
+        tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            drop(freed);
+            if let Err(error) = wal.compact_through(index) {
+                tracing::warn!(%error, index, "reclaiming checkpointed WAL segments failed");
+            }
+            tracing::debug!(
+                index,
+                micros = started.elapsed().as_micros() as u64,
+                "checkpoint reclaimed"
+            );
+        });
         Ok(())
     }
 
@@ -200,7 +264,7 @@ impl WalStorage {
             .install_snapshot(index, term, &snapshot.data)
             .await?;
         let mut core = self.write();
-        core.entries.clear();
+        core.log = MemLog::new(index + 1);
         core.snapshot_index = index;
         core.snapshot_term = term;
         core.snapshot_payload = snapshot.data.to_vec();
@@ -221,7 +285,10 @@ impl WalStorage {
     /// This blocks on the group-commit fsync, which is correct but serial;
     /// the replication phase moves acknowledgement onto the async-ready path
     /// so leader appends pipeline (see `docs/replication.md`).
-    pub async fn append(&self, new: &[Entry]) -> Result<(), ConsensusError> {
+    ///
+    /// Payloads move into the WAL rather than being copied, and come back
+    /// once durable to be copied into the in-memory image.
+    pub async fn append(&self, mut new: Vec<Entry>) -> Result<(), ConsensusError> {
         if new.is_empty() {
             return Ok(());
         }
@@ -241,8 +308,16 @@ impl WalStorage {
             self.wal.truncate_from(first_new).await?;
         }
 
-        let mut last_durable = None;
-        for entry in new {
+        let mut pending = Vec::with_capacity(new.len().min(self.queue_capacity));
+        let mut durable = Vec::with_capacity(new.len());
+        for (position, entry) in new.iter_mut().enumerate() {
+            // A ready (a follower catching up, or a batch after a stall) can
+            // carry more entries than the writer queue holds. The queue is
+            // FIFO and this is its only producer, so once every queued entry
+            // is durable the queue is empty again.
+            if position > 0 && position % self.queue_capacity == 0 {
+                await_durable(&mut pending, &mut durable).await?;
+            }
             if entry.entry_type() != EntryType::EntryNormal {
                 return Err(ConsensusError::UnsupportedEntryKind);
             }
@@ -251,62 +326,90 @@ impl WalStorage {
             // ready), so stamping here never runs ahead of `hard-state.bin`
             // by more than the crash-atomic ready boundary.
             self.wal.set_term(entry.term);
-            let (assigned, durable) = self.wal.append(entry.data.to_vec())?;
+            let (assigned, landed) = self
+                .wal
+                .append_recyclable(std::mem::take(&mut entry.data))?;
             if assigned != entry.index {
                 return Err(ConsensusError::IndexMismatch {
                     expected: entry.index,
                     assigned,
                 });
             }
-            last_durable = Some(durable);
+            pending.push((entry.term, landed));
         }
-        if let Some(durable) = last_durable {
-            // Durability is ordered: the last entry fsynced means the whole
-            // batch is.
-            durable.await.map_err(|_| wal::WalError::Closed)?;
-        }
+        await_durable(&mut pending, &mut durable).await?;
 
         let mut core = self.write();
         if first_new <= core.last_index() {
-            let keep = (first_new - core.snapshot_index - 1) as usize;
-            core.entries.truncate(keep);
+            core.log.truncate(first_new);
         }
-        core.entries.extend(new.iter().map(|entry| WalEntry {
-            index: entry.index,
-            term: entry.term,
-            kind: EntryKind::Normal,
-            payload: entry.data.to_vec(),
-        }));
+        for (term, payload) in &durable {
+            core.log.push(*term, payload);
+        }
         Ok(())
     }
 
-    /// Durably records the hard state raft handed back in a ready. Must
-    /// complete before the ready is advanced: a term or vote acted on
-    /// before it is durable can elect two leaders in one term after a
-    /// crash.
+    /// Records the hard state raft handed back in a ready. A new term or vote
+    /// is durable before this returns, and it must complete before the ready
+    /// is advanced: a term or vote acted on before it is durable can elect two
+    /// leaders in one term after a crash.
+    ///
+    /// The commit index is not safety state - a restarted replica relearns it
+    /// from the leader - only the bound on startup replay. A commit-only
+    /// change is persisted at most once per [`COMMIT_HINT_INTERVAL`] rather
+    /// than costing two fsyncs and a rename on every advance.
     pub fn set_hard_state(&self, state: &raft::prelude::HardState) -> Result<(), ConsensusError> {
-        let durable = wal::HardState {
+        let next = wal::HardState {
             term: state.term,
             vote: state.vote,
             commit: state.commit,
         };
-        wal::write_hard_state(&self.dir, durable)?;
+        let persist = {
+            let mut core = self.write();
+            core.hard_state = next;
+            let durable = core.durable_hard_state;
+            next.term != durable.term
+                || next.vote != durable.vote
+                || (next.commit != durable.commit
+                    && core.durable_at.elapsed() >= COMMIT_HINT_INTERVAL)
+        };
+        if persist {
+            wal::write_hard_state(&self.dir, next)?;
+            let mut core = self.write();
+            core.durable_hard_state = next;
+            core.durable_at = Instant::now();
+        }
         self.wal.set_term(state.term);
-        self.write().hard_state = durable;
+        Ok(())
+    }
+
+    /// Persists a commit hint [`Self::set_hard_state`] deferred, so a clean
+    /// restart replays everything committed.
+    pub fn flush_hard_state(&self) -> Result<(), ConsensusError> {
+        let (latest, durable) = {
+            let core = self.read();
+            (core.hard_state, core.durable_hard_state)
+        };
+        if latest != durable {
+            wal::write_hard_state(&self.dir, latest)?;
+            let mut core = self.write();
+            core.durable_hard_state = latest;
+            core.durable_at = Instant::now();
+        }
         Ok(())
     }
 }
 
-fn to_raft_entry(entry: &WalEntry) -> Entry {
-    let mut out = Entry::default();
-    out.set_entry_type(match entry.kind {
-        EntryKind::Normal => EntryType::EntryNormal,
-        EntryKind::ConfChange => EntryType::EntryConfChange,
-    });
-    out.index = entry.index;
-    out.term = entry.term;
-    out.data = entry.payload.clone();
-    out
+/// Awaits queued appends in order, collecting each entry's term and payload.
+async fn await_durable(
+    pending: &mut Vec<(u64, wal::RecyclableDurabilityFuture)>,
+    durable: &mut Vec<(u64, Vec<u8>)>,
+) -> Result<(), ConsensusError> {
+    for (term, landed) in pending.drain(..) {
+        let payload = landed.await.map_err(|_| wal::WalError::Closed)?;
+        durable.push((term, payload));
+    }
+    Ok(())
 }
 
 impl Storage for WalStorage {
@@ -338,10 +441,15 @@ impl Storage for WalStorage {
         if high > core.last_index() + 1 {
             return Err(raft::Error::Store(StorageError::Unavailable));
         }
-        let offset = core.first_index();
-        let mut out: Vec<Entry> = core.entries[(low - offset) as usize..(high - offset) as usize]
-            .iter()
-            .map(to_raft_entry)
+        let mut out: Vec<Entry> = (low..high)
+            .map(|index| {
+                let mut entry = Entry::default();
+                entry.set_entry_type(EntryType::EntryNormal);
+                entry.index = index;
+                entry.term = core.log.term(index);
+                entry.data = core.log.payload(index).to_vec();
+                entry
+            })
             .collect();
         raft::util::limit_size(&mut out, max_size.into());
         Ok(out)
@@ -358,7 +466,7 @@ impl Storage for WalStorage {
         if idx > core.last_index() {
             return Err(raft::Error::Store(StorageError::Unavailable));
         }
-        Ok(core.entries[(idx - core.first_index()) as usize].term)
+        Ok(core.log.term(idx))
     }
 
     fn first_index(&self) -> raft::Result<u64> {
@@ -448,7 +556,7 @@ mod tests {
             let mut ready = node.ready();
             // Persistence obligations, in raft's required order: entries
             // and hard state become durable before the ready is advanced.
-            storage.append(ready.entries()).await.unwrap();
+            storage.append(ready.take_entries()).await.unwrap();
             if let Some(hard_state) = ready.hs() {
                 storage.set_hard_state(hard_state).unwrap();
             }
@@ -483,11 +591,12 @@ mod tests {
         drop(storage);
 
         // A reopened storage answers for everything raft persisted: the
-        // term/vote/commit hard state, the log bounds, and the entries.
+        // term/vote hard state, the log bounds, and the entries. The commit
+        // is a lazily persisted replay hint, never ahead of the log.
         let reopened = WalStorage::open(wal_config(dir.path()), vec![1]).unwrap();
         let state = reopened.initial_state().unwrap();
         assert_eq!(state.hard_state.term, term);
-        assert!(state.hard_state.commit >= 2, "no-op barrier + proposal");
+        assert!(state.hard_state.commit <= last);
         assert_eq!(reopened.last_index().unwrap(), last);
         assert_eq!(reopened.term(last).unwrap(), term);
         let entries = reopened
@@ -500,6 +609,20 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_append_larger_than_the_writer_queue_waits_instead_of_failing() {
+        let dir = tempdir().unwrap();
+        let config = WalConfig {
+            queue_capacity: 4,
+            ..wal_config(dir.path())
+        };
+        let storage = WalStorage::open(config, vec![1, 2, 3]).unwrap();
+        let entries: Vec<Entry> = (1..=19).map(|index| normal_entry(index, 1, b"x")).collect();
+        storage.append(entries).await.unwrap();
+        assert_eq!(storage.last_index().unwrap(), 19);
+        assert_eq!(storage.wal.queue_rejections(), 0);
+    }
+
     /// The conflict path: a new leader's entries replace an uncommitted
     /// suffix, durably, and recovery sees the replacement log.
     #[tokio::test]
@@ -507,7 +630,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let storage = WalStorage::open(wal_config(dir.path()), vec![1, 2, 3]).unwrap();
         storage
-            .append(&[
+            .append(vec![
                 normal_entry(1, 1, b"one"),
                 normal_entry(2, 1, b"two"),
                 normal_entry(3, 1, b"three"),
@@ -519,7 +642,7 @@ mod tests {
         // A new leader in term 2 overwrites indexes 2..: entry 2 is
         // replaced and entry 3 must not survive.
         storage
-            .append(&[normal_entry(2, 2, b"two-prime")])
+            .append(vec![normal_entry(2, 2, b"two-prime")])
             .await
             .unwrap();
         assert_eq!(storage.last_index().unwrap(), 2);

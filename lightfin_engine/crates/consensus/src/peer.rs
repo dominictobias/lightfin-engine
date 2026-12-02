@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use prost::Message as _;
 use raft::prelude::Message;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -28,6 +28,10 @@ const HANDSHAKE_BYTES: usize = 4 + 4 + 8;
 const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 const RECONNECT_FLOOR: Duration = Duration::from_millis(50);
 const RECONNECT_CEILING: Duration = Duration::from_secs(1);
+/// Inbound read buffer: one `recv` pulls in many frames.
+const READ_BUFFER_BYTES: usize = 256 * 1024;
+/// Most queued messages coalesced into a single outbound write.
+const WRITE_BATCH: usize = 256;
 
 fn handshake(node_id: u64) -> [u8; HANDSHAKE_BYTES] {
     let mut bytes = [0u8; HANDSHAKE_BYTES];
@@ -61,8 +65,9 @@ pub(crate) fn spawn_acceptor(
     })
 }
 
-async fn read_peer(mut stream: TcpStream, inbox: mpsc::Sender<Message>) -> io::Result<()> {
+async fn read_peer(stream: TcpStream, inbox: mpsc::Sender<Message>) -> io::Result<()> {
     stream.set_nodelay(true)?;
+    let mut stream = BufReader::with_capacity(READ_BUFFER_BYTES, stream);
     let mut header = [0u8; HANDSHAKE_BYTES];
     stream.read_exact(&mut header).await?;
     let magic = u32::from_le_bytes(header[0..4].try_into().expect("sliced 4 bytes"));
@@ -77,6 +82,7 @@ async fn read_peer(mut stream: TcpStream, inbox: mpsc::Sender<Message>) -> io::R
     tracing::debug!(peer_id, "replication peer connected");
 
     let mut length_buffer = [0u8; 4];
+    let mut frame = Vec::new();
     loop {
         stream.read_exact(&mut length_buffer).await?;
         let length = u32::from_le_bytes(length_buffer);
@@ -86,7 +92,7 @@ async fn read_peer(mut stream: TcpStream, inbox: mpsc::Sender<Message>) -> io::R
                 format!("replication frame of {length} bytes exceeds the maximum"),
             ));
         }
-        let mut frame = vec![0u8; length as usize];
+        frame.resize(length as usize, 0);
         stream.read_exact(&mut frame).await?;
         let message = Message::decode(frame.as_slice())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -145,15 +151,23 @@ async fn write_peer(
     if stream.write_all(&handshake(self_id)).await.is_err() {
         return Some(());
     }
+    let mut messages = Vec::with_capacity(WRITE_BATCH);
+    let mut buffer = Vec::new();
     loop {
-        let message = outbound.recv().await?;
-        let frame = message.encode_to_vec();
-        if stream
-            .write_all(&(frame.len() as u32).to_le_bytes())
-            .await
-            .is_err()
-            || stream.write_all(&frame).await.is_err()
-        {
+        // Everything already queued goes out in one write: under load the
+        // driver emits appends and acks in bursts, and a write per frame was
+        // most of the peer plane's CPU.
+        if outbound.recv_many(&mut messages, WRITE_BATCH).await == 0 {
+            return None;
+        }
+        buffer.clear();
+        for message in messages.drain(..) {
+            buffer.extend_from_slice(&(message.encoded_len() as u32).to_le_bytes());
+            message
+                .encode(&mut buffer)
+                .expect("a Vec grows to fit any message");
+        }
+        if stream.write_all(&buffer).await.is_err() {
             return Some(());
         }
     }

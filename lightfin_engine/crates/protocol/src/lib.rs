@@ -4,7 +4,8 @@
 //!
 //! - the venue assigns each gateway a stable `venue_id`;
 //! - command sequences begin at one and increase monotonically per venue;
-//! - one complete message occupies one datagram and is never fragmented;
+//! - a datagram carries one or more complete messages packed back to back,
+//!   and a message never spans datagrams;
 //! - authentication, authorization, encryption, and public API concerns stay
 //!   in the venue gateway;
 //! - a venue retransmits when Lightfin reports the next expected sequence;
@@ -22,7 +23,7 @@ use core::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const MAGIC: [u8; 4] = *b"LTFN";
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const HEADER_LEN: usize = 24;
 /// Commands, responses, and public market-data frames retain the original
 /// compact bound used by hot ingress and pending-response arenas.
@@ -30,6 +31,10 @@ pub const MAX_COMMAND_DATAGRAM_LEN: usize = 128;
 /// Largest command, response, public event, or private account event. Every
 /// frame remains far below a normal Ethernet MTU.
 pub const MAX_DATAGRAM_LEN: usize = 192;
+/// Largest command-plane datagram: frames packed back to back. It fits a
+/// 1500-byte Ethernet MTU after IPv6 and UDP headers, with headroom for
+/// encapsulation, so a packed datagram is never IP-fragmented.
+pub const MAX_PACKED_DATAGRAM_LEN: usize = 1400;
 
 const PLACE: u16 = 1;
 const CANCEL: u16 = 2;
@@ -452,6 +457,53 @@ fn decode_addr(reader: &mut Reader<'_>) -> Result<Option<SocketAddr>, CodecError
             Ok(Some(SocketAddr::new(ip, port)))
         }
         _ => Err(CodecError::InvalidField),
+    }
+}
+
+/// Length of the frame at the start of `input`: its header plus declared
+/// payload. Only the framing is checked; decode that prefix to validate the
+/// frame itself. An error means the rest of the datagram cannot be delimited.
+pub fn frame_len(input: &[u8]) -> Result<usize, CodecError> {
+    let header = input.get(..HEADER_LEN).ok_or(CodecError::InvalidLength)?;
+    if header[..4] != MAGIC {
+        return Err(CodecError::BadMagic);
+    }
+    let len = HEADER_LEN + usize::from(u16::from_le_bytes([header[8], header[9]]));
+    if len > input.len() {
+        return Err(CodecError::InvalidLength);
+    }
+    Ok(len)
+}
+
+/// The frames packed into one datagram, in order. Yields an error, and then
+/// stops, at the first frame that cannot be delimited.
+pub fn frames(datagram: &[u8]) -> Frames<'_> {
+    Frames { rest: datagram }
+}
+
+/// Iterator returned by [`frames`].
+pub struct Frames<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Iterator for Frames<'a> {
+    type Item = Result<&'a [u8], CodecError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        match frame_len(self.rest) {
+            Ok(len) => {
+                let (frame, rest) = self.rest.split_at(len);
+                self.rest = rest;
+                Some(Ok(frame))
+            }
+            Err(error) => {
+                self.rest = &[];
+                Some(Err(error))
+            }
+        }
     }
 }
 
@@ -1553,15 +1605,55 @@ mod tests {
         assert_eq!(decode_request(&corrupt), Err(CodecError::BadMagic));
 
         let mut corrupt = bytes[..len].to_vec();
-        corrupt[4..6].copy_from_slice(&2_u16.to_le_bytes());
+        corrupt[4..6].copy_from_slice(&1_u16.to_le_bytes());
         assert_eq!(
             decode_request(&corrupt),
-            Err(CodecError::UnsupportedVersion(2))
+            Err(CodecError::UnsupportedVersion(1))
         );
 
         let mut corrupt = bytes[..len].to_vec();
         corrupt.push(0);
         assert_eq!(decode_request(&corrupt), Err(CodecError::InvalidLength));
+    }
+
+    #[test]
+    fn packed_frames_split_in_order_and_stop_at_a_broken_frame() {
+        let first = Frame {
+            venue_id: 1,
+            sequence: 1,
+            message: Request::Health,
+        };
+        let second = Frame {
+            venue_id: 1,
+            sequence: 2,
+            message: Request::Cancel(CancelOrder {
+                order_sequence: 9,
+                account_id: 4,
+            }),
+        };
+        let mut datagram = [0; MAX_PACKED_DATAGRAM_LEN];
+        let first_len = encode_request(&first, &mut datagram).unwrap();
+        let second_len = encode_request(&second, &mut datagram[first_len..]).unwrap();
+        let len = first_len + second_len;
+
+        let decoded: Vec<_> = frames(&datagram[..len])
+            .map(|frame| decode_request(frame.unwrap()).unwrap())
+            .collect();
+        assert_eq!(decoded, vec![first, second]);
+
+        // A truncated trailing frame cannot be delimited: the frames before
+        // it still split, then iteration ends with the error.
+        let mut split = frames(&datagram[..len - 1]);
+        assert_eq!(split.next(), Some(Ok(&datagram[..first_len])));
+        assert_eq!(split.next(), Some(Err(CodecError::InvalidLength)));
+        assert_eq!(split.next(), None);
+
+        let mut corrupt = datagram;
+        corrupt[first_len] ^= 1;
+        let mut split = frames(&corrupt[..len]);
+        assert!(split.next().unwrap().is_ok());
+        assert_eq!(split.next(), Some(Err(CodecError::BadMagic)));
+        assert_eq!(split.next(), None);
     }
 
     #[test]

@@ -752,6 +752,7 @@ dependencies = [
  "anyhow",
  "clap",
  "lightfin-protocol",
+ "lightfin-transport",
  "socket2",
 ]
 
@@ -772,6 +773,7 @@ dependencies = [
  "lightfin-engine",
  "lightfin-transport",
  "lightfin-wal",
+ "signal-hook",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -781,9 +783,11 @@ dependencies = [
 name = "lightfin-transport"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "lightfin-engine",
  "lightfin-protocol",
  "lightfin-wal",
+ "socket2",
  "tempfile",
  "thiserror 2.0.19",
  "tokio",
@@ -1328,6 +1332,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49f7447afd772ca79ad17ae0a3972a6b0df0cb4b80990fd82707593e9e012a74"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1615,7 +1629,6 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
- "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

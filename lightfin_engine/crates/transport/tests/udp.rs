@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use engine::{AccountId, AssetId, Engine, EngineConfig, ReplicatedLog, VenueConfig, WalTuning};
 use lightfin_protocol::{
     AccountEvent, BalanceQuery, EventFrame, Frame, Funding, FundingDirection, LiquidityRole,
-    MarketEvent, OrderType, Outcome, PlaceOrder, ProtocolErrorCode, Request, Response, Side,
-    TimeInForce, decode_event, decode_private_event, decode_response, encode_request,
+    MAX_PACKED_DATAGRAM_LEN, MarketEvent, OrderType, Outcome, PlaceOrder, ProtocolErrorCode,
+    Request, Response, Side, TimeInForce, decode_event, decode_private_event, decode_response,
+    encode_request, frames,
 };
 use lightfin_transport::{
     MarketDataPublisher, PrivateDataPublisher, RecoveryCursor, UdpServer, UdpServerConfig,
@@ -51,6 +52,7 @@ fn server(dir: &std::path::Path) -> UdpServer {
         UdpServerConfig {
             pending_capacity: 64,
             receive_batch: 64,
+            ..UdpServerConfig::default()
         },
     )
     .unwrap()
@@ -67,6 +69,7 @@ async fn checkpointing_through_the_server_preserves_pending_durable_output() {
         UdpServerConfig {
             pending_capacity: 64,
             receive_batch: 64,
+            ..UdpServerConfig::default()
         },
     )
     .unwrap();
@@ -156,6 +159,7 @@ fn uncommitted_replica_state_is_never_acknowledged_or_published() {
         UdpServerConfig {
             pending_capacity: 8,
             receive_batch: 8,
+            ..UdpServerConfig::default()
         },
     )
     .unwrap()
@@ -208,6 +212,87 @@ fn uncommitted_replica_state_is_never_acknowledged_or_published() {
         private_receiver.recv_from(&mut bytes),
         Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
     ));
+}
+
+#[test]
+fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = engine_config(dir.path());
+    let wal = Arc::new(
+        wal::Wal::open(wal::WalConfig {
+            dir: config.dir.clone(),
+            segment_max_bytes: config.wal.segment_max_bytes,
+            flush_interval: config.wal.flush_interval,
+            max_batch: config.wal.max_batch,
+            queue_capacity: config.wal.queue_capacity,
+            sync: config.wal.sync,
+        })
+        .unwrap(),
+    );
+    let committed = Arc::new(AtomicU64::new(0));
+    let (proposal_tx, _proposal_rx) = std::sync::mpsc::sync_channel(8);
+    let log = ReplicatedLog::new(
+        wal,
+        1,
+        proposal_tx,
+        8,
+        committed.clone(),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let engine = Engine::open_replicated(config, log, 0, false).unwrap();
+    let mut server = UdpServer::bind(
+        "127.0.0.1:0",
+        engine,
+        UdpServerConfig {
+            pending_capacity: 8,
+            receive_batch: 8,
+            ..UdpServerConfig::default()
+        },
+    )
+    .unwrap();
+    server.set_leadership(true, 1, 1, None);
+
+    // Two commands packed back to back, then a trailing fragment that cannot
+    // be delimited: the complete frames apply, the fragment is malformed.
+    let venue = venue();
+    let mut datagram = [0; MAX_PACKED_DATAGRAM_LEN];
+    let mut len = encode_request(&deposit(1, 100), &mut datagram).unwrap();
+    len += encode_request(&deposit(2, 200), &mut datagram[len..]).unwrap();
+    datagram[len..len + 4].copy_from_slice(b"LTFN");
+    venue
+        .send_to(&datagram[..len + 4], server.local_addr().unwrap())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.poll(1_700_000_000_000).unwrap().received == 0 {
+        assert!(Instant::now() < deadline, "server did not ingest commands");
+    }
+    assert_eq!(server.engine().applied_through(), 2);
+    assert_eq!(server.counters().commands_submitted, 2);
+    assert_eq!(server.counters().malformed_datagrams, 1);
+
+    // Both acks release at the same commit and share one datagram.
+    committed.store(2, Ordering::Release);
+    let polled = server.poll(1_700_000_000_000).unwrap();
+    assert_eq!(polled.sent, 2);
+    let mut bytes = [0; MAX_PACKED_DATAGRAM_LEN];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let received = loop {
+        match venue.recv_from(&mut bytes) {
+            Ok((received, _)) => break received,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("receive failed: {error}"),
+        }
+        assert!(Instant::now() < deadline, "venue did not receive the acks");
+        std::thread::yield_now();
+    };
+    let sequences: Vec<u64> = frames(&bytes[..received])
+        .map(|frame| {
+            let response = decode_response(frame.unwrap()).unwrap();
+            assert!(matches!(response.message, Response::Committed { .. }));
+            response.sequence
+        })
+        .collect();
+    assert_eq!(sequences, vec![1, 2]);
 }
 
 fn venue() -> UdpSocket {

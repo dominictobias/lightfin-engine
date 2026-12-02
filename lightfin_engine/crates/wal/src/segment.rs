@@ -282,12 +282,17 @@ pub(crate) fn truncate_entries_from(dir: &Path, from_index: u64) -> Result<(), W
     let mut cut = false;
     for (start_seq, path) in list_segments(dir)? {
         if cut || start_seq >= from_index {
-            fs::remove_file(&path)?;
+            remove_segment(&path)?;
             removed_any = true;
             continue;
         }
         // This segment starts below the truncation point but may reach it.
-        let file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+        // One reclaimed concurrently held only snapshot-covered entries.
+        let file = match fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
         let mut reader = BufReader::new(file);
         match read_segment_header(&mut reader).map_err(|error| entry_error(&path, error))? {
             HeaderOutcome::Valid => {}
@@ -322,13 +327,23 @@ pub(crate) fn truncate_entries_from(dir: &Path, from_index: u64) -> Result<(), W
 pub(crate) fn discard_all_segments(dir: &Path) -> Result<(), WalError> {
     let mut removed_any = false;
     for (_, path) in list_segments(dir)? {
-        fs::remove_file(&path)?;
+        remove_segment(&path)?;
         removed_any = true;
     }
     if removed_any {
         fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
+}
+
+/// Removes a segment file, treating one that is already gone as removed:
+/// [`prune_segments_through`] may run off the writer thread, racing the
+/// writer's own truncation or snapshot discard.
+fn remove_segment(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 /// Reclaims complete, closed segments covered by `snapshot_seq`. The last
@@ -338,42 +353,22 @@ pub(crate) fn discard_all_segments(dir: &Path) -> Result<(), WalError> {
 pub(crate) fn prune_segments_through(dir: &Path, snapshot_seq: u64) -> Result<usize, WalError> {
     let segments = list_segments(dir)?;
     let mut removed = 0;
-    // The last segment is always the writer's (possibly active) file; it
-    // starts strictly after the snapshot boundary once the caller has
-    // checkpointed, so it is never a compaction candidate.
-    let candidate_count = segments.len().saturating_sub(1);
-    for (_, path) in segments.iter().take(candidate_count) {
-        if max_seq_in_segment(path)?.is_none_or(|max_seq| max_seq <= snapshot_seq) {
-            fs::remove_file(path)?;
-            removed += 1;
+    // Sequences are contiguous across segments (truncation cuts entries and
+    // restarts at the cut), so every entry in a segment precedes the next
+    // segment's start - no segment needs reading. The last segment is the
+    // writer's (possibly active) file and never a candidate.
+    for pair in segments.windows(2) {
+        let ((_, path), (next_start, _)) = (&pair[0], &pair[1]);
+        if next_start.saturating_sub(1) > snapshot_seq {
+            break;
         }
+        remove_segment(path)?;
+        removed += 1;
     }
     if removed > 0 {
         fs::File::open(dir)?.sync_all()?;
     }
     Ok(removed)
-}
-
-fn max_seq_in_segment(path: &Path) -> Result<Option<u64>, WalError> {
-    let file = fs::File::open(path)?;
-    let mut reader = BufReader::new(file);
-    match read_segment_header(&mut reader).map_err(|error| entry_error(path, error))? {
-        HeaderOutcome::Valid => {}
-        HeaderOutcome::Empty | HeaderOutcome::Truncated => return Ok(None),
-    }
-    let mut max = None;
-    loop {
-        match read_entry(&mut reader).map_err(|error| entry_error(path, error))? {
-            ReadOutcome::Entry(entry) => max = Some(entry.index),
-            ReadOutcome::Eof => return Ok(max),
-            ReadOutcome::Truncated => {
-                return Err(WalError::Corrupt {
-                    path: path.to_path_buf(),
-                    reason: "cannot compact a segment with a truncated entry".to_string(),
-                });
-            }
-        }
-    }
 }
 
 pub(crate) fn entry_error(path: &Path, error: io::Error) -> WalError {

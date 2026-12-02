@@ -31,17 +31,24 @@ use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use clap::Parser;
-use consensus::{CommittedEntry, DriverConfig, DriverService, DriverShared, Peer, WalStorage};
+use consensus::{
+    CommittedEntry, DriverConfig, DriverService, DriverShared, Idle, Peer, WalStorage,
+};
 use engine::{Engine, EngineConfig, ReplicatedLog, VenueConfig};
 use lightfin_transport::{MarketDataPublisher, PrivateDataPublisher, UdpServer, UdpServerConfig};
 
 /// Mirrors the WAL queue bound: proposals waiting for the consensus driver.
 const PROPOSAL_QUEUE_CAPACITY: usize = 8192;
+/// How long a leader pauses intake waiting for its speculative state to
+/// commit before giving up on this checkpoint (e.g. it lost its quorum).
+const QUIESCE_TIMEOUT: Duration = Duration::from_millis(100);
+/// Interval between replicated-mode transport stats lines.
+const STATS_SECS: u64 = 5;
 
 /// Run a Lightfin engine instance over UDP.
 #[derive(Debug, Parser)]
@@ -85,9 +92,15 @@ struct Args {
     #[arg(long, default_value = "30")]
     checkpoint_secs: u64,
 
-    /// Sleep between polls when no datagrams arrive. Lower trades CPU for
-    /// latency; higher trades latency for CPU.
-    #[arg(long, default_value = "100")]
+    /// Busy-poll for this long after the last command, ack, or applied record
+    /// before falling back to `--idle-micros` sleeps. It should cover a
+    /// quorum round trip; a very large value dedicates the core to the loop.
+    #[arg(long, default_value = "1000")]
+    spin_micros: u64,
+
+    /// Sleep between polls once the spin window has passed with no work.
+    /// Lower trades CPU for latency; higher trades latency for CPU.
+    #[arg(long, default_value = "50")]
     idle_micros: u64,
 
     /// What each WAL group-commit boundary forces to storage (Aeron-style
@@ -196,12 +209,11 @@ fn main() -> anyhow::Result<()> {
         "starting",
     );
 
-    // Shutdown, checkpoint timers, and the replication plane all need an
-    // async context; the hot polls themselves are synchronous.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("building runtime")?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        signal_hook::flag::register(signal, shutdown.clone())
+            .context("installing signal handler")?;
+    }
     if args.sync_level != wal::SyncLevel::Data && args.sync_level != wal::SyncLevel::All {
         tracing::warn!(
             sync_level = ?args.sync_level,
@@ -211,19 +223,46 @@ fn main() -> anyhow::Result<()> {
     }
 
     if args.node_id.is_some() {
-        runtime.block_on(run_replicated(venue, &args))
+        run_replicated(venue, &args, &shutdown)
     } else {
         let mut engine_config = EngineConfig::new(&args.data_dir, venue);
         engine_config.wal.sync = args.sync_level;
-    if let Some(micros) = args.flush_micros {
-        engine_config.wal.flush_interval = Duration::from_micros(micros);
-    }
-    if let Some(batch) = args.max_batch {
-        engine_config.wal.max_batch = batch;
-    }
+        if let Some(micros) = args.flush_micros {
+            engine_config.wal.flush_interval = Duration::from_micros(micros);
+        }
+        if let Some(batch) = args.max_batch {
+            engine_config.wal.max_batch = batch;
+        }
         let engine = Engine::open(engine_config).context("opening engine")?;
         let server = build_server(engine, &args)?;
-        runtime.block_on(run_local(server, &args))
+        run_local(server, &args, &shutdown)
+    }
+}
+
+fn idle(args: &Args) -> Idle {
+    Idle::new(
+        Duration::from_micros(args.spin_micros),
+        Duration::from_micros(args.idle_micros),
+    )
+}
+
+/// A periodic deadline checked from the poll loop; `None` when disabled.
+struct Every(Option<(Duration, Instant)>);
+
+impl Every {
+    fn secs(secs: u64) -> Self {
+        let period = Duration::from_secs(secs);
+        Self((secs > 0).then(|| (period, Instant::now() + period)))
+    }
+
+    fn due(&mut self) -> bool {
+        match &mut self.0 {
+            Some((period, next)) if Instant::now() >= *next => {
+                *next = Instant::now() + *period;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -249,44 +288,43 @@ fn build_server(engine: Engine, args: &Args) -> anyhow::Result<UdpServer> {
     Ok(server)
 }
 
-async fn run_local(mut server: UdpServer, args: &Args) -> anyhow::Result<()> {
-    let idle = Duration::from_micros(args.idle_micros);
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
+fn run_local(mut server: UdpServer, args: &Args, shutdown: &AtomicBool) -> anyhow::Result<()> {
+    // The checkpoint awaits the WAL's durability barrier; nothing else in the
+    // loop is async.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .context("building runtime")?;
+    let mut idle = idle(args);
+    let mut checkpoint = Every::secs(args.checkpoint_secs);
 
-    let mut checkpoint = checkpoint_interval(args.checkpoint_secs);
-
-    loop {
-        let received = server.poll(now_millis())?.received;
-        // When datagrams are flowing, keep draining with no sleep but still
-        // give the reactor a chance to fire the checkpoint timer and Ctrl-C.
-        let wait = if received == 0 { idle } else { Duration::ZERO };
-        tokio::select! {
-            biased;
-            _ = &mut ctrl_c => break,
-            _ = checkpoint.tick() => {
-                let sequence = server.checkpoint().await.context("checkpoint")?;
-                let counters = server.counters();
-                tracing::info!(
-                    committed_through = sequence,
-                    received = counters.datagrams_received,
-                    submitted = counters.commands_submitted,
-                    duplicates = counters.duplicate_commands,
-                    gaps = counters.gaps_rejected,
-                    malformed = counters.malformed_datagrams,
-                    "checkpoint",
-                );
-            }
-            _ = tokio::time::sleep(wait) => {}
+    while !shutdown.load(Ordering::Relaxed) {
+        let polled = server.poll(now_millis())?;
+        if checkpoint.due() {
+            let sequence = runtime
+                .block_on(server.checkpoint())
+                .context("checkpoint")?;
+            let counters = server.counters();
+            tracing::info!(
+                committed_through = sequence,
+                received = counters.datagrams_received,
+                submitted = counters.commands_submitted,
+                duplicates = counters.duplicate_commands,
+                gaps = counters.gaps_rejected,
+                malformed = counters.malformed_datagrams,
+                "checkpoint",
+            );
         }
+        idle.after_pass(polled.received > 0 || polled.sent > 0 || polled.pending > 0);
     }
 
-    let sequence = server.checkpoint().await.context("final checkpoint")?;
+    let sequence = runtime
+        .block_on(server.checkpoint())
+        .context("final checkpoint")?;
     tracing::info!(committed_through = sequence, "shutdown complete");
     Ok(())
 }
 
-async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
+fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> anyhow::Result<()> {
     let node_id = args.node_id.expect("checked by caller");
     let repl_bind = args.repl_bind.expect("clap enforces repl_bind");
     let mut engine_config = EngineConfig::new(&args.data_dir, venue);
@@ -349,13 +387,14 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
     // `docs/replication-throughput.md`, A1). The matching loop below never
     // blocks on it: it submits commands, reads the published `DriverShared`
     // view, drains committed records, and reads the commit watermark.
-    let service = DriverService::spawn(
+    let service = DriverService::spawn_with_idle(
         driver_config,
         storage.clone(),
         replay_through,
         proposal_rx,
         committed.clone(),
         failed.clone(),
+        idle(args),
     )
     .context("starting consensus service")?;
     tracing::info!(node_id, %repl_bind, bootstrap_campaign = args.force_leader, "replication plane ready");
@@ -384,13 +423,20 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
     let mut committed_buf: Vec<CommittedEntry> = Vec::new();
     let mut confirmed_buf: Vec<(u64, u64)> = Vec::new();
 
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
-    let idle = Duration::from_micros(args.idle_micros);
-    let mut checkpoint = checkpoint_interval(args.checkpoint_secs);
+    let mut idle = idle(args);
+    let mut checkpoint = Every::secs(args.checkpoint_secs);
+    let mut quiesce_since: Option<Instant> = None;
+    let mut stats = Every::secs(STATS_SECS);
+    let mut max_pass = Duration::ZERO;
 
-    loop {
-        let received = server.poll(now_millis())?.received;
+    while !shutdown.load(Ordering::Relaxed) {
+        // Fail stop: without its consensus thread this node can neither
+        // commit nor follow, and must not linger looking healthy.
+        if !service.is_running() {
+            anyhow::bail!("consensus service stopped");
+        }
+        let pass_started = Instant::now();
+        let polled = server.poll(now_millis())?;
         let shared = service.shared();
 
         // Snapshot transfer: a replica that fell behind the leader's compacted
@@ -493,19 +539,54 @@ async fn run_replicated(venue: VenueConfig, args: &Args) -> anyhow::Result<()> {
                 .context("applying committed record")?;
         }
 
-        let wait = if received == 0 && !applied_any {
-            idle
-        } else {
-            Duration::ZERO
-        };
-        tokio::select! {
-            biased;
-            _ = &mut ctrl_c => break,
-            _ = checkpoint.tick() => {
-                checkpoint_replicated(&service, server.engine());
+        // A leader's engine runs speculatively ahead of the commit index, so
+        // it checkpoints by pausing intake until commit catches up - about
+        // one replication round trip - while acks keep flushing.
+        if let Some(since) = quiesce_since {
+            let caught_up = server.engine().applied_through() <= shared.commit_index();
+            if !serving || caught_up || since.elapsed() >= QUIESCE_TIMEOUT {
+                if caught_up {
+                    checkpoint_replicated(&service, server.engine(), since);
+                } else {
+                    tracing::warn!(
+                        applied = server.engine().applied_through(),
+                        commit = shared.commit_index(),
+                        "checkpoint skipped: leader did not quiesce"
+                    );
+                }
+                server.set_intake_paused(false);
+                quiesce_since = None;
             }
-            _ = tokio::time::sleep(wait) => {}
         }
+        if checkpoint.due() {
+            if serving {
+                server.set_intake_paused(true);
+                quiesce_since = Some(Instant::now());
+            } else {
+                checkpoint_replicated(&service, server.engine(), Instant::now());
+            }
+        }
+        max_pass = max_pass.max(pass_started.elapsed());
+        if stats.due() {
+            let counters = server.counters();
+            tracing::info!(
+                commit = shared.commit_index(),
+                received = counters.datagrams_received,
+                submitted = counters.commands_submitted,
+                duplicates = counters.duplicate_commands,
+                gaps = counters.gaps_rejected,
+                sent = counters.responses_sent,
+                dropped = counters.responses_dropped,
+                pending_full = counters.pending_full,
+                max_pass_micros = std::mem::take(&mut max_pass).as_micros() as u64,
+                "transport stats",
+            );
+        }
+        // Pending acks keep the loop hot: they release the moment the commit
+        // watermark passes them.
+        idle.after_pass(
+            polled.received > 0 || polled.sent > 0 || polled.pending > 0 || applied_any,
+        );
     }
 
     service.shutdown();
@@ -564,39 +645,35 @@ fn open_follower_engine(
         .context("opening follower engine")
 }
 
-/// Checkpoints committed state when the engine is quiesced (applied ==
+/// Checkpoints engine state when it holds only committed records (applied <=
 /// commit). The engine owns the state, so it serializes it here and hands the
-/// bytes to the service thread to compact under. Under sustained ingress on a
-/// leader the speculative gap rarely closes at the timer tick; skipping is
-/// safe - only segment reclamation is deferred, never correctness.
-fn checkpoint_replicated(service: &DriverService, engine: &Engine) {
+/// bytes to the service thread to compact under. Skipping is safe - only log
+/// and segment reclamation is deferred, never correctness. `since` is when
+/// the checkpoint started, including any leader quiesce.
+fn checkpoint_replicated(service: &DriverService, engine: &Engine, since: Instant) {
     let commit = service.shared().commit_index();
-    if engine.applied_through() != commit {
+    if engine.applied_through() > commit {
         tracing::debug!(
             applied = engine.applied_through(),
             commit,
-            "skipping checkpoint: not quiesced"
+            "skipping checkpoint: speculative state not committed"
         );
         return;
     }
+    let quiesce = since.elapsed();
     match engine.committed_state_bytes() {
-        Ok((applied, bytes)) => service.request_checkpoint(applied, bytes),
+        Ok((applied, bytes)) => {
+            tracing::info!(
+                applied,
+                bytes = bytes.len(),
+                quiesce_micros = quiesce.as_micros() as u64,
+                serialize_micros = (since.elapsed() - quiesce).as_micros() as u64,
+                "checkpoint requested"
+            );
+            service.request_checkpoint(applied, bytes);
+        }
         Err(error) => tracing::warn!(%error, "checkpoint state serialization failed"),
     }
-}
-
-fn checkpoint_interval(secs: u64) -> tokio::time::Interval {
-    // A far-future interval stands in for "disabled" so the select arms stay
-    // uniform; it simply never fires.
-    let period = if secs == 0 {
-        Duration::from_secs(u64::MAX)
-    } else {
-        Duration::from_secs(secs)
-    };
-    let mut interval = tokio::time::interval(period);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    interval.reset(); // The first tick resolves immediately; skip it.
-    interval
 }
 
 fn now_millis() -> u64 {

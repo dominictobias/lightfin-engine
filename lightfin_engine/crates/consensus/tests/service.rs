@@ -228,8 +228,9 @@ impl ServiceNode {
             .commit
             .min(self.storage.last_log_index());
         let log = self.replicated_log(self.storage.last_log_index() + 1);
-        self.engine =
-            Some(Engine::open_replicated(engine_config(&self.dir), log, replay_through, false).unwrap());
+        self.engine = Some(
+            Engine::open_replicated(engine_config(&self.dir), log, replay_through, false).unwrap(),
+        );
     }
 
     /// Drain and apply whatever the service has committed since the last call.
@@ -294,7 +295,9 @@ fn drive_until_committed(nodes: &mut [ServiceNode], sequence: u64) {
             node.pump_apply();
         }
         let committed = nodes[0].committed.load(Ordering::Acquire) >= sequence;
-        let applied = nodes.iter().all(|n| n.engine().applied_through() >= sequence);
+        let applied = nodes
+            .iter()
+            .all(|n| n.engine().applied_through() >= sequence);
         if committed && applied {
             return;
         }
@@ -336,7 +339,14 @@ fn services_commit_and_followers_converge() {
     commit_on_leader(&mut nodes, deposit(cmd(1, 2), BUYER, USD, 10_000));
     commit_on_leader(
         &mut nodes,
-        limit(cmd(2, 1), 1, SELLER, Side::Sell, price(100), qty_millis(4000)),
+        limit(
+            cmd(2, 1),
+            1,
+            SELLER,
+            Side::Sell,
+            price(100),
+            qty_millis(4000),
+        ),
     );
     commit_on_leader(
         &mut nodes,

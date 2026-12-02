@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 lightfin-protocol = { path = "../protocol" }
+lightfin-transport = { path = "../transport" }
 clap = { workspace = true }
 anyhow = { workspace = true }
 socket2 = "0.6"

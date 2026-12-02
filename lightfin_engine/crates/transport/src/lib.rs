@@ -20,6 +20,7 @@ use thiserror::Error;
 mod market_data;
 mod private_data;
 mod replay;
+pub mod udp;
 
 pub use market_data::{
     MarketDataCounters, MarketDataPublisher, PublishError, PublishResult, visit_public_events,
@@ -33,7 +34,7 @@ pub use replay::{
     replay_private_events, replay_public_events,
 };
 
-const RECEIVE_BUFFER_LEN: usize = wire::MAX_COMMAND_DATAGRAM_LEN + 1;
+const RECEIVE_BUFFER_LEN: usize = wire::MAX_PACKED_DATAGRAM_LEN + 1;
 
 #[derive(Debug, Clone, Copy)]
 pub struct UdpServerConfig {
@@ -41,6 +42,12 @@ pub struct UdpServerConfig {
     pub pending_capacity: usize,
     /// Maximum datagrams accepted in one poll before commitment is checked.
     pub receive_batch: usize,
+    /// Minimum kernel send and receive buffer for the command socket. Acks
+    /// release in bursts as the commit watermark advances (up to
+    /// `pending_capacity` at once); a send buffer that cannot hold a burst
+    /// drops acks and costs venues a retransmit timeout. Larger system
+    /// defaults are kept; the kernel caps requests at `wmem_max`/`rmem_max`.
+    pub socket_buffer_bytes: usize,
 }
 
 impl Default for UdpServerConfig {
@@ -48,6 +55,7 @@ impl Default for UdpServerConfig {
         Self {
             pending_capacity: 16_384,
             receive_batch: 256,
+            socket_buffer_bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -90,6 +98,15 @@ struct PendingResponse {
     record: Option<engine::record::Record>,
 }
 
+/// An outgoing datagram packing acknowledgements for one destination.
+#[derive(Clone)]
+struct PackedDatagram {
+    destination: SocketAddr,
+    frames: usize,
+    len: usize,
+    bytes: [u8; wire::MAX_PACKED_DATAGRAM_LEN],
+}
+
 /// A committed read awaiting linearizable confirmation. Under replication a
 /// balance read is not answered from local state alone: the server loop hands
 /// its `token` to the consensus driver, which confirms via a quorum round trip
@@ -114,7 +131,9 @@ pub struct UdpServer {
     engine: Engine,
     config: UdpServerConfig,
     pending: Vec<PendingResponse>,
-    receive_buffer: [u8; RECEIVE_BUFFER_LEN],
+    receive: udp::RecvBatch,
+    acks: udp::SendBatch,
+    packed: Box<[PackedDatagram]>,
     send_buffer: [u8; wire::MAX_COMMAND_DATAGRAM_LEN],
     counters: TransportCounters,
     market_data: Option<MarketDataPublisher>,
@@ -139,6 +158,9 @@ pub struct UdpServer {
     confirm_reads: bool,
     next_read_token: u64,
     pending_reads: Vec<PendingRead>,
+    /// While set, a leader's poll only flushes; new datagrams wait in the
+    /// socket buffer.
+    intake_paused: bool,
 }
 
 impl UdpServer {
@@ -162,12 +184,32 @@ impl UdpServer {
             return Err(TransportError::ZeroReceiveBatch);
         }
         socket.set_nonblocking(true)?;
+        // Best effort: some kernels (macOS) refuse rather than cap oversized
+        // requests, and a smaller buffer only costs retransmits.
+        let buffers = socket2::SockRef::from(&socket);
+        if buffers.send_buffer_size()? < config.socket_buffer_bytes {
+            let _ = buffers.set_send_buffer_size(config.socket_buffer_bytes);
+        }
+        if buffers.recv_buffer_size()? < config.socket_buffer_bytes {
+            let _ = buffers.set_recv_buffer_size(config.socket_buffer_bytes);
+        }
         Ok(Self {
             socket,
             engine,
             config,
             pending: Vec::with_capacity(config.pending_capacity),
-            receive_buffer: [0; RECEIVE_BUFFER_LEN],
+            receive: udp::RecvBatch::new(RECEIVE_BUFFER_LEN),
+            acks: udp::SendBatch::new(),
+            packed: vec![
+                PackedDatagram {
+                    destination: udp::UNSPECIFIED,
+                    frames: 0,
+                    len: 0,
+                    bytes: [0; wire::MAX_PACKED_DATAGRAM_LEN],
+                };
+                udp::BATCH
+            ]
+            .into_boxed_slice(),
             send_buffer: [0; wire::MAX_COMMAND_DATAGRAM_LEN],
             counters: TransportCounters::default(),
             market_data: None,
@@ -179,6 +221,7 @@ impl UdpServer {
             confirm_reads: false,
             next_read_token: 1,
             pending_reads: Vec::new(),
+            intake_paused: false,
         })
     }
 
@@ -240,6 +283,13 @@ impl UdpServer {
             // freshly set term/leader) instead of leaving venues to time out.
             self.redirect_pending_reads();
         }
+    }
+
+    /// Stops (or resumes) taking new commands while acknowledgements keep
+    /// flushing, so a replicated leader's speculative state can drain to the
+    /// commit index for a checkpoint. Followers keep redirecting regardless.
+    pub fn set_intake_paused(&mut self, paused: bool) {
+        self.intake_paused = paused;
     }
 
     /// Turns on ReadIndex confirmation for committed reads (replicated mode).
@@ -348,32 +398,27 @@ impl UdpServer {
         self.flush_committed()?;
         self.flush_confirmed_reads()?;
         let mut received = 0;
-        while received < self.config.receive_batch {
-            match self.socket.recv_from(&mut self.receive_buffer) {
-                Ok((len, source)) => {
-                    received += 1;
-                    self.counters.datagrams_received += 1;
-                    if len > wire::MAX_COMMAND_DATAGRAM_LEN {
-                        self.counters.oversized_datagrams += 1;
-                        continue;
+        while !self.intake_paused && received < self.config.receive_batch {
+            let batch = self
+                .receive
+                .recv(&self.socket, self.config.receive_batch - received)?;
+            if batch == 0 {
+                break;
+            }
+            for index in 0..batch {
+                received += 1;
+                self.counters.datagrams_received += 1;
+                let mut offset = 0;
+                while let Some((frame, source)) = self.next_frame(index, &mut offset) {
+                    match frame {
+                        Ok(frame) => self.handle_frame(frame, source, now_millis)?,
+                        // Without a valid frame there is no trustworthy
+                        // destination identity or request sequence to
+                        // echo. The venue times out and retransmits;
+                        // malformed input never reaches the engine.
+                        Err(_) => self.counters.malformed_datagrams += 1,
                     }
-                    // Decoding to an owned frame here ends the receive
-                    // buffer's borrow, so dispatch needs no datagram copy.
-                    let frame = match wire::decode_request(&self.receive_buffer[..len]) {
-                        Ok(frame) => frame,
-                        Err(_) => {
-                            // Without a valid header there is no trustworthy
-                            // destination identity or request sequence to
-                            // echo. The venue times out and retransmits;
-                            // malformed input never reaches the engine.
-                            self.counters.malformed_datagrams += 1;
-                            continue;
-                        }
-                    };
-                    self.handle_frame(frame, source, now_millis)?;
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error.into()),
             }
         }
         self.flush_committed()?;
@@ -404,6 +449,43 @@ impl UdpServer {
         }
     }
 
+    /// Decodes the next request frame packed in received datagram `index`,
+    /// advancing `offset` past it. Decoding to an owned frame ends the
+    /// receive buffer's borrow, so dispatch needs no datagram copy. Returns
+    /// `None` once the datagram is exhausted. An oversized datagram is
+    /// counted and skipped whole; a frame that cannot be delimited yields one
+    /// error and ends the datagram.
+    fn next_frame(
+        &mut self,
+        index: usize,
+        offset: &mut usize,
+    ) -> Option<(
+        Result<wire::Frame<wire::Request>, wire::CodecError>,
+        SocketAddr,
+    )> {
+        let (datagram, source) = self.receive.get(index);
+        if *offset >= datagram.len() {
+            return None;
+        }
+        if datagram.len() > wire::MAX_PACKED_DATAGRAM_LEN {
+            self.counters.oversized_datagrams += 1;
+            *offset = datagram.len();
+            return None;
+        }
+        let rest = &datagram[*offset..];
+        let frame = match wire::frame_len(rest) {
+            Ok(len) => {
+                *offset += len;
+                wire::decode_request(&rest[..len])
+            }
+            Err(error) => {
+                *offset = datagram.len();
+                Err(error)
+            }
+        };
+        Some((frame, source))
+    }
+
     /// Serves one receive batch while this node is not the leader. Health is
     /// answered from any node (it aids leader discovery); every command is
     /// redirected with `NotLeader { term, leader }` so the venue retries the
@@ -414,20 +496,20 @@ impl UdpServer {
         let sent_before = self.counters.responses_sent;
         let mut received = 0;
         while received < self.config.receive_batch {
-            match self.socket.recv_from(&mut self.receive_buffer) {
-                Ok((len, source)) => {
-                    received += 1;
-                    self.counters.datagrams_received += 1;
-                    if len > wire::MAX_COMMAND_DATAGRAM_LEN {
-                        self.counters.oversized_datagrams += 1;
+            let batch = self
+                .receive
+                .recv(&self.socket, self.config.receive_batch - received)?;
+            if batch == 0 {
+                break;
+            }
+            for index in 0..batch {
+                received += 1;
+                self.counters.datagrams_received += 1;
+                let mut offset = 0;
+                while let Some((frame, source)) = self.next_frame(index, &mut offset) {
+                    let Ok(frame) = frame else {
+                        self.counters.malformed_datagrams += 1;
                         continue;
-                    }
-                    let frame = match wire::decode_request(&self.receive_buffer[..len]) {
-                        Ok(frame) => frame,
-                        Err(_) => {
-                            self.counters.malformed_datagrams += 1;
-                            continue;
-                        }
                     };
                     let message = if matches!(frame.message, wire::Request::Health) {
                         wire::Response::Health(self.engine_health())
@@ -446,8 +528,6 @@ impl UdpServer {
                         },
                     )?;
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error.into()),
             }
         }
         Ok(PollResult {
@@ -657,30 +737,86 @@ impl UdpServer {
         let mut result = Ok(());
         let mut processed = 0;
         while processed < ready {
-            let pending = &self.pending[processed];
-            if let Some(record) = pending.record.as_ref() {
-                if let Some(publisher) = &mut self.market_data {
-                    let _ = publisher.publish_record(pending.wal_sequence, record);
-                }
-                if let Some(publisher) = &mut self.private_data {
-                    let _ = publisher.publish_record(pending.wal_sequence, record);
+            // Pack acks into at most one send batch of datagrams. Each
+            // destination's acks stay in WAL order: they only ever append to
+            // that destination's newest datagram, opening another when full.
+            let mut open = 0;
+            let mut end = processed;
+            while end < ready {
+                let pending = &self.pending[end];
+                let frame = &pending.bytes[..pending.len];
+                let newest = self.packed[..open]
+                    .iter()
+                    .rposition(|packed| packed.destination == pending.destination);
+                let slot = match newest {
+                    Some(slot)
+                        if self.packed[slot].len + frame.len() <= wire::MAX_PACKED_DATAGRAM_LEN =>
+                    {
+                        slot
+                    }
+                    _ if open < self.packed.len() => {
+                        let packed = &mut self.packed[open];
+                        packed.destination = pending.destination;
+                        packed.frames = 0;
+                        packed.len = 0;
+                        open += 1;
+                        open - 1
+                    }
+                    _ => break,
+                };
+                let packed = &mut self.packed[slot];
+                packed.bytes[packed.len..packed.len + frame.len()].copy_from_slice(frame);
+                packed.len += frame.len();
+                packed.frames += 1;
+                end += 1;
+            }
+            // Feed events go out before the acknowledgements, so no venue
+            // learns of a committed outcome ahead of the market.
+            for pending in &self.pending[processed..end] {
+                if let Some(record) = pending.record.as_ref() {
+                    if let Some(publisher) = &mut self.market_data {
+                        let _ = publisher.publish_record(pending.wal_sequence, record);
+                    }
+                    if let Some(publisher) = &mut self.private_data {
+                        let _ = publisher.publish_record(pending.wal_sequence, record);
+                    }
                 }
             }
-            let sent = self
-                .socket
-                .send_to(&pending.bytes[..pending.len], pending.destination);
-            processed += 1;
-            match sent {
-                Ok(_) => self.counters.responses_sent += 1,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.counters.responses_dropped += 1;
+            processed = end;
+            // A datagram that failed to send is dropped, not retried; its
+            // outcomes stay recoverable through a venue retry.
+            let mut datagrams: [(&[u8], SocketAddr); udp::BATCH] =
+                [(&[], udp::UNSPECIFIED); udp::BATCH];
+            let mut sent_through = 0;
+            while sent_through < open {
+                let batch = &self.packed[sent_through..open];
+                for (slot, packed) in datagrams.iter_mut().zip(batch) {
+                    *slot = (&packed.bytes[..packed.len], packed.destination);
                 }
-                Err(error) => {
-                    // The outcome stays recoverable through a venue retry.
-                    self.counters.responses_dropped += 1;
-                    result = Err(error.into());
-                    break;
+                match self.acks.send(&self.socket, &datagrams[..batch.len()]) {
+                    Ok(sent) if sent > 0 => {
+                        for packed in &batch[..sent] {
+                            self.counters.responses_sent += packed.frames as u64;
+                        }
+                        sent_through += sent;
+                    }
+                    Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
+                        // This batch's events are published; drop the rest
+                        // of its acks rather than republish them later.
+                        for packed in batch {
+                            self.counters.responses_dropped += packed.frames as u64;
+                        }
+                        sent_through = open;
+                        result = Err(error.into());
+                    }
+                    _ => {
+                        self.counters.responses_dropped += batch[0].frames as u64;
+                        sent_through += 1;
+                    }
                 }
+            }
+            if result.is_err() {
+                break;
             }
         }
         self.pending.drain(..processed);

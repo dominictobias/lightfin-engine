@@ -507,8 +507,8 @@ impl Wal {
     /// Establishes a durable snapshot boundary.
     ///
     /// The returned sequence is the highest sequence assigned before this
-    /// barrier. Every entry through it is durable, and later entries are
-    /// written to a fresh segment. A state-machine owner can therefore pause
+    /// barrier. Every entry through it is durable at the configured
+    /// [`SyncLevel`], and later entries are written to a fresh segment. A state-machine owner can therefore pause
     /// mutation, call this method, durably write a snapshot tagged with the
     /// returned sequence, and then call [`Self::compact_through`] without
     /// racing the writer or deleting an active segment.
@@ -615,7 +615,8 @@ impl Wal {
 
     /// Deletes closed segments whose last entry is represented by a durable
     /// snapshot at `snapshot_seq`. The writer's current (last) segment is
-    /// always retained, even when empty.
+    /// always retained, even when empty. Safe to run on another thread while
+    /// the writer appends, truncates, or installs a snapshot.
     pub fn compact_through(&self, snapshot_seq: u64) -> Result<usize, WalError> {
         prune_segments_through(&self.dir, snapshot_seq)
     }
@@ -721,6 +722,8 @@ struct SegmentWriter {
     dir: PathBuf,
     file: BufWriter<File>,
     size: u64,
+    /// Offset through which writeback has already been started.
+    written_back: u64,
     max_size: u64,
     sync: SyncLevel,
 }
@@ -753,6 +756,7 @@ impl SegmentWriter {
             dir: dir.to_path_buf(),
             file,
             size,
+            written_back: 0,
             max_size,
             sync,
         })
@@ -807,11 +811,26 @@ impl SegmentWriter {
     fn sync_batch(&mut self) -> Result<(), WalError> {
         self.file.flush()?;
         match self.sync {
-            SyncLevel::PageCache => {}
+            SyncLevel::PageCache => self.start_writeback()?,
             SyncLevel::Barrier => barrier_fsync(self.file.get_ref())?,
             SyncLevel::Data => self.file.get_ref().sync_data()?,
             SyncLevel::All => self.file.get_ref().sync_all()?,
         }
+        Ok(())
+    }
+
+    /// Starts asynchronous writeback of each completed
+    /// [`WRITEBACK_CHUNK_BYTES`] of flushed data. Without it a page-cache
+    /// segment reaches its forced close with up to a whole segment dirty,
+    /// and that `fdatasync` stalls the writer (and every append awaiting
+    /// it) for tens of milliseconds; with it the close waits on one chunk.
+    fn start_writeback(&mut self) -> std::io::Result<()> {
+        let pending = self.size - self.written_back;
+        if pending < WRITEBACK_CHUNK_BYTES {
+            return Ok(());
+        }
+        start_writeback(self.file.get_ref(), self.written_back, pending)?;
+        self.written_back = self.size;
         Ok(())
     }
 
@@ -825,7 +844,7 @@ impl SegmentWriter {
     }
 
     fn checkpoint(&mut self, next_start_seq: u64) -> Result<(), WalError> {
-        self.force()?;
+        self.sync_batch()?;
         if self.size > SEGMENT_MAGIC.len() as u64 {
             *self = Self::open_new(&self.dir, next_start_seq, self.max_size, self.sync)?;
         }
@@ -848,6 +867,33 @@ fn barrier_fsync(file: &File) -> std::io::Result<()> {
 #[cfg(not(target_os = "macos"))]
 fn barrier_fsync(file: &File) -> std::io::Result<()> {
     file.sync_data()
+}
+
+/// Page-cache data a segment may accumulate before the writer starts its
+/// writeback; bounds the work left for the forced close at rotation.
+const WRITEBACK_CHUNK_BYTES: u64 = 4 << 20;
+
+/// Queues `len` bytes at `offset` for writeback without waiting for it.
+#[cfg(target_os = "linux")]
+fn start_writeback(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let result = unsafe {
+        libc::sync_file_range(
+            file.as_raw_fd(),
+            offset as libc::off64_t,
+            len as libc::off64_t,
+            libc::SYNC_FILE_RANGE_WRITE,
+        )
+    };
+    if result == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_writeback(_file: &File, _offset: u64, _len: u64) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn next_sequence(seq: u64) -> Result<u64, WalError> {

@@ -71,7 +71,7 @@ forces, modeled on Aeron Archive's `sync.level`:
 
 | Level | Aeron | Boundary forces | Process crash | OS crash / power loss | Boundary cost (dev Mac, measured) |
 |---|---|---|---|---|---|
-| `page-cache` | 0 | Nothing; the batch reaches the OS page cache and the kernel flushes on its own schedule | No loss | Loses the un-flushed acknowledged tail (bounded by the active segment and kernel writeback, typically ≤ 30 s) | ~0 |
+| `page-cache` | 0 | Nothing synchronous; the batch reaches the OS page cache, and on Linux the writer starts (without awaiting) writeback of every 4 MiB written | No loss | Loses the un-flushed acknowledged tail (bounded by the active segment; in practice the last few MiB) | ~0 |
 | `barrier` (macOS) | - | Write *ordering* to the device (`F_BARRIERFSYNC`), not the device cache | No loss | Can lose the device cache's tail, but never reorders it: recovery always sees a clean prefix | ~410 µs |
 | `data` (default) | 1 | Dirty data pages (`fdatasync`; `F_FULLFSYNC` on macOS) | No loss | No loss | ~5.5 ms |
 | `all` | 2 | Data + file metadata (`fsync`) | No loss | No loss | ~5.5 ms |
