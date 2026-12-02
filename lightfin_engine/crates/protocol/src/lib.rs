@@ -28,7 +28,7 @@ pub const MAX_COMMAND_DATAGRAM_LEN: usize = 128;
 /// Largest command, response, public event, or private account event. Every
 /// frame remains far below a normal Ethernet MTU.
 pub const MAX_DATAGRAM_LEN: usize = 192;
-/// Largest command-plane datagram: frames packed back to back. It fits a
+/// Largest datagram with frames packed back to back. It fits a
 /// 1500-byte Ethernet MTU after IPv6 and UDP headers, with headroom for
 /// encapsulation, so a packed datagram is never IP-fragmented.
 pub const MAX_PACKED_DATAGRAM_LEN: usize = 1400;

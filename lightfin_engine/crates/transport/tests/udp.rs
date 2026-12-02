@@ -721,10 +721,18 @@ fn private_events_are_durable_replayable_and_support_balance_bootstrap() {
 
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut live = Vec::new();
-    let mut bytes = [0; lightfin_protocol::MAX_DATAGRAM_LEN];
+    let mut bytes = [0; MAX_PACKED_DATAGRAM_LEN];
+    let mut saw_packed_events = false;
     while live.len() < 6 {
         match receiver.recv_from(&mut bytes) {
-            Ok((len, _)) => live.push(decode_private_event(&bytes[..len]).unwrap()),
+            Ok((len, _)) => {
+                let before = live.len();
+                live.extend(
+                    frames(&bytes[..len])
+                        .map(|frame| decode_private_event(frame.unwrap()).unwrap()),
+                );
+                saw_packed_events |= live.len() - before > 1;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 assert!(
                     Instant::now() < deadline,
@@ -735,6 +743,7 @@ fn private_events_are_durable_replayable_and_support_balance_bootstrap() {
             Err(error) => panic!("private receive failed: {error}"),
         }
     }
+    assert!(saw_packed_events);
     assert_eq!(
         live[0].event,
         AccountEvent::Funding {
@@ -859,7 +868,9 @@ fn private_events_are_durable_replayable_and_support_balance_bootstrap() {
     let deadline = Instant::now() + Duration::from_secs(2);
     while live.len() < 9 {
         match receiver.recv_from(&mut bytes) {
-            Ok((len, _)) => live.push(decode_private_event(&bytes[..len]).unwrap()),
+            Ok((len, _)) => live.extend(
+                frames(&bytes[..len]).map(|frame| decode_private_event(frame.unwrap()).unwrap()),
+            ),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 assert!(
                     Instant::now() < deadline,

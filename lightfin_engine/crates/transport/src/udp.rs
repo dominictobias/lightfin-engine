@@ -97,6 +97,16 @@ pub struct SendBatch {
     sys: Box<linux::Headers>,
 }
 
+// SAFETY: send rewires every pointer it passes to the kernel while it holds
+// an exclusive borrow. The syscall returns before that borrow ends, and
+// the stale pointers in the scratch headers are never dereferenced.
+#[cfg(target_os = "linux")]
+unsafe impl Send for SendBatch {}
+
+// SAFETY: accessing the scratch headers requires an exclusive borrow.
+#[cfg(target_os = "linux")]
+unsafe impl Sync for SendBatch {}
+
 impl SendBatch {
     pub fn new() -> Self {
         Self::default()

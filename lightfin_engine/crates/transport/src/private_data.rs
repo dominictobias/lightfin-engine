@@ -17,6 +17,8 @@ use lightfin_protocol::{
 };
 use thiserror::Error;
 
+use crate::feed_batch::FeedBatch;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrivateDataCounters {
     pub records_seen: u64,
@@ -48,7 +50,7 @@ pub struct PrivateDataPublisher {
     destination: SocketAddr,
     stream_epoch: u64,
     next_packet_sequence: u64,
-    buffer: [u8; wire::MAX_DATAGRAM_LEN],
+    batch: FeedBatch<{ wire::MAX_DATAGRAM_LEN }>,
     counters: PrivateDataCounters,
 }
 
@@ -66,7 +68,7 @@ impl PrivateDataPublisher {
             destination,
             stream_epoch,
             next_packet_sequence: 1,
-            buffer: [0; wire::MAX_DATAGRAM_LEN],
+            batch: FeedBatch::new(),
             counters: PrivateDataCounters::default(),
         })
     }
@@ -100,9 +102,23 @@ impl PrivateDataPublisher {
         wal_sequence: u64,
         record: &Record,
     ) -> Result<PrivatePublishResult, PrivatePublishError> {
-        self.counters.records_seen += 1;
         let sent_before = self.counters.events_sent;
         let attempted_before = self.counters.events_attempted;
+        let result = self.queue_record(wal_sequence, record);
+        self.flush();
+        result?;
+        Ok(PrivatePublishResult {
+            events: (self.counters.events_attempted - attempted_before) as usize,
+            sent: (self.counters.events_sent - sent_before) as usize,
+        })
+    }
+
+    pub(crate) fn queue_record(
+        &mut self,
+        wal_sequence: u64,
+        record: &Record,
+    ) -> Result<(), PrivatePublishError> {
+        self.counters.records_seen += 1;
         let mut publish_error = None;
         visit_private_events(record, |event_index, event_count, event| {
             if publish_error.is_none()
@@ -111,13 +127,13 @@ impl PrivateDataPublisher {
                 publish_error = Some(error);
             }
         })?;
-        if let Some(error) = publish_error {
-            return Err(error);
-        }
-        Ok(PrivatePublishResult {
-            events: (self.counters.events_attempted - attempted_before) as usize,
-            sent: (self.counters.events_sent - sent_before) as usize,
-        })
+        publish_error.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn flush(&mut self) {
+        let (sent, dropped) = self.batch.flush(&self.socket, self.destination);
+        self.counters.events_sent += sent;
+        self.counters.events_dropped += dropped;
     }
 
     fn publish(
@@ -133,21 +149,19 @@ impl PrivateDataPublisher {
             .checked_add(1)
             .ok_or(PrivatePublishError::SequenceExhausted)?;
         self.counters.events_attempted += 1;
-        let len = wire::encode_private_event(
-            &PrivateEventFrame {
-                stream_epoch: self.stream_epoch,
-                packet_sequence,
-                wal_sequence,
-                event_index,
-                event_count,
-                event,
-            },
-            &mut self.buffer,
-        )
-        .expect("typed private event fits protocol maximum");
-        match self.socket.send_to(&self.buffer[..len], self.destination) {
-            Ok(_) => self.counters.events_sent += 1,
-            Err(_) => self.counters.events_dropped += 1,
+        let frame = PrivateEventFrame {
+            stream_epoch: self.stream_epoch,
+            packet_sequence,
+            wal_sequence,
+            event_index,
+            event_count,
+            event,
+        };
+        if self.batch.queue(|buffer| {
+            wire::encode_private_event(&frame, buffer)
+                .expect("typed feed event fits protocol maximum")
+        }) {
+            self.flush();
         }
         Ok(())
     }

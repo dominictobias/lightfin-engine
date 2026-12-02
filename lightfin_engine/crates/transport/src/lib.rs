@@ -17,6 +17,7 @@ use engine::{
 use lightfin_protocol as wire;
 use thiserror::Error;
 
+mod feed_batch;
 mod market_data;
 mod private_data;
 mod replay;
@@ -775,12 +776,18 @@ impl UdpServer {
             for pending in &self.pending[processed..end] {
                 if let Some(record) = pending.record.as_ref() {
                     if let Some(publisher) = &mut self.market_data {
-                        let _ = publisher.publish_record(pending.wal_sequence, record);
+                        let _ = publisher.queue_record(pending.wal_sequence, record);
                     }
                     if let Some(publisher) = &mut self.private_data {
-                        let _ = publisher.publish_record(pending.wal_sequence, record);
+                        let _ = publisher.queue_record(pending.wal_sequence, record);
                     }
                 }
+            }
+            if let Some(publisher) = &mut self.market_data {
+                publisher.flush();
+            }
+            if let Some(publisher) = &mut self.private_data {
+                publisher.flush();
             }
             processed = end;
             // A datagram that failed to send is dropped, not retried; its

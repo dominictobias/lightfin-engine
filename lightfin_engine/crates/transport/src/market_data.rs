@@ -6,6 +6,8 @@ use engine::record::Record;
 use lightfin_protocol::{self as wire, EventFrame, MarketEvent};
 use thiserror::Error;
 
+use crate::feed_batch::FeedBatch;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MarketDataCounters {
     pub records_seen: u64,
@@ -36,7 +38,7 @@ pub struct MarketDataPublisher {
     destination: SocketAddr,
     stream_epoch: u64,
     next_packet_sequence: u64,
-    buffer: [u8; wire::MAX_COMMAND_DATAGRAM_LEN],
+    batch: FeedBatch<{ wire::MAX_COMMAND_DATAGRAM_LEN }>,
     counters: MarketDataCounters,
 }
 
@@ -54,7 +56,7 @@ impl MarketDataPublisher {
             destination,
             stream_epoch,
             next_packet_sequence: 1,
-            buffer: [0; wire::MAX_COMMAND_DATAGRAM_LEN],
+            batch: FeedBatch::new(),
             counters: MarketDataCounters::default(),
         })
     }
@@ -91,9 +93,23 @@ impl MarketDataPublisher {
         wal_sequence: u64,
         record: &Record,
     ) -> Result<PublishResult, PublishError> {
-        self.counters.records_seen += 1;
         let sent_before = self.counters.events_sent;
         let attempted_before = self.counters.events_attempted;
+        let result = self.queue_record(wal_sequence, record);
+        self.flush();
+        result?;
+        Ok(PublishResult {
+            events: (self.counters.events_attempted - attempted_before) as usize,
+            sent: (self.counters.events_sent - sent_before) as usize,
+        })
+    }
+
+    pub(crate) fn queue_record(
+        &mut self,
+        wal_sequence: u64,
+        record: &Record,
+    ) -> Result<(), PublishError> {
+        self.counters.records_seen += 1;
         let mut publish_error = None;
         visit_public_events(record, |event_index, event| {
             if publish_error.is_none()
@@ -102,13 +118,13 @@ impl MarketDataPublisher {
                 publish_error = Some(error);
             }
         })?;
-        if let Some(error) = publish_error {
-            return Err(error);
-        }
-        Ok(PublishResult {
-            events: (self.counters.events_attempted - attempted_before) as usize,
-            sent: (self.counters.events_sent - sent_before) as usize,
-        })
+        publish_error.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn flush(&mut self) {
+        let (sent, dropped) = self.batch.flush(&self.socket, self.destination);
+        self.counters.events_sent += sent;
+        self.counters.events_dropped += dropped;
     }
 
     fn publish(
@@ -123,20 +139,17 @@ impl MarketDataPublisher {
             .checked_add(1)
             .ok_or(PublishError::SequenceExhausted)?;
         self.counters.events_attempted += 1;
-        let len = wire::encode_event(
-            &EventFrame {
-                stream_epoch: self.stream_epoch,
-                packet_sequence,
-                wal_sequence,
-                event_index,
-                event,
-            },
-            &mut self.buffer,
-        )
-        .expect("typed market event fits protocol maximum");
-        match self.socket.send_to(&self.buffer[..len], self.destination) {
-            Ok(_) => self.counters.events_sent += 1,
-            Err(_) => self.counters.events_dropped += 1,
+        let frame = EventFrame {
+            stream_epoch: self.stream_epoch,
+            packet_sequence,
+            wal_sequence,
+            event_index,
+            event,
+        };
+        if self.batch.queue(|buffer| {
+            wire::encode_event(&frame, buffer).expect("typed feed event fits protocol maximum")
+        }) {
+            self.flush();
         }
         Ok(())
     }

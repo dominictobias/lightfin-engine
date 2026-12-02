@@ -47,7 +47,9 @@ Command and reply bodies start with the venue ID and command sequence. A durable
 
 ### Packing
 
-Send one or more complete frames back-to-back in a command-plane datagram, up to 1,400 bytes including the length prefixes. A packet fits 21 place orders. Walk every reply in each datagram. Several durable acknowledgements may arrive packed together even when the sender issued commands individually. Lightfin skips a well-delimited invalid frame and stops at a broken frame boundary. Each live feed currently sends one event per datagram.
+Send one or more complete frames back-to-back in a command-plane datagram, up to 1,400 bytes including the length prefixes. A packet fits 21 place orders. Walk every reply in each datagram. Several durable acknowledgements may arrive packed together even when the sender issued commands individually. Lightfin skips a well-delimited invalid frame and stops at a broken frame boundary.
+
+Live public and private feeds use the same datagram size and packing. Walk every frame in a feed datagram in order. Each event frame carries its own packet sequence, including when several events share a datagram.
 
 ## Durability
 

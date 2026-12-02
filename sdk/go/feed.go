@@ -1,6 +1,7 @@
 package lightfin
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"sync"
@@ -24,6 +25,8 @@ type Feed struct {
 	private     bool
 	epoch, next uint64
 	started     bool
+	buffer      [MaxDatagram + 1]byte
+	pending     []byte
 }
 
 func ListenMarket(addr string) (*Feed, error)  { return listen(addr, false) }
@@ -63,15 +66,23 @@ func (f *Feed) read() (Event, []byte, *Gap, error) {
 	f.readMu.Lock()
 	defer f.readMu.Unlock()
 	for {
-		var buf [MaxDatagram + 1]byte
-		n, err := f.conn.Read(buf[:])
+		if len(f.pending) == 0 {
+			n, err := f.conn.Read(f.buffer[:])
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if n == 0 || n > MaxDatagram {
+				return nil, nil, nil, errFrame
+			}
+			f.pending = f.buffer[:n]
+		}
+		frame, rest, err := split(f.pending)
+		f.pending = rest
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if n > MaxDatagram {
-			return nil, nil, nil, errFrame
-		}
-		msg, err := Decode(buf[:n])
+		data := bytes.Clone(frame)
+		msg, err := Decode(data)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -96,6 +107,6 @@ func (f *Feed) read() (Event, []byte, *Gap, error) {
 		f.started = true
 		f.epoch = epoch
 		f.next = seq + 1
-		return ev, buf[:n], gap, nil
+		return ev, data, gap, nil
 	}
 }

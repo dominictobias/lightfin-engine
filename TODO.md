@@ -16,33 +16,19 @@ not adding a different concurrency model.
 Where it stands (3-node replicated cluster on c6id.2xlarge, `page-cache` sync,
 checkpoints every 2 s): ~780K committed commands/s at 1024–4096 in flight,
 p99.9 5.7 ms at 1024; 164 µs p50 at in-flight 1. Already done: `recvmmsg` /
-`sendmmsg` batching, packed datagrams (several messages per datagram, protocol
-v2), 32 MiB socket buffers, spin-then-sleep idling (`--spin-micros`; a large
+`sendmmsg` batching, packed command, acknowledgement, and feed datagrams,
+32 MiB socket buffers, spin-then-sleep idling (`--spin-micros`; a large
 value busy-polls), batched raft proposals, background WAL writeback, and a
 block-structured in-memory raft log. Measure before picking the next item; the
 transport and consensus threads log `max_pass_micros` every 5 s.
 
-- [ ] **Move feed publishing off the hot thread.** Feed serialization and
-      sends for the market and private feeds still run inline in
-      `flush_committed` on the matching thread (acks are packed and batched,
-      feeds are not packed). Hand committed records to a publisher thread over
-      an SPSC ring so the hot thread only does recv → match → journal, or at
-      least pack feed events into datagrams the way acks are.
-
-- [ ] **Pin the hot threads.** Run the matching, consensus, and WAL writer
-      threads on isolated cores (`isolcpus`, IRQ affinity, `SO_BUSY_POLL`), with
-      RSS and hugepages tuned at the OS level. The spin idling already exists;
-      this stops the scheduler and interrupts from stealing those cores.
-
-- [ ] **Kernel bypass (extreme end, only after the above).** `io_uring` with
-      multishot recv is the pragmatic Rust step; `AF_XDP`/DPDK if chasing
-      sub-microsecond.
+See [EC2 performance experiments](lightfin_engine/docs/performance-experiments.md)
+for feed packing, the CPU isolation profile, and rejected optimizations.
 
 ### Scaling past one core
 
-After the above, per-core `Engine::submit` rate is the hard cap. Scaling beyond
-one core means **sharding by market** across engine instances, not threading a
-single engine.
+The per-core `Engine::submit` rate bounds the single writer. Scaling beyond
+that rate means **sharding by market** across engine instances.
 
 ### Not doing
 
