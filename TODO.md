@@ -22,11 +22,6 @@ value busy-polls), batched raft proposals, background WAL writeback, and a
 block-structured in-memory raft log. Measure before picking the next item; the
 transport and consensus threads log `max_pass_micros` every 5 s.
 
-- [ ] **Move leader checkpoint serialization off the matching thread.** The
-      largest remaining pause is on the leader: each checkpoint spends about
-      4–5 ms serializing engine state (~1.5 MB) on the matching thread. Moving
-      that off the matching thread would be the next tail-latency fix.
-
 - [ ] **Move feed publishing off the hot thread.** Feed serialization and
       sends for the market and private feeds still run inline in
       `flush_committed` on the matching thread (acks are packed and batched,
