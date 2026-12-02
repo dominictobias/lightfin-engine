@@ -21,8 +21,7 @@ impl Balance {
 }
 
 /// Sum of every account's balance for one asset, plus how many accounts hold
-/// it. Audit/reconciliation reporting only - never read on any command
-/// path, so overflow saturates rather than erroring.
+/// it. Audit/reconciliation reporting only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetTotals {
     pub available: Amount,

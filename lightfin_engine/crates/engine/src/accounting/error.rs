@@ -41,6 +41,12 @@ pub enum CoreError {
     #[error("balance overflow for account {account} asset {asset}")]
     BalanceOverflow { account: AccountId, asset: AssetId },
 
+    #[error("external funding totals for asset {0} are out of range")]
+    FundingOverflow(AssetId),
+
+    #[error("total holdings for asset {0} overflow")]
+    AssetTotalsOverflow(AssetId),
+
     #[error("reserved balance underflow for account {account} asset {asset}")]
     ReservedBalanceUnderflow { account: AccountId, asset: AssetId },
 }

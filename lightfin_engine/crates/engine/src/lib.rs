@@ -54,7 +54,7 @@ pub mod record;
 pub mod state;
 
 use std::cmp::Reverse;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -168,14 +168,16 @@ enum WatermarkSource {
 }
 
 impl CommitWatermark {
+    fn sequence(&self) -> u64 {
+        match &self.0 {
+            WatermarkSource::Local(durable) => durable.sequence(),
+            WatermarkSource::Shared { committed, .. } => committed.load(Ordering::Acquire),
+        }
+    }
+
     /// True once every record up to and including `sequence` is committed.
     pub fn reached(&self, sequence: u64) -> bool {
-        match &self.0 {
-            WatermarkSource::Local(durable) => durable.reached(sequence),
-            WatermarkSource::Shared { committed, .. } => {
-                committed.load(Ordering::Acquire) >= sequence
-            }
-        }
+        self.sequence() >= sequence
     }
 
     /// True once records that are not yet committed can never commit.
@@ -184,6 +186,24 @@ impl CommitWatermark {
             WatermarkSource::Local(durable) => durable.failed(),
             WatermarkSource::Shared { failed, .. } => failed.load(Ordering::Relaxed) != 0,
         }
+    }
+}
+
+/// Read-only handle for replay off the matching thread. The watermark is
+/// bound to this engine's WAL directory and its local or quorum journal.
+#[derive(Debug, Clone)]
+pub struct CommittedLog {
+    dir: PathBuf,
+    watermark: CommitWatermark,
+}
+
+impl CommittedLog {
+    pub fn directory(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn commit_sequence(&self) -> u64 {
+        self.watermark.sequence()
     }
 }
 
@@ -827,6 +847,14 @@ impl Engine {
         self.journal.commit_watermark()
     }
 
+    /// Capture a handle to the committed WAL for cold-path feed replay.
+    pub fn committed_log(&self) -> CommittedLog {
+        CommittedLog {
+            dir: self.dir.clone(),
+            watermark: self.commit_watermark(),
+        }
+    }
+
     /// Highest locally fsynced sequence. An operational metric; visibility
     /// decisions belong to [`Self::commit_sequence`].
     pub fn durable_sequence(&self) -> u64 {
@@ -968,9 +996,17 @@ impl Engine {
     }
 
     fn plan_funding(&self, funding: Funding, deposit: bool) -> Result<Record, Rejection> {
-        if funding.amount == 0 {
-            return Err(Rejection::InvalidAmount);
-        }
+        self.state
+            .ledger
+            .funding_after(funding.account, funding.asset, funding.amount, deposit)
+            .map_err(|error| match error {
+                CoreError::InvalidAmount(_) => Rejection::InvalidAmount,
+                CoreError::InsufficientFunds { .. } => Rejection::InsufficientFunds,
+                CoreError::BalanceOverflow { .. } | CoreError::FundingOverflow(_) => {
+                    Rejection::BalanceOverflow
+                }
+                _ => unreachable!("funding cannot fail a reservation or audit check"),
+            })?;
         let record = FundingRecord {
             cmd_id: funding.cmd_id,
             account: funding.account,
@@ -978,21 +1014,8 @@ impl Engine {
             amount: funding.amount,
         };
         if deposit {
-            // Mirror the ledger's full check: the credited `available` and the
-            // untouched `reserved` must still sum within range, or applying
-            // the journalled record would fail and poison the engine.
-            let balance = self.state.ledger.balance(&funding.account, &funding.asset);
-            balance
-                .available
-                .checked_add(funding.amount)
-                .and_then(|available| available.checked_add(balance.reserved))
-                .ok_or(Rejection::BalanceOverflow)?;
             Ok(Record::Deposited(record))
         } else {
-            let balance = self.state.ledger.balance(&funding.account, &funding.asset);
-            if balance.available < funding.amount {
-                return Err(Rejection::InsufficientFunds);
-            }
             Ok(Record::Withdrawn(record))
         }
     }
@@ -1139,7 +1162,7 @@ impl Engine {
             .and_then(|left| left.checked_sub(retained))
             .expect("a plan cannot consume more than its reservation");
 
-        Ok(Record::Placed(PlacedRecord {
+        let placed = PlacedRecord {
             cmd_id: place.cmd_id,
             order_id: place.order_id,
             account: place.account,
@@ -1171,7 +1194,9 @@ impl Engine {
                 }
             },
             executed_at_millis: now_millis,
-        }))
+        };
+        self.state.preflight_settlement(&placed, meta)?;
+        Ok(Record::Placed(placed))
     }
 
     /// Establishes a durable checkpoint, writes a snapshot of engine state at

@@ -24,17 +24,52 @@ pub fn replay(dir: &Path) -> Result<Vec<WalEntry>, WalError> {
 /// used to resume from the sequence number embedded in the latest
 /// snapshot.
 pub fn replay_after(dir: &Path, after_seq: Option<u64>) -> Result<Vec<WalEntry>, WalError> {
+    replay_range(dir, after_seq, None)
+}
+
+/// Reads the complete range `(after, through]`. Stops at `through` without
+/// examining any bytes in the suffix, which may still be written or replaced.
+pub fn replay_through(dir: &Path, after: u64, through: u64) -> Result<Vec<WalEntry>, WalError> {
+    if after >= through {
+        return Ok(Vec::new());
+    }
+    let entries = replay_range(dir, Some(after), Some(through))?;
+    if entries.last().is_none_or(|entry| entry.index != through) {
+        return Err(WalError::Corrupt {
+            path: dir.to_path_buf(),
+            reason: format!("missing entries in replay range ({after}, {through}]"),
+        });
+    }
+    Ok(entries)
+}
+
+fn replay_range(
+    dir: &Path,
+    after_seq: Option<u64>,
+    through: Option<u64>,
+) -> Result<Vec<WalEntry>, WalError> {
     let mut out: Vec<WalEntry> = Vec::new();
     let mut previous_seq = after_seq;
-    for (_, path) in list_segments(dir)? {
-        let file = File::open(&path)?;
+    let segments = list_segments(dir)?;
+    let first = if let (Some(after), Some(_)) = (after_seq, through) {
+        segments
+            .partition_point(|(start, _)| *start <= after.saturating_add(1))
+            .saturating_sub(1)
+    } else {
+        0
+    };
+    for (start, path) in &segments[first..] {
+        if through.is_some_and(|through| *start > through) {
+            break;
+        }
+        let file = File::open(path)?;
         let mut reader = BufReader::new(file);
-        match read_segment_header(&mut reader).map_err(|error| entry_error(&path, error))? {
+        match read_segment_header(&mut reader).map_err(|error| entry_error(path, error))? {
             HeaderOutcome::Valid => {}
             HeaderOutcome::Empty | HeaderOutcome::Truncated => continue,
         }
         loop {
-            match read_entry(&mut reader).map_err(|error| entry_error(&path, error))? {
+            match read_entry(&mut reader).map_err(|error| entry_error(path, error))? {
                 ReadOutcome::Entry(entry) => {
                     if after_seq.is_some_and(|after| entry.index <= after) {
                         continue;
@@ -54,6 +89,9 @@ pub fn replay_after(dir: &Path, after_seq: Option<u64>) -> Result<Vec<WalEntry>,
                     }
                     previous_seq = Some(entry.index);
                     out.push(entry);
+                    if previous_seq == through {
+                        return Ok(out);
+                    }
                 }
                 ReadOutcome::Eof => break,
                 ReadOutcome::Truncated => {
@@ -268,7 +306,8 @@ pub fn claim_next_leader_term(dir: &Path) -> Result<u64, WalError> {
     Ok(next)
 }
 
-pub(crate) fn latest_snapshot_seq(dir: &Path) -> Result<Option<u64>, WalError> {
+/// Returns the newest published snapshot's index without reading its payload.
+pub fn latest_snapshot_seq(dir: &Path) -> Result<Option<u64>, WalError> {
     Ok(latest_snapshot(dir)?.map(|(seq, _)| seq))
 }
 

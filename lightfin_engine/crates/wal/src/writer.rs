@@ -180,9 +180,13 @@ pub struct DurableWatermark {
 }
 
 impl DurableWatermark {
+    pub fn sequence(&self) -> u64 {
+        self.durable_sequence.load(Ordering::Acquire)
+    }
+
     /// True once every entry up to and including `sequence` has been fsynced.
     pub fn reached(&self, sequence: u64) -> bool {
-        self.durable_sequence.load(Ordering::Acquire) >= sequence
+        self.sequence() >= sequence
     }
 
     /// True once the background writer has failed: entries that were not yet

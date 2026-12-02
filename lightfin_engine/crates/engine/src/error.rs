@@ -41,7 +41,7 @@ pub enum Rejection {
     InvalidOrderOptions,
     #[error("amount must be strictly positive")]
     InvalidAmount,
-    #[error("crediting the account would overflow its balance")]
+    #[error("the amount exceeds an account balance or asset funding limit")]
     BalanceOverflow,
 }
 

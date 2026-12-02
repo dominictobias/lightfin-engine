@@ -370,6 +370,67 @@ impl EngineState {
         Ok(())
     }
 
+    /// Proves the whole settlement fits before the engine journals it.
+    pub(crate) fn preflight_settlement(
+        &self,
+        placed: &PlacedRecord,
+        meta: MarketMeta,
+    ) -> Result<(), Rejection> {
+        if placed.fills.is_empty() {
+            return Ok(());
+        }
+
+        // Gross deposits bound any account's starting balance. If there is
+        // room above that bound for the entire sweep, all intermediate
+        // credits fit. A saturated legacy counter also takes the slow path.
+        let quote_bound = quote_amount(Price::MAX, placed.quantity);
+        if self.ledger.funding_for(&meta.base_asset).gross_deposited
+            <= Amount::MAX - Amount::from(placed.quantity)
+            && self.ledger.funding_for(&meta.quote_asset).gross_deposited
+                <= Amount::MAX - quote_bound
+        {
+            return Ok(());
+        }
+
+        // Near the limit, track the affected totals in apply order. Repeated
+        // fills accumulate on the same account, and a self-trade can spend
+        // one asset before crediting that same account on the other leg.
+        let maker_side = match placed.side {
+            OrderSide::Buy => OrderSide::Sell,
+            OrderSide::Sell => OrderSide::Buy,
+        };
+        let mut totals = AHashMap::new();
+        let balance_total = |(account, asset)| {
+            self.ledger
+                .balance(&account, &asset)
+                .total()
+                .expect("ledger balance fits")
+        };
+        for fill in &placed.fills {
+            let quote = quote_amount(fill.price, fill.quantity);
+            for (account, side) in [
+                (fill.maker_account, maker_side),
+                (placed.account, placed.side),
+            ] {
+                let (capture, credit_asset, credit) =
+                    settlement_amounts(side, meta, fill.quantity, quote);
+                let captured = totals
+                    .entry((account, reservation_asset(side, meta)))
+                    .or_insert_with_key(|key| balance_total(*key));
+                *captured = captured
+                    .checked_sub(capture)
+                    .expect("the plan funds every fill");
+                let credited = totals
+                    .entry((account, credit_asset))
+                    .or_insert_with_key(|key| balance_total(*key));
+                *credited = credited
+                    .checked_add(credit)
+                    .ok_or(Rejection::BalanceOverflow)?;
+            }
+        }
+        Ok(())
+    }
+
     fn apply_placed(
         &mut self,
         books: &mut Books,
@@ -535,15 +596,24 @@ fn settle_side(
     base_quantity: Quantity,
     quote: Amount,
 ) -> Result<(), String> {
-    let (capture, credit_asset, credit) = match side {
+    let (capture, credit_asset, credit) = settlement_amounts(side, meta, base_quantity, quote);
+    ledger
+        .capture_and_credit(reservation_id, capture, credit_asset, credit)
+        .map_err(|error| error.to_string())
+}
+
+fn settlement_amounts(
+    side: OrderSide,
+    meta: MarketMeta,
+    base_quantity: Quantity,
+    quote: Amount,
+) -> (Amount, AssetId, Amount) {
+    match side {
         // A seller gives up base and receives quote.
         OrderSide::Sell => (Amount::from(base_quantity), meta.quote_asset, quote),
         // A buyer gives up quote and receives base.
         OrderSide::Buy => (quote, meta.base_asset, Amount::from(base_quantity)),
-    };
-    ledger
-        .capture_and_credit(reservation_id, capture, credit_asset, credit)
-        .map_err(|error| error.to_string())
+    }
 }
 
 /// A fill's quote value: `price * quantity / SCALE`.

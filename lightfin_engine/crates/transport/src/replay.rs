@@ -1,6 +1,4 @@
-use std::path::Path;
-
-use engine::record;
+use engine::{CommittedLog, record};
 use lightfin_protocol::{AccountEvent, MarketEvent};
 use thiserror::Error;
 
@@ -71,28 +69,26 @@ pub enum ReplayError {
     },
 }
 
-/// Re-derives public events from retained durable records.
+/// Re-derives public events through the commit watermark captured at entry.
 ///
 /// This is a cold recovery primitive, so reading the WAL into allocated
 /// buffers is intentional. The caller supplies the reliable unicast/TCP
 /// delivery mechanism and may stop collecting whenever its venue catches
 /// the live multicast stream.
 pub fn replay_public_events(
-    dir: &Path,
+    log: &CommittedLog,
     after: Option<RecoveryCursor>,
     mut visitor: impl FnMut(RecoveryEvent),
 ) -> Result<ReplayResult, ReplayError> {
-    let replay_after = replay_start(after);
-    let entries = wal::replay_after(dir, replay_after)?;
-    validate_cursor(dir, after, &entries)?;
+    let entries = committed_entries(log, after)?;
 
     let mut result = ReplayResult {
         records_read: entries.len(),
         events_visited: 0,
     };
     for entry in entries {
-        if entry.kind != wal::EntryKind::Normal {
-            continue; // Consensus-only entries derive no public events.
+        if entry.kind != wal::EntryKind::Normal || entry.payload.is_empty() {
+            continue; // Consensus-only entries and term barriers have no effects.
         }
         let wal_sequence = entry.index;
         let record = record::decode(wal_sequence, &entry.payload)?;
@@ -110,26 +106,25 @@ pub fn replay_public_events(
     Ok(result)
 }
 
-/// Re-derives private account effects from retained durable records.
+/// Re-derives private account effects through the captured commit watermark.
 ///
 /// The caller supplies reliable delivery and applies all events sharing a
 /// WAL sequence atomically. A bootstrap snapshot at sequence `N` resumes with
 /// `RecoveryCursor::after_record(N)`.
 pub fn replay_private_events(
-    dir: &Path,
+    log: &CommittedLog,
     after: Option<RecoveryCursor>,
     mut visitor: impl FnMut(PrivateRecoveryEvent),
 ) -> Result<ReplayResult, ReplayError> {
-    let entries = wal::replay_after(dir, replay_start(after))?;
-    validate_cursor(dir, after, &entries)?;
+    let entries = committed_entries(log, after)?;
 
     let mut result = ReplayResult {
         records_read: entries.len(),
         events_visited: 0,
     };
     for entry in entries {
-        if entry.kind != wal::EntryKind::Normal {
-            continue; // Consensus-only entries derive no private events.
+        if entry.kind != wal::EntryKind::Normal || entry.payload.is_empty() {
+            continue; // Consensus-only entries and term barriers have no effects.
         }
         let wal_sequence = entry.index;
         let record = record::decode(wal_sequence, &entry.payload)?;
@@ -148,16 +143,6 @@ pub fn replay_private_events(
     Ok(result)
 }
 
-fn replay_start(after: Option<RecoveryCursor>) -> Option<u64> {
-    after.and_then(|cursor| {
-        if cursor.event_index == u32::MAX {
-            Some(cursor.wal_sequence)
-        } else {
-            cursor.wal_sequence.checked_sub(1)
-        }
-    })
-}
-
 fn is_after(cursor: RecoveryCursor, wal_sequence: u64, event_index: u32) -> bool {
     wal_sequence > cursor.wal_sequence
         || (wal_sequence == cursor.wal_sequence
@@ -165,33 +150,43 @@ fn is_after(cursor: RecoveryCursor, wal_sequence: u64, event_index: u32) -> bool
             && event_index > cursor.event_index)
 }
 
-fn validate_cursor(
-    dir: &Path,
+fn committed_entries(
+    log: &CommittedLog,
     after: Option<RecoveryCursor>,
-    entries: &[wal::WalEntry],
-) -> Result<(), ReplayError> {
+) -> Result<Vec<wal::WalEntry>, ReplayError> {
+    let through = log.commit_sequence();
+    let dir = log.directory();
+    let mut snapshot = wal::latest_snapshot_seq(dir)?.unwrap_or(0);
+    loop {
+        let start = replay_start(after, snapshot)?;
+        match wal::replay_through(dir, start, through) {
+            Ok(entries) => return Ok(entries),
+            Err(error) => {
+                // A checkpoint publishes its snapshot before pruning segments.
+                // Retry against that boundary without advancing the commit cap.
+                // Buffer the complete range before handing events to visitors.
+                let latest = wal::latest_snapshot_seq(dir)?.unwrap_or(0);
+                if latest <= snapshot {
+                    return Err(error.into());
+                }
+                snapshot = latest;
+            }
+        }
+    }
+}
+
+fn replay_start(after: Option<RecoveryCursor>, snapshot: u64) -> Result<u64, ReplayError> {
     let Some(cursor) = after else {
-        return Ok(());
+        return Ok(snapshot);
     };
-    if let Some(snapshot) = wal::load_latest_snapshot(dir)?
-        && (cursor.wal_sequence < snapshot.index
-            || (cursor.wal_sequence == snapshot.index && cursor.event_index != u32::MAX))
-    {
+    let partial = cursor.event_index != u32::MAX;
+    if cursor.wal_sequence < snapshot || (cursor.wal_sequence == snapshot && partial) {
         return Err(ReplayError::CursorUnavailable {
             requested: cursor.wal_sequence,
-            first_available: snapshot.index.saturating_add(1),
+            first_available: snapshot.saturating_add(1),
         });
     }
-    if let Some(first) = entries.first()
-        && cursor.event_index != u32::MAX
-        && first.index > cursor.wal_sequence
-    {
-        return Err(ReplayError::CursorUnavailable {
-            requested: cursor.wal_sequence,
-            first_available: first.index,
-        });
-    }
-    Ok(())
+    Ok(cursor.wal_sequence - u64::from(partial))
 }
 
 #[cfg(test)]
@@ -200,23 +195,23 @@ mod tests {
 
     #[test]
     fn a_snapshot_boundary_requires_a_completed_record_cursor() {
-        let dir = tempfile::tempdir().unwrap();
-        wal::write_snapshot(dir.path(), 5, 0, b"snapshot").unwrap();
-
         assert!(matches!(
-            validate_cursor(dir.path(), Some(RecoveryCursor::after_event(5, 0)), &[]),
+            replay_start(Some(RecoveryCursor::after_event(5, 0)), 5),
             Err(ReplayError::CursorUnavailable {
                 requested: 5,
                 first_available: 6
             })
         ));
         assert!(matches!(
-            validate_cursor(dir.path(), Some(RecoveryCursor::after_record(4)), &[]),
+            replay_start(Some(RecoveryCursor::after_record(4)), 5),
             Err(ReplayError::CursorUnavailable {
                 requested: 4,
                 first_available: 6
             })
         ));
-        validate_cursor(dir.path(), Some(RecoveryCursor::after_record(5)), &[]).unwrap();
+        assert_eq!(
+            replay_start(Some(RecoveryCursor::after_record(5)), 5).unwrap(),
+            5
+        );
     }
 }

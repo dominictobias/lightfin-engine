@@ -70,15 +70,28 @@ impl Ledger {
     /// Per-asset sum of every account's balance, for audit/reconciliation
     /// reporting (operator tooling only). O(accounts touching a non-default
     /// balance) - never called from a command path.
-    pub fn asset_totals(&self) -> AHashMap<AssetId, AssetTotals> {
+    pub fn asset_totals(&self) -> Result<AHashMap<AssetId, AssetTotals>, CoreError> {
         let mut totals: AHashMap<AssetId, AssetTotals> = AHashMap::new();
         for ((_, asset), balance) in &self.balances {
             let entry = totals.entry(*asset).or_default();
-            entry.available = entry.available.saturating_add(balance.available);
-            entry.reserved = entry.reserved.saturating_add(balance.reserved);
+            let overflow = CoreError::AssetTotalsOverflow(*asset);
+            entry.available = entry
+                .available
+                .checked_add(balance.available)
+                .ok_or(overflow)?;
+            entry.reserved = entry
+                .reserved
+                .checked_add(balance.reserved)
+                .ok_or(overflow)?;
             entry.accounts += 1;
         }
-        totals
+        for (&asset, total) in &totals {
+            total
+                .available
+                .checked_add(total.reserved)
+                .ok_or(CoreError::AssetTotalsOverflow(asset))?;
+        }
+        Ok(totals)
     }
 
     /// Cumulative external funding recorded for one asset. Zeroed for an
@@ -96,15 +109,15 @@ impl Ledger {
     /// funding history (an asset deposited then fully withdrawn keeps a
     /// funding record with zeroed holdings, and must still appear so
     /// reconciliation sees its withdrawals).
-    pub fn asset_summaries(&self) -> AHashMap<AssetId, AssetSummary> {
+    pub fn asset_summaries(&self) -> Result<AHashMap<AssetId, AssetSummary>, CoreError> {
         let mut summaries: AHashMap<AssetId, AssetSummary> = AHashMap::new();
-        for (asset, totals) in self.asset_totals() {
+        for (asset, totals) in self.asset_totals()? {
             summaries.entry(asset).or_default().totals = totals;
         }
         for (asset, funding) in &self.funding {
             summaries.entry(*asset).or_default().funding = *funding;
         }
-        summaries
+        Ok(summaries)
     }
 
     /// The venue-wide conservation check: for every asset, net external
@@ -113,7 +126,10 @@ impl Ledger {
     /// This is a local, exact assertion over one map, cheap enough that tests
     /// run it after every single operation.
     pub fn funding_invariant_holds(&self) -> bool {
-        self.asset_summaries().values().all(|summary| {
+        let Ok(summaries) = self.asset_summaries() else {
+            return false;
+        };
+        summaries.values().all(|summary| {
             let held = summary
                 .totals
                 .available
@@ -137,12 +153,7 @@ impl Ledger {
         asset: AssetId,
         amount: Amount,
     ) -> Result<Amount, CoreError> {
-        check_positive(amount)?;
-        let available_after = self.increase_available(account, asset, amount)?;
-        let funding = self.funding.entry(asset).or_default();
-        funding.gross_deposited = funding.gross_deposited.saturating_add(amount);
-        funding.deposit_count += 1;
-        Ok(available_after)
+        self.apply_funding(account, asset, amount, true)
     }
 
     /// Funds leaving the venue. Requires `available >= amount`.
@@ -152,22 +163,72 @@ impl Ledger {
         asset: AssetId,
         amount: Amount,
     ) -> Result<Amount, CoreError> {
-        check_positive(amount)?;
-        let balance = self.balances.entry((account, asset)).or_default();
-        if balance.available < amount {
-            return Err(CoreError::InsufficientFunds {
-                account,
-                asset,
-                available: balance.available,
-                amount,
-            });
-        }
-        balance.available -= amount;
-        let available_after = balance.available;
-        let funding = self.funding.entry(asset).or_default();
-        funding.gross_withdrawn = funding.gross_withdrawn.saturating_add(amount);
-        funding.withdraw_count += 1;
+        self.apply_funding(account, asset, amount, false)
+    }
+
+    fn apply_funding(
+        &mut self,
+        account: AccountId,
+        asset: AssetId,
+        amount: Amount,
+        deposit: bool,
+    ) -> Result<Amount, CoreError> {
+        let (available_after, funding) = self.funding_after(account, asset, amount, deposit)?;
+        self.balances.entry((account, asset)).or_default().available = available_after;
+        self.funding.insert(asset, funding);
         Ok(available_after)
+    }
+
+    /// Checks the account balance and the lifetime per-asset counters before
+    /// either is changed. The engine calls this before writing its record.
+    pub(crate) fn funding_after(
+        &self,
+        account: AccountId,
+        asset: AssetId,
+        amount: Amount,
+        deposit: bool,
+    ) -> Result<(Amount, FundingTotals), CoreError> {
+        check_positive(amount)?;
+        let balance = self.balance(&account, &asset);
+        let mut funding = self.funding_for(&asset);
+        let overflow = CoreError::FundingOverflow(asset);
+        let available = if deposit {
+            let balance_overflow = CoreError::BalanceOverflow { account, asset };
+            let available = balance
+                .available
+                .checked_add(amount)
+                .ok_or(balance_overflow)?;
+            available
+                .checked_add(balance.reserved)
+                .ok_or(balance_overflow)?;
+            funding.gross_deposited = funding
+                .gross_deposited
+                .checked_add(amount)
+                .ok_or(overflow)?;
+            funding.deposit_count = funding.deposit_count.checked_add(1).ok_or(overflow)?;
+            available
+        } else {
+            let available =
+                balance
+                    .available
+                    .checked_sub(amount)
+                    .ok_or(CoreError::InsufficientFunds {
+                        account,
+                        asset,
+                        available: balance.available,
+                        amount,
+                    })?;
+            funding.gross_withdrawn = funding
+                .gross_withdrawn
+                .checked_add(amount)
+                .ok_or(overflow)?;
+            funding.withdraw_count = funding.withdraw_count.checked_add(1).ok_or(overflow)?;
+            if funding.gross_withdrawn > funding.gross_deposited {
+                return Err(overflow);
+            }
+            available
+        };
+        Ok((available, funding))
     }
 
     /// Atomically moves `amount` from `available` to `reserved`, iff
@@ -348,25 +409,6 @@ impl Ledger {
                 .remaining = remaining;
         }
         Ok(())
-    }
-
-    fn increase_available(
-        &mut self,
-        account: AccountId,
-        asset: AssetId,
-        amount: Amount,
-    ) -> Result<Amount, CoreError> {
-        let balance = self.balances.entry((account, asset)).or_default();
-        let available = balance
-            .available
-            .checked_add(amount)
-            .ok_or(CoreError::BalanceOverflow { account, asset })?;
-        balance
-            .reserved
-            .checked_add(available)
-            .ok_or(CoreError::BalanceOverflow { account, asset })?;
-        balance.available = available;
-        Ok(available)
     }
 
     fn move_reserved_to_available(
@@ -578,7 +620,7 @@ mod tests {
         ledger.withdraw(ALICE, USD, 400).unwrap();
         assert!(ledger.funding_invariant_holds());
 
-        let summary = ledger.asset_summaries();
+        let summary = ledger.asset_summaries().unwrap();
         let usd = summary.get(&USD).copied().unwrap();
         assert_eq!(usd.funding.gross_deposited, 1_250);
         assert_eq!(usd.funding.gross_withdrawn, 400);
@@ -591,7 +633,7 @@ mod tests {
         let mut ledger = Ledger::new();
         ledger.deposit(ALICE, USD, 100).unwrap();
         ledger.withdraw(ALICE, USD, 100).unwrap();
-        let summaries = ledger.asset_summaries();
+        let summaries = ledger.asset_summaries().unwrap();
         let usd = summaries.get(&USD).copied().unwrap();
         assert_eq!(usd.totals.available, 0);
         assert_eq!(usd.funding.gross_deposited, 100);

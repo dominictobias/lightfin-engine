@@ -7,16 +7,6 @@ Learner rejoin remains unsupported. See [replication.md](lightfin_engine/docs/re
 
 ## Correctness and recovery
 
-- **Enforce the commit boundary on feed replay.** The replay helpers read the
-  local WAL to its end, which can include an uncommitted Raft suffix. Replay
-  through a captured commit watermark and handle concurrent compaction. Test
-  both feeds with a locally persisted suffix that gets overwritten after
-  failover.
-- **Preflight settlement and funding arithmetic.** A fill can overflow a
-  maker or taker credit during apply, and per-asset funding totals currently
-  saturate. Enforce exact, checked bounds and journal a rejection for a
-  multi-fill order or deposit that exceeds them. Verify balances and holds
-  stay intact across restart.
 - **Ship a snapshot-to-live recovery reference for venue integrations.** Take
   a snapshot at a committed sequence, replay in bounded batches, and rejoin
   the live feed by cursor. Exercise UDP loss, epoch changes and expired

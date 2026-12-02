@@ -214,6 +214,143 @@ fn uncommitted_replica_state_is_never_acknowledged_or_published() {
     ));
 }
 
+#[tokio::test]
+async fn replay_ignores_a_persisted_trade_overwritten_after_failover() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = engine_config(dir.path());
+    let wal = Arc::new(
+        wal::Wal::open(wal::WalConfig {
+            dir: config.dir.clone(),
+            segment_max_bytes: config.wal.segment_max_bytes,
+            flush_interval: config.wal.flush_interval,
+            max_batch: config.wal.max_batch,
+            queue_capacity: config.wal.queue_capacity,
+            sync: config.wal.sync,
+        })
+        .unwrap(),
+    );
+    wal.set_term(1);
+    let committed = Arc::new(AtomicU64::new(0));
+    let (proposal_tx, proposal_rx) = std::sync::mpsc::sync_channel(8);
+    let log = ReplicatedLog::new(
+        wal.clone(),
+        1,
+        proposal_tx,
+        8,
+        committed.clone(),
+        Arc::default(),
+    );
+    let mut engine = Engine::open_replicated(config, log, 0, true).unwrap();
+
+    let cmd_id = engine::CommandId::from_u64;
+    let maker = AccountId(11);
+    let taker = AccountId(22);
+    let quantity = engine::SCALE;
+    let price = 100 * engine::SCALE;
+    for (sequence, account, asset, amount) in [(1, maker, 1, quantity), (2, taker, 2, price)] {
+        engine
+            .submit(
+                engine::Command::Deposit(engine::Funding {
+                    cmd_id: cmd_id(sequence),
+                    account,
+                    asset: AssetId(asset),
+                    amount: amount.into(),
+                }),
+                0,
+            )
+            .unwrap();
+    }
+    let place = |sequence, account, side| {
+        engine::Command::Place(engine::PlaceOrder {
+            cmd_id: cmd_id(sequence),
+            order_id: engine::OrderId::from_u64(sequence),
+            account,
+            market_id: engine::MarketId(1),
+            side,
+            order_type: engine::OrderType::Limit,
+            time_in_force: engine::TimeInForce::GoodTilCancelled,
+            price,
+            quantity,
+            post_only: false,
+            self_trade_prevention: false,
+        })
+    };
+    let resting = engine
+        .submit(place(3, maker, engine::Side::Sell), 0)
+        .unwrap();
+    for proposal in proposal_rx.try_iter() {
+        assert_eq!(
+            wal.append_durable(proposal.payload).await.unwrap(),
+            proposal.sequence
+        );
+    }
+    committed.store(resting.sequence, Ordering::Release);
+
+    let trade = engine
+        .submit(place(4, taker, engine::Side::Buy), 0)
+        .unwrap();
+    let proposal = proposal_rx.try_recv().unwrap();
+    assert_eq!(
+        wal.append_durable(proposal.payload).await.unwrap(),
+        trade.sequence
+    );
+    assert_eq!(wal.durable_sequence(), trade.sequence);
+    assert!(matches!(
+        trade.outcome,
+        engine::Outcome::Placed {
+            disposition: engine::Disposition::Filled,
+            ..
+        }
+    ));
+
+    let log = engine.committed_log();
+    let mut public = Vec::new();
+    let mut private = Vec::new();
+    assert_eq!(
+        replay_public_events(&log, None, |event| public.push(event))
+            .unwrap()
+            .records_read,
+        resting.sequence as usize
+    );
+    assert_eq!(
+        replay_private_events(&log, None, |event| private.push(event))
+            .unwrap()
+            .records_read,
+        resting.sequence as usize
+    );
+    assert_eq!(public.len(), 1);
+    assert!(matches!(public[0].event, MarketEvent::OrderRested { .. }));
+    assert_eq!(private.len(), 3); // Two deposits and the maker's reservation.
+    assert!(
+        private
+            .iter()
+            .all(|event| event.wal_sequence <= resting.sequence)
+    );
+
+    // A new leader replaces the old trade at the same index with its
+    // term barrier. Replay skips this empty, committed Raft entry.
+    wal.truncate_from(trade.sequence).await.unwrap();
+    wal.set_term(2);
+    assert_eq!(
+        wal.append_durable(Vec::new()).await.unwrap(),
+        trade.sequence
+    );
+    committed.store(trade.sequence, Ordering::Release);
+    let cursor = Some(RecoveryCursor::after_record(resting.sequence));
+    assert_eq!(
+        replay_public_events(&log, cursor, |_| panic!("unexpected market event"))
+            .unwrap()
+            .records_read,
+        1
+    );
+    assert_eq!(
+        replay_private_events(&log, cursor, |_| panic!("unexpected private effect"))
+            .unwrap()
+            .records_read,
+        1
+    );
+}
+
 #[test]
 fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
     let dir = tempfile::tempdir().unwrap();
@@ -540,8 +677,8 @@ fn zero_venue_and_sequence_are_refused_without_touching_state() {
     assert_eq!(server.engine().state().open_order_count(), 0);
 }
 
-#[test]
-fn public_events_are_sequenced_and_sent_only_for_durable_market_changes() {
+#[tokio::test]
+async fn public_events_are_sequenced_and_sent_only_for_durable_market_changes() {
     let dir = tempfile::tempdir().unwrap();
     let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
     receiver.set_nonblocking(true).unwrap();
@@ -625,7 +762,8 @@ fn public_events_are_sequenced_and_sent_only_for_durable_market_changes() {
     );
 
     let mut replayed = Vec::new();
-    let replay = replay_public_events(dir.path(), None, |event| replayed.push(event)).unwrap();
+    let log = server.engine().committed_log();
+    let replay = replay_public_events(&log, None, |event| replayed.push(event)).unwrap();
     assert_eq!(replay.events_visited, 2);
     assert_eq!(replayed[0].wal_sequence, placed_wal);
     assert_eq!(replayed[0].event_index, 0);
@@ -633,7 +771,7 @@ fn public_events_are_sequenced_and_sent_only_for_durable_market_changes() {
 
     let mut after_place = Vec::new();
     replay_public_events(
-        dir.path(),
+        &log,
         Some(RecoveryCursor {
             wal_sequence: placed_wal,
             event_index: 0,
@@ -643,6 +781,26 @@ fn public_events_are_sequenced_and_sent_only_for_durable_market_changes() {
     .unwrap();
     assert_eq!(after_place.len(), 1);
     assert_eq!(after_place[0].wal_sequence, cancelled_wal);
+
+    let boundary = server.checkpoint().await.unwrap();
+    assert_eq!(boundary, cancelled_wal);
+    let expired_cursor = Some(RecoveryCursor::after_event(boundary, 0));
+    assert!(matches!(
+        replay_public_events(&log, expired_cursor, |_| panic!("replayed an expired cursor")),
+        Err(lightfin_transport::ReplayError::CursorUnavailable { first_available, .. })
+            if first_available == boundary + 1
+    ));
+    let placed = exchange(&mut server, &venue, resting_sell(4, 11));
+    assert!(
+        matches!(placed.message, Response::Committed { wal_sequence, .. } if wal_sequence == boundary + 1)
+    );
+    for cursor in [None, Some(RecoveryCursor::after_record(boundary))] {
+        let result = replay_public_events(&log, cursor, |event| {
+            assert_eq!(event.wal_sequence, boundary + 1);
+        })
+        .unwrap();
+        assert_eq!(result.events_visited, 1);
+    }
 }
 
 #[test]
@@ -907,7 +1065,8 @@ fn private_events_are_durable_replayable_and_support_balance_bootstrap() {
     }
 
     let mut replayed = Vec::new();
-    let result = replay_private_events(dir.path(), None, |event| replayed.push(event)).unwrap();
+    let log = server.engine().committed_log();
+    let result = replay_private_events(&log, None, |event| replayed.push(event)).unwrap();
     assert_eq!(result.events_visited, live.len());
     for (live, replayed) in live.iter().zip(&replayed) {
         assert_eq!(replayed.wal_sequence, live.wal_sequence);
@@ -918,7 +1077,7 @@ fn private_events_are_durable_replayable_and_support_balance_bootstrap() {
 
     let mut after_maker = Vec::new();
     replay_private_events(
-        dir.path(),
+        &log,
         Some(RecoveryCursor::after_event(trade_wal, 1)),
         |event| after_maker.push(event),
     )
@@ -928,7 +1087,7 @@ fn private_events_are_durable_replayable_and_support_balance_bootstrap() {
 
     let mut after_snapshot = Vec::new();
     replay_private_events(
-        dir.path(),
+        &log,
         Some(RecoveryCursor::after_record(snapshot.wal_sequence)),
         |event| after_snapshot.push(event),
     )

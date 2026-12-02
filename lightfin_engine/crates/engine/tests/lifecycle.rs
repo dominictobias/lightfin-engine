@@ -812,6 +812,98 @@ async fn a_deposit_overflowing_the_total_balance_is_rejected_without_poisoning()
 }
 
 #[tokio::test]
+async fn lifetime_funding_overflow_is_rejected_across_accounts_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = open(dir.path());
+    let initial = [
+        deposit(cmd(0, 1), SELLER, BTC, Amount::MAX),
+        withdraw(cmd(0, 2), SELLER, BTC, Amount::MAX),
+    ];
+    for command in initial {
+        assert!(matches!(
+            engine.submit_committed(command).await.unwrap(),
+            Outcome::Funded { .. }
+        ));
+    }
+    let rejected = deposit(cmd(0, 3), BUYER, BTC, 1_u128);
+    assert_eq!(
+        engine.submit_committed(rejected).await.unwrap(),
+        Outcome::Rejected(Rejection::BalanceOverflow)
+    );
+    assert!(!engine.is_poisoned());
+    assert!(engine.state().ledger.funding_invariant_holds());
+    drop(engine);
+
+    let mut recovered = open(dir.path());
+    let funding = recovered.state().ledger.funding_for(&BTC);
+    assert_eq!(funding.gross_deposited, Amount::MAX);
+    assert_eq!(funding.gross_withdrawn, Amount::MAX);
+    assert_eq!(funding.deposit_count, 1);
+    assert_eq!(funding.withdraw_count, 1);
+    assert_eq!(recovered.balance(BUYER, BTC).available, 0);
+    assert!(recovered.state().ledger.funding_invariant_holds());
+    assert_eq!(
+        recovered.submit_committed(rejected).await.unwrap(),
+        Outcome::Rejected(Rejection::BalanceOverflow)
+    );
+}
+
+#[tokio::test]
+async fn a_multi_fill_with_an_overflowing_self_trade_rejects_the_entire_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = open(dir.path());
+    let ask = price(100);
+    let initial = [
+        deposit(cmd(0, 1), SELLER, BTC, qty(1)),
+        deposit(cmd(0, 2), BUYER, BTC, qty(2)),
+        deposit(cmd(0, 3), BUYER, USD, Amount::MAX),
+        limit(cmd(1, 1), order(1, 1), SELLER, Side::Sell, ask, qty(1)),
+        limit(cmd(1, 2), order(1, 2), BUYER, Side::Sell, ask, qty(2)),
+    ];
+    for command in initial {
+        assert!(!matches!(
+            engine.submit_committed(command).await.unwrap(),
+            Outcome::Rejected(_)
+        ));
+    }
+
+    let sweep = limit(cmd(1, 3), order(1, 3), BUYER, Side::Buy, ask, qty(3));
+    let rejected = Outcome::Rejected(Rejection::BalanceOverflow);
+    assert_eq!(engine.submit_committed(sweep).await.unwrap(), rejected);
+    assert!(!engine.is_poisoned());
+    drop(engine);
+
+    let mut recovered = open(dir.path());
+    assert_eq!(recovered.submit_committed(sweep).await.unwrap(), rejected);
+    assert_eq!(recovered.open_order(order(1, 1)).unwrap().quantity, qty(1));
+    assert_eq!(recovered.open_order(order(1, 2)).unwrap().quantity, qty(2));
+    assert!(recovered.open_order(order(1, 3)).is_none());
+    assert_eq!(recovered.state().ledger.open_reservation_count(), 2);
+    assert_eq!(recovered.balance(BUYER, USD).available, Amount::MAX);
+    assert_eq!(recovered.balance(BUYER, USD).reserved, 0);
+    assert_eq!(recovered.balance(BUYER, BTC).reserved, amt(2));
+    assert_eq!(recovered.balance(SELLER, BTC).reserved, amt(1));
+    assert_eq!(recovered.balance(SELLER, USD).available, 0);
+    assert!(recovered.state().ledger.funding_invariant_holds());
+
+    // Both fills fit once the first fill frees enough room for the self-trade.
+    let smaller_sweep = limit(cmd(1, 4), order(1, 4), BUYER, Side::Buy, ask, qty(2));
+    assert!(matches!(
+        recovered.submit_committed(smaller_sweep).await.unwrap(),
+        Outcome::Placed {
+            disposition: Disposition::Filled,
+            ..
+        }
+    ));
+    assert_eq!(
+        recovered.balance(BUYER, USD).available,
+        Amount::MAX - u128::from(ask)
+    );
+    assert_eq!(recovered.open_order(order(1, 2)).unwrap().quantity, qty(1));
+    assert!(recovered.state().ledger.funding_invariant_holds());
+}
+
+#[tokio::test]
 async fn self_trade_prevention_halts_the_walk_and_returns_the_whole_hold() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = open(dir.path());

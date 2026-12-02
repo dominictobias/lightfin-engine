@@ -85,6 +85,12 @@ or reservation data. Resume public replay with
 `RecoveryCursor::after_record(sequence)`. The embedding venue chooses the
 reliable snapshot and replay transport, such as HTTP or gRPC.
 
+Get an `Engine::committed_log()` handle from the engine and pass it to either
+replay helper. The handle can be cloned for a recovery worker. Each scan
+captures the current commit watermark and reads through that index. In a Raft
+cluster the watermark is the quorum commit index. If replay returns
+`CursorUnavailable`, take a new snapshot and resume from its completed record.
+
 ## Private account state plane
 
 The private feed is the durable source for a venue-owned balance and execution

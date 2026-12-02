@@ -116,6 +116,16 @@ Each side's capture and credit are one atomic ledger operation
 overflow, say - rejects the capture too. Value can never be captured with
 nowhere to land.
 
+The planner checks credit headroom for the entire sweep before journaling.
+Near the arithmetic limit it checks each affected account's running balance
+in settlement order, including repeat makers and self-trades. Funding
+commands also check that lifetime deposits, withdrawals and their counts fit
+the per-asset totals. Exceeding a limit produces a durable `BalanceOverflow`
+rejection with no balance or order changes.
+
+Recovery also checks funding arithmetic. If an older WAL contains a funding
+record that already exceeded those limits, recovery stops at that record.
+
 A maker never needs a release: it reserved at its own price and every fill
 executes at exactly that price. Only takers can improve, so only takers
 release. The release is computed once:
