@@ -76,16 +76,13 @@ transport and consensus threads log `max_pass_micros` every 5 s.
 
 See [EC2 performance experiments](lightfin_engine/docs/performance-experiments.md)
 for feed packing, the CPU isolation profile, and rejected optimizations.
+See [single-writer sweep measurements](lightfin_engine/README.md#single-writer-sweep-latency)
+for the implemented maker traversal, event fan-out, and WAL payload limits.
 
 - **Benchmark realistic books at the production durability setting.** Extend
   loadgen's one-maker/one-taker loop with deep books, mixed cancels and fills,
   and many active markets. Measure committed p99.9, feed drops and checkpoint
   stalls with both feeds enabled and `--sync-level data`.
-- **Bound the work and record size of a single command.** Put a limit on
-  maker traversal and event fan-out as well as quantity. Verify FOK remains
-  all-or-nothing and that commands exceeding the work or WAL size budget
-  receive a durable outcome. Measure how a deep sweep affects unrelated
-  markets on the same writer.
 
 ### Scaling past one core
 

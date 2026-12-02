@@ -161,6 +161,31 @@ not. Consensus persistence and batching must be measured and optimized
 before making a replicated throughput claim; matching itself is not the
 binding constraint.
 
+### Single-writer sweep latency
+
+The `intermarket` benchmark runs an IOC probe on an empty second market
+sharing the same writer as a 4,096-order book at one price. It times a probe
+alone or a sweep immediately followed by the probe, through the return from
+`Engine::submit`. It replenishes consumed makers outside the timer. The WAL
+uses `data` sync and flushes in the background.
+
+| Probe workload | Before limits (`731862c`) | With limits |
+| --- | ---: | ---: |
+| Probe alone | 0.73 µs | 1.04 µs |
+| After a successful 256-maker FOK | 31.19 µs | 30.23 µs |
+| After a FOK requesting 4,097 makers from the 4,096-order book | 8.51 µs | 1.56 µs |
+
+The macOS arm64 run used 20 samples per case. The oversized order previously
+walked the entire book before returning `NotFillable`. It now returns
+`OrderWorkLimit` after inspecting 256 makers. The successful sweep still
+occupies roughly 30 µs on the shared writer. The protocol defines both the
+maker and WAL payload budgets. [Order work limits](docs/protocol.md#order-work-limits)
+
+```sh
+cargo bench -p lightfin-engine --bench order_hot_path -- \
+  intermarket --warm-up-time 1 --measurement-time 3 --sample-size 20
+```
+
 ## Configuration
 
 Venue topology lives in a TOML file. Copy the example and edit it:

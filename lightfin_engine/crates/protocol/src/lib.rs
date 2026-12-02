@@ -140,6 +140,7 @@ pub enum RejectionCode {
     InvalidOrderOptions = 15,
     InvalidAmount = 16,
     BalanceOverflow = 17,
+    OrderWorkLimit = 18,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,6 +457,7 @@ byte_enum!(RejectionCode, {
     15 => RejectionCode::InvalidOrderOptions,
     16 => RejectionCode::InvalidAmount,
     17 => RejectionCode::BalanceOverflow,
+    18 => RejectionCode::OrderWorkLimit,
 });
 byte_enum!(ProtocolErrorCode, {
     1 => ProtocolErrorCode::Malformed,

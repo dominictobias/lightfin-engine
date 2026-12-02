@@ -28,6 +28,7 @@ const (
 	RejectionCode_InvalidOrderOptions RejectionCode = RejectionCode(uint8(15))
 	RejectionCode_InvalidAmount       RejectionCode = RejectionCode(uint8(16))
 	RejectionCode_BalanceOverflow     RejectionCode = RejectionCode(uint8(17))
+	RejectionCode_OrderWorkLimit      RejectionCode = RejectionCode(uint8(18))
 	RejectionCode_NULL_VALUE          RejectionCode = RejectionCode(uint8(255))
 )
 
@@ -69,6 +70,8 @@ func LookupRejectionCode(value uint8) (RejectionCode, error) {
 		return RejectionCode_InvalidAmount, nil
 	case uint8(17):
 		return RejectionCode_BalanceOverflow, nil
+	case uint8(18):
+		return RejectionCode_OrderWorkLimit, nil
 	case uint8(255):
 		return RejectionCode_NULL_VALUE, nil
 	}
@@ -112,6 +115,8 @@ func (value RejectionCode) String() string {
 		return "InvalidAmount"
 	case RejectionCode_BalanceOverflow:
 		return "BalanceOverflow"
+	case RejectionCode_OrderWorkLimit:
+		return "OrderWorkLimit"
 	case RejectionCode_NULL_VALUE:
 		return "NULL_VALUE"
 	}

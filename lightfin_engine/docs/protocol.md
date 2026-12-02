@@ -45,6 +45,17 @@ The four-byte length prefix is Lightfin UDP framing. Pass offset 4 to an SBE mes
 
 Command and reply bodies start with the venue ID and command sequence. A durable reply uses one of four templates, `CommittedPlaced`, `CommittedCancelled`, `CommittedFunded`, or `CommittedRejected`. Each includes the original WAL sequence. A `ProtocolError` is a separate session-level reply. In particular, `OutcomeExpired` means a prior result has aged out of the engine's deduplication window and requires reconciliation. A `NotLeader` redirect carries address family 0 (unknown), 4 or 6, a port and sixteen address bytes. IPv4 uses the first four bytes.
 
+### Order work limits
+
+One `Place` may inspect up to 256 crossing makers, including a maker that
+triggers self-trade prevention. This caps a placement at 257 public events
+and 514 private events. If the walk needs another maker or the encoded WAL
+payload exceeds 8 KiB, the entire placement receives `CommittedRejected`
+with reason `OrderWorkLimit` (18). The rejection consumes the command
+sequence, and retries within the deduplication window return its original WAL
+position. The same rule applies to GTC, IOC and fill-or-kill orders. These
+budgets apply alongside the market's `max_order_quantity`.
+
 ### Packing
 
 Send one or more complete frames back-to-back in a command-plane datagram, up to 1,400 bytes including the length prefixes. A packet fits 21 place orders. Walk every reply in each datagram. Several durable acknowledgements may arrive packed together even when the sender issued commands individually. Lightfin skips a well-delimited invalid frame and stops at a broken frame boundary.

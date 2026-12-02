@@ -133,6 +133,7 @@ pub enum MatchError {
     OrderCapacity,
     PriceLevelCapacity,
     FillBufferTooSmall { required: usize },
+    MakerVisitLimit,
     WouldTakeLiquidity,
     NotFillable,
 }
@@ -322,7 +323,7 @@ impl OrderBook {
     /// Computes the result and checks every book-side rejection without
     /// mutating the book.
     pub fn preview(&self, incoming: IncomingOrder) -> Result<ExecutionReport, MatchError> {
-        let (plan, will_rest) = self.preflight(incoming, usize::MAX)?;
+        let (plan, will_rest) = self.preflight(incoming, usize::MAX, usize::MAX)?;
         Ok(Self::report(incoming.quantity, plan, will_rest))
     }
 
@@ -333,7 +334,16 @@ impl OrderBook {
         incoming: IncomingOrder,
         fills: &mut [Fill],
     ) -> Result<ExecutionReport, MatchError> {
-        let (plan, will_rest) = self.preflight(incoming, fills.len())?;
+        self.preview_fills_with_limit(incoming, fills, usize::MAX)
+    }
+
+    pub(crate) fn preview_fills_with_limit(
+        &self,
+        incoming: IncomingOrder,
+        fills: &mut [Fill],
+        maker_visit_limit: usize,
+    ) -> Result<ExecutionReport, MatchError> {
+        let (plan, will_rest) = self.preflight(incoming, fills.len(), maker_visit_limit)?;
         let mut remaining = incoming.quantity;
         let mut fill_count = 0;
         'levels: for &level_index in self.opposite_levels(incoming.side) {
@@ -373,7 +383,7 @@ impl OrderBook {
         fills: &mut [Fill],
     ) -> Result<ExecutionReport, MatchError> {
         self.check_acceptance(incoming)?;
-        let (plan, will_rest) = self.preflight_plan(incoming, fills.len())?;
+        let (plan, will_rest) = self.preflight_plan(incoming, fills.len(), usize::MAX)?;
 
         let mut remaining = incoming.quantity;
         let mut fill_count = 0;
@@ -580,9 +590,10 @@ impl OrderBook {
         &self,
         incoming: IncomingOrder,
         fill_capacity: usize,
+        maker_visit_limit: usize,
     ) -> Result<(MatchPlan, bool), MatchError> {
         self.check_acceptance(incoming)?;
-        self.preflight_plan(incoming, fill_capacity)
+        self.preflight_plan(incoming, fill_capacity, maker_visit_limit)
     }
 
     /// Post-acceptance preflight: computes the match plan and validates
@@ -591,8 +602,9 @@ impl OrderBook {
         &self,
         incoming: IncomingOrder,
         fill_capacity: usize,
+        maker_visit_limit: usize,
     ) -> Result<(MatchPlan, bool), MatchError> {
-        let plan = self.plan(incoming);
+        let plan = self.plan(incoming, maker_visit_limit)?;
         if incoming.time_in_force == TimeInForce::FillOrKill
             && plan.filled_quantity != incoming.quantity
         {
@@ -645,15 +657,19 @@ impl OrderBook {
         }
     }
 
-    fn plan(&self, incoming: IncomingOrder) -> MatchPlan {
+    fn plan(
+        &self,
+        incoming: IncomingOrder,
+        maker_visit_limit: usize,
+    ) -> Result<MatchPlan, MatchError> {
         if incoming.post_only {
-            return MatchPlan {
+            return Ok(MatchPlan {
                 filled_quantity: 0,
                 fill_count: 0,
                 makers_removed: 0,
                 levels_removed: 0,
                 self_trade_halted: false,
-            };
+            });
         }
         let levels = self.opposite_levels(incoming.side);
         let mut remaining = incoming.quantity;
@@ -676,6 +692,11 @@ impl OrderBook {
             let would_absorb_level = u128::from(remaining) >= level.total_quantity;
             let mut node_index = level.head;
             while node_index != NONE && remaining != 0 {
+                // Every prior visit produced a fill. Self-trade prevention
+                // can spend the final visit and then end the walk.
+                if fill_count == maker_visit_limit {
+                    return Err(MatchError::MakerVisitLimit);
+                }
                 let node = &self.orders[node_index as usize];
                 if incoming.self_trade_prevention && node.account == incoming.account {
                     self_trade_halted = true;
@@ -697,13 +718,13 @@ impl OrderBook {
                 break;
             }
         }
-        MatchPlan {
+        Ok(MatchPlan {
             filled_quantity: incoming.quantity - remaining,
             fill_count,
             makers_removed,
             levels_removed,
             self_trade_halted,
-        }
+        })
     }
 
     fn best_crossing_level(&self, incoming: IncomingOrder) -> Option<u32> {
@@ -1302,6 +1323,29 @@ mod tests {
         // The resting maker is completely untouched.
         assert_eq!(book.order(id(1)).unwrap().remaining_quantity, 3);
         assert!(book.order(id(2)).is_none());
+    }
+
+    #[test]
+    fn a_maker_that_triggers_self_trade_prevention_still_counts_as_a_visit() {
+        let mut book = book(4, 4);
+        execute(&mut book, limit_owned(1, 9, OrderSide::Sell, 100, 1));
+        execute(&mut book, limit_owned(2, 1, OrderSide::Sell, 100, 1));
+        let taker = limit_stp(3, 1, OrderSide::Buy, 100, 2);
+        let mut fills = [Fill {
+            maker_order_id: id(0),
+            taker_order_id: id(0),
+            price: 0,
+            quantity: 0,
+        }];
+
+        assert_eq!(
+            book.preview_fills_with_limit(taker, &mut fills, 1),
+            Err(MatchError::MakerVisitLimit)
+        );
+        let report = book.preview_fills_with_limit(taker, &mut fills, 2).unwrap();
+        assert_eq!(report.fill_count, 1);
+        assert_eq!(report.status, ExecutionStatus::PartiallyFilledCancelled);
+        assert!(report.self_trade_prevented);
     }
 
     #[test]

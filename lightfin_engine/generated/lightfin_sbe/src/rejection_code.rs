@@ -18,6 +18,7 @@ pub enum RejectionCode {
     InvalidOrderOptions = 0xf_u8,
     InvalidAmount = 0x10_u8,
     BalanceOverflow = 0x11_u8,
+    OrderWorkLimit = 0x12_u8,
     #[default]
     NullVal = 0xff_u8,
 }
@@ -42,6 +43,7 @@ impl From<u8> for RejectionCode {
             0xf_u8 => Self::InvalidOrderOptions,
             0x10_u8 => Self::InvalidAmount,
             0x11_u8 => Self::BalanceOverflow,
+            0x12_u8 => Self::OrderWorkLimit,
             _ => Self::NullVal,
         }
     }
@@ -67,6 +69,7 @@ impl From<RejectionCode> for u8 {
             RejectionCode::InvalidOrderOptions => 0xf_u8,
             RejectionCode::InvalidAmount => 0x10_u8,
             RejectionCode::BalanceOverflow => 0x11_u8,
+            RejectionCode::OrderWorkLimit => 0x12_u8,
             RejectionCode::NullVal => 0xff_u8,
         }
     }
@@ -94,6 +97,7 @@ impl core::str::FromStr for RejectionCode {
             "InvalidOrderOptions" => Ok(Self::InvalidOrderOptions),
             "InvalidAmount" => Ok(Self::InvalidAmount),
             "BalanceOverflow" => Ok(Self::BalanceOverflow),
+            "OrderWorkLimit" => Ok(Self::OrderWorkLimit),
             _ => Ok(Self::NullVal),
         }
     }
@@ -119,6 +123,7 @@ impl core::fmt::Display for RejectionCode {
             Self::InvalidOrderOptions => write!(f, "InvalidOrderOptions"),
             Self::InvalidAmount => write!(f, "InvalidAmount"),
             Self::BalanceOverflow => write!(f, "BalanceOverflow"),
+            Self::OrderWorkLimit => write!(f, "OrderWorkLimit"),
             Self::NullVal => write!(f, "NullVal"),
         }
     }

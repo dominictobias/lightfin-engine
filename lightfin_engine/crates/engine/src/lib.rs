@@ -83,6 +83,13 @@ use state::{Books, MarketMeta, quote_amount, reservation_amount, reservation_ass
 /// meaning of durable state changes in a way old logs must not be read under.
 const STATE_SCHEMA: &str = "lightfin.single-instance.state.v4";
 
+/// Maximum crossing makers a placement may inspect, including a maker that
+/// halts matching through self-trade prevention.
+pub const MAX_MAKER_VISITS_PER_ORDER: usize = 256;
+
+/// Maximum encoded WAL payload of a newly planned placement.
+pub const MAX_PLACED_RECORD_BYTES: usize = 8 * 1024;
+
 /// A venue order-entry request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -417,9 +424,8 @@ pub struct Engine {
     journal: Journal,
     fingerprint: [u8; 32],
     dir: PathBuf,
-    /// Reusable fill-planning arena. It grows to the workload's high-water
-    /// mark and is never freed, so steady-state planning does not allocate.
-    fills: Vec<Fill>,
+    /// Reusable fill-planning scratch space sized to the maker visit limit.
+    fills: Box<[Fill]>,
     /// Set when a durable append failed after in-memory state advanced. The
     /// engine refuses further work rather than serving state the log does not
     /// back.
@@ -641,7 +647,16 @@ impl Engine {
             journal,
             fingerprint,
             dir: config.dir,
-            fills: Vec::new(),
+            fills: vec![
+                Fill {
+                    maker_order_id: OrderId::default(),
+                    taker_order_id: OrderId::default(),
+                    price: 0,
+                    quantity: 0,
+                };
+                MAX_MAKER_VISITS_PER_ORDER
+            ]
+            .into_boxed_slice(),
             poisoned: None,
         };
 
@@ -951,7 +966,21 @@ impl Engine {
 
     /// Journals a record, then applies it through the shared apply path.
     fn append_and_apply(&mut self, record: Record) -> Result<Commit, EngineError> {
-        let bytes: Arc<[u8]> = record::encode(&record)?.into();
+        let bytes = record::encode(&record)?;
+        // Postcard uses variable-width fields, so a plan within the maker
+        // limit can still exceed the payload budget.
+        let (record, bytes) = match record {
+            Record::Placed(placed) if bytes.len() > MAX_PLACED_RECORD_BYTES => {
+                let rejected = Record::Rejected {
+                    cmd_id: placed.cmd_id,
+                    rejection: Rejection::OrderWorkLimit,
+                };
+                let bytes = record::encode(&rejected)?;
+                (rejected, bytes)
+            }
+            _ => (record, bytes),
+        };
+        let bytes: Arc<[u8]> = bytes.into();
         let (sequence, progress) = match &mut self.journal {
             Journal::Local(wal) => {
                 let (sequence, durable) = wal.append(bytes)?;
@@ -1100,25 +1129,9 @@ impl Engine {
             .get(place.market_id)
             .ok_or(Rejection::UnknownMarket(place.market_id))?;
 
-        // Plan into the reusable arena, growing it only when this workload
-        // reaches a new high-water mark.
-        let report = loop {
-            match book.preview_fills(incoming, &mut self.fills) {
-                Ok(report) => break report,
-                Err(MatchError::FillBufferTooSmall { required }) => {
-                    self.fills.resize(
-                        required.max(self.fills.len() * 2).max(16),
-                        Fill {
-                            maker_order_id: OrderId::from_u64(0),
-                            taker_order_id: OrderId::from_u64(0),
-                            price: 0,
-                            quantity: 0,
-                        },
-                    );
-                }
-                Err(error) => return Err(map_match_error(error)),
-            }
-        };
+        let report = book
+            .preview_fills_with_limit(incoming, &mut self.fills, MAX_MAKER_VISITS_PER_ORDER)
+            .map_err(map_match_error)?;
 
         let mut fills = Vec::with_capacity(report.fill_count);
         let mut captured: Amount = 0;
@@ -1295,8 +1308,9 @@ fn map_match_error(error: MatchError) -> Rejection {
         MatchError::PriceLevelCapacity => Rejection::PriceLevelCapacity,
         MatchError::WouldTakeLiquidity => Rejection::WouldTakeLiquidity,
         MatchError::NotFillable => Rejection::NotFillable,
+        MatchError::MakerVisitLimit => Rejection::OrderWorkLimit,
         MatchError::FillBufferTooSmall { .. } | MatchError::InvalidConfiguration => {
-            unreachable!("buffer growth and configuration are handled before planning")
+            unreachable!("the fill buffer covers the maker limit and the book is configured")
         }
     }
 }

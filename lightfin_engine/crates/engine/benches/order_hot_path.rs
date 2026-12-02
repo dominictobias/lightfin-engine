@@ -14,7 +14,7 @@
 //! slow, the second term dominates and this becomes a disk benchmark - which
 //! is itself the useful signal.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use engine::{
@@ -25,8 +25,10 @@ use engine::{
 const BTC: AssetId = AssetId(1);
 const USD: AssetId = AssetId(2);
 const MARKET: MarketId = MarketId(1);
+const PROBE_MARKET: MarketId = MarketId(2);
 const MAKER: AccountId = AccountId(1);
 const TAKER: AccountId = AccountId(2);
+const ORDER_QUANTITY: u64 = SCALE / 100;
 
 const VENUE: &str = r#"
 venue_id = "bench"
@@ -45,8 +47,23 @@ max_orders = 200000
 max_price_levels = 4096
 "#;
 
-fn engine(dir: &std::path::Path) -> Engine {
-    let mut config = EngineConfig::new(dir, VenueConfig::parse(VENUE).unwrap());
+const EXTRA_MARKET: &str = r#"
+[[market]]
+id = 2
+symbol = "ETH-USD"
+base_asset_id = 3
+base_asset = "ETH"
+quote_asset_id = 2
+quote_asset = "USD"
+tick_size = "0.01"
+lot_size = "0.0001"
+min_order_size = "0.0001"
+max_orders = 64
+max_price_levels = 16
+"#;
+
+fn engine(dir: &std::path::Path, venue: &str) -> Engine {
+    let mut config = EngineConfig::new(dir, VenueConfig::parse(venue).unwrap());
     config.command_window = 1 << 20;
     config.wal = WalTuning {
         segment_max_bytes: 256 * 1024 * 1024,
@@ -97,8 +114,8 @@ fn submit(engine: &mut Engine, command: Command) {
     }
 }
 
-fn place(venue: u32, sequence: u64, account: AccountId, side: Side, price: u64) -> Command {
-    Command::Place(PlaceOrder {
+fn place(venue: u32, sequence: u64, account: AccountId, side: Side, price: u64) -> PlaceOrder {
+    PlaceOrder {
         cmd_id: CommandId::new(VenueId(venue), sequence),
         order_id: OrderId::new(VenueId(venue), sequence),
         account,
@@ -107,10 +124,10 @@ fn place(venue: u32, sequence: u64, account: AccountId, side: Side, price: u64) 
         order_type: OrderType::Limit,
         time_in_force: TimeInForce::GoodTilCancelled,
         price,
-        quantity: SCALE / 100,
+        quantity: ORDER_QUANTITY,
         post_only: false,
         self_trade_prevention: false,
-    })
+    }
 }
 
 /// Resting a non-crossing limit: the add-to-book path.
@@ -119,14 +136,17 @@ fn rest(criterion: &mut Criterion) {
     group.throughput(Throughput::Elements(1));
     group.bench_function("place_resting_limit", |bencher| {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = engine(dir.path());
+        let mut engine = engine(dir.path(), VENUE);
         fund(&mut engine);
         let mut sequence = 0_u64;
         bencher.iter(|| {
             sequence += 1;
             // Spread across price levels so the level index is exercised.
             let price = (100 + sequence % 1000) * SCALE;
-            submit(&mut engine, place(1, sequence, MAKER, Side::Sell, price));
+            submit(
+                &mut engine,
+                Command::Place(place(1, sequence, MAKER, Side::Sell, price)),
+            );
         });
     });
     group.finish();
@@ -141,18 +161,85 @@ fn trade(criterion: &mut Criterion) {
     group.throughput(Throughput::Elements(2));
     group.bench_function("rest_then_fully_fill", |bencher| {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = engine(dir.path());
+        let mut engine = engine(dir.path(), VENUE);
         fund(&mut engine);
         let mut sequence = 0_u64;
         bencher.iter(|| {
             sequence += 1;
             let price = 100 * SCALE;
-            submit(&mut engine, place(1, sequence, MAKER, Side::Sell, price));
-            submit(&mut engine, place(2, sequence, TAKER, Side::Buy, price));
+            submit(
+                &mut engine,
+                Command::Place(place(1, sequence, MAKER, Side::Sell, price)),
+            );
+            submit(
+                &mut engine,
+                Command::Place(place(2, sequence, TAKER, Side::Buy, price)),
+            );
         });
     });
     group.finish();
 }
 
-criterion_group!(benches, rest, trade);
+/// Wait imposed on a second market's IOC when a sweep is immediately ahead
+/// of it on the shared writer. Refill the successful sweep outside the timer.
+fn sweep_then_probe(criterion: &mut Criterion) {
+    const DEPTH: u64 = 4096;
+    const PRICE: u64 = 100 * SCALE;
+
+    let mut group = criterion.benchmark_group("intermarket");
+    for (name, sweep_quantity, refill) in [
+        ("probe_only", 0, 0),
+        ("after_256_maker_fill", 256, 256),
+        ("after_oversized_fok", DEPTH + 1, 0),
+    ] {
+        group.bench_function(name, |bencher| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut engine = engine(dir.path(), &format!("{VENUE}{EXTRA_MARKET}"));
+            fund(&mut engine);
+            for sequence in 1..=DEPTH {
+                submit(
+                    &mut engine,
+                    Command::Place(place(1, sequence, MAKER, Side::Sell, PRICE)),
+                );
+            }
+
+            let mut maker_sequence = DEPTH;
+            let mut taker_sequence = 0;
+            bencher.iter_custom(|iterations| {
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..iterations {
+                    taker_sequence += 1;
+                    let sweep = Command::Place(PlaceOrder {
+                        time_in_force: TimeInForce::FillOrKill,
+                        quantity: sweep_quantity * ORDER_QUANTITY,
+                        ..place(2, taker_sequence, TAKER, Side::Buy, PRICE)
+                    });
+                    let probe = Command::Place(PlaceOrder {
+                        market_id: PROBE_MARKET,
+                        time_in_force: TimeInForce::ImmediateOrCancel,
+                        ..place(3, taker_sequence, TAKER, Side::Buy, PRICE)
+                    });
+                    let start = Instant::now();
+                    if sweep_quantity != 0 {
+                        submit(&mut engine, sweep);
+                    }
+                    submit(&mut engine, probe);
+                    elapsed += start.elapsed();
+
+                    for _ in 0..refill {
+                        maker_sequence += 1;
+                        submit(
+                            &mut engine,
+                            Command::Place(place(1, maker_sequence, MAKER, Side::Sell, PRICE)),
+                        );
+                    }
+                }
+                elapsed
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, rest, trade, sweep_then_probe);
 criterion_main!(benches);

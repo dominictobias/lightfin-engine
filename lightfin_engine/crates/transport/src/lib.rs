@@ -1062,5 +1062,6 @@ fn rejection_code(rejection: Rejection) -> wire::RejectionCode {
         Rejection::InvalidOrderOptions => wire::RejectionCode::InvalidOrderOptions,
         Rejection::InvalidAmount => wire::RejectionCode::InvalidAmount,
         Rejection::BalanceOverflow => wire::RejectionCode::BalanceOverflow,
+        Rejection::OrderWorkLimit => wire::RejectionCode::OrderWorkLimit,
     }
 }

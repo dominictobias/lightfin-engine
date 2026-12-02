@@ -57,8 +57,8 @@ func TestVenueVectors(t *testing.T) {
 		packed = append(packed, f...)
 	}
 	all, err := DecodeBatch(packed)
-	if err != nil || len(all) != 22 {
-		t.Fatalf("decoded %d templates: %v", len(all), err)
+	if err != nil || len(all) != 23 {
+		t.Fatalf("decoded %d frames: %v", len(all), err)
 	}
 }
 func TestInvalidField(t *testing.T) {

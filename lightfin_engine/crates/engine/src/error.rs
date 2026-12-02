@@ -43,6 +43,8 @@ pub enum Rejection {
     InvalidAmount,
     #[error("the amount exceeds an account balance or asset funding limit")]
     BalanceOverflow,
+    #[error("the order exceeds the maker visit or WAL record size limit")]
+    OrderWorkLimit,
 }
 
 /// Errors that are *not* durable outcomes: they mean the caller misused the

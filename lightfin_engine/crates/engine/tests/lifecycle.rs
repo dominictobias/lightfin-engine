@@ -5,8 +5,9 @@ mod common;
 
 use common::*;
 use engine::{
-    Amount, AssetId, Command, Disposition, EngineError, MarketId, MarketSnapshotOrder, Outcome,
-    ReadError, Rejection, Side, TimeInForce, VenueConfig,
+    AccountId, Amount, AssetId, Command, Disposition, Engine, EngineError,
+    MAX_MAKER_VISITS_PER_ORDER, MAX_PLACED_RECORD_BYTES, MarketId, MarketSnapshotOrder, Outcome,
+    ReadError, Record, Rejection, Side, TimeInForce, VenueConfig,
 };
 
 /// Deposits enough for a 2 BTC @ 100 trade on both sides.
@@ -117,6 +118,190 @@ async fn a_trade_settles_both_sides_atomically_and_conserves_value() {
     assert!(engine.state().ledger.funding_invariant_holds());
     assert!(engine.best_bid(MARKET).is_none());
     assert!(engine.best_ask(MARKET).is_none());
+}
+
+#[tokio::test]
+async fn exceeding_the_maker_limit_is_durable_and_leaves_the_whole_order_unfilled() {
+    let dir = tempfile::tempdir().unwrap();
+    let maker_limit = MAX_MAKER_VISITS_PER_ORDER as u64;
+    let mut config = config(dir.path());
+    config.venue.markets[0].max_orders = maker_limit as u32 + 1;
+    let mut engine = Engine::open(config.clone()).unwrap();
+    engine
+        .submit(deposit(cmd(0, 1), SELLER, BTC, amt(maker_limit + 1)), 0)
+        .unwrap();
+    engine
+        .submit(
+            deposit(cmd(0, 2), BUYER, USD, amt((maker_limit + 1) * 102)),
+            0,
+        )
+        .unwrap();
+    for sequence in 1..=maker_limit + 1 {
+        let price = price(if sequence <= maker_limit { 100 } else { 101 });
+        engine
+            .submit(
+                limit(
+                    cmd(1, sequence),
+                    order(1, sequence),
+                    SELLER,
+                    Side::Sell,
+                    price,
+                    qty(1),
+                ),
+                0,
+            )
+            .unwrap();
+    }
+
+    let seller_before = engine.balance(SELLER, BTC);
+    let buyer_before = engine.balance(BUYER, USD);
+    let sweep = |sequence, quantity, tif| {
+        with_tif(
+            limit(
+                cmd(2, sequence),
+                order(2, sequence),
+                BUYER,
+                Side::Buy,
+                price(101),
+                quantity,
+            ),
+            tif,
+        )
+    };
+    let mut rejection_sequence = 0;
+    for (index, tif) in [
+        TimeInForce::GoodTilCancelled,
+        TimeInForce::ImmediateOrCancel,
+        TimeInForce::FillOrKill,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let commit = engine
+            .submit(sweep(index as u64 + 1, qty(maker_limit + 1), tif), 0)
+            .unwrap();
+        rejection_sequence = commit.sequence;
+        assert_eq!(
+            commit.confirm().await.unwrap(),
+            Outcome::Rejected(Rejection::OrderWorkLimit)
+        );
+    }
+    drop(engine);
+
+    let mut engine = Engine::open(config).unwrap();
+    let mut retry = engine
+        .submit(sweep(3, qty(maker_limit + 1), TimeInForce::FillOrKill), 1)
+        .unwrap();
+    assert_eq!(retry.sequence, rejection_sequence);
+    assert!(retry.take_record().is_none());
+    assert_eq!(
+        retry.confirm().await.unwrap(),
+        Outcome::Rejected(Rejection::OrderWorkLimit)
+    );
+    assert_eq!(engine.balance(SELLER, BTC), seller_before);
+    assert_eq!(engine.balance(BUYER, USD), buyer_before);
+    assert_eq!(
+        engine.market_snapshot(MARKET).unwrap().asks.len() as u64,
+        maker_limit + 1
+    );
+
+    assert_eq!(
+        engine
+            .submit_committed(sweep(4, qty(maker_limit), TimeInForce::FillOrKill))
+            .await
+            .unwrap(),
+        Outcome::Placed {
+            order_id: order(2, 4),
+            filled_quantity: qty(maker_limit),
+            resting_quantity: 0,
+            disposition: Disposition::Filled
+        }
+    );
+    let book = engine.market_snapshot(MARKET).unwrap();
+    assert_eq!(book.asks.len(), 1);
+    assert_eq!(book.asks[0].order_id, order(1, maker_limit + 1));
+    assert!(engine.state().ledger.funding_invariant_holds());
+}
+
+#[tokio::test]
+async fn a_placement_within_the_maker_limit_can_exceed_the_encoded_wal_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.venue.markets[0].max_orders = MAX_MAKER_VISITS_PER_ORDER as u32;
+    let mut engine = Engine::open(config).unwrap();
+    let seller = AccountId(u64::MAX);
+    let maker_price = price(10_000_000_000);
+    let maker_quantity = qty(10_000_000);
+    let sweep_quantity = maker_quantity * MAX_MAKER_VISITS_PER_ORDER as u64;
+    let quote = Amount::from(maker_price / engine::SCALE) * Amount::from(sweep_quantity);
+    engine
+        .submit(deposit(cmd(0, 1), seller, BTC, sweep_quantity), 0)
+        .unwrap();
+    engine
+        .submit(deposit(cmd(0, 2), BUYER, USD, quote), 0)
+        .unwrap();
+    for sequence in 1..=MAX_MAKER_VISITS_PER_ORDER as u64 {
+        let maker = limit(
+            cmd(1, sequence),
+            order(u32::MAX, u64::MAX - sequence),
+            seller,
+            Side::Sell,
+            maker_price,
+            maker_quantity,
+        );
+        engine.submit(maker, 0).unwrap();
+    }
+
+    let sweep = |sequence, quantity| {
+        with_tif(
+            limit(
+                cmd(2, sequence),
+                order(2, sequence),
+                BUYER,
+                Side::Buy,
+                maker_price,
+                quantity,
+            ),
+            TimeInForce::FillOrKill,
+        )
+    };
+    let commit = engine.submit(sweep(1, sweep_quantity), 0).unwrap();
+    let sequence = commit.sequence;
+    let rejection = Rejection::OrderWorkLimit;
+    assert_eq!(
+        commit.confirm().await.unwrap(),
+        Outcome::Rejected(rejection)
+    );
+    let entries = wal::replay(dir.path()).unwrap();
+    let entry = entries.last().unwrap();
+    assert_eq!(entry.index, sequence);
+    assert!(entry.payload.len() <= MAX_PLACED_RECORD_BYTES);
+    assert_eq!(
+        engine::record::decode(sequence, &entry.payload).unwrap(),
+        Record::Rejected {
+            cmd_id: cmd(2, 1),
+            rejection
+        }
+    );
+    assert_eq!(
+        engine.market_snapshot(MARKET).unwrap().asks.len(),
+        MAX_MAKER_VISITS_PER_ORDER
+    );
+    assert_eq!(
+        engine.balance(seller, BTC).reserved,
+        Amount::from(sweep_quantity)
+    );
+    assert_eq!(engine.balance(BUYER, USD).available, quote);
+    assert_eq!(engine.balance(BUYER, USD).reserved, 0);
+
+    let smaller = engine.submit(sweep(2, maker_quantity), 0).unwrap();
+    assert!(matches!(
+        smaller.confirm().await.unwrap(),
+        Outcome::Placed {
+            disposition: Disposition::Filled,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
