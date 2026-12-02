@@ -7,6 +7,7 @@ repository.workspace = true
 description = " Wire protocol codec for the Lightfin order matching engine"
 
 [dependencies]
+lightfin_sbe = { path = "../../generated/lightfin_sbe" }
 
 [dev-dependencies]
 criterion = { workspace = true }

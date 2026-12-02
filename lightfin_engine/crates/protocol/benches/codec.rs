@@ -4,10 +4,7 @@ use lightfin_protocol::{
     encode_request,
 };
 
-// Benchmarks Lightfin's fixed binary codec. Its layout follows the same
-// low-latency principles as FIX SBE:
-// https://fixprotocol.io/fix-simple-binary-encoding/
-
+// Includes the UDP frame length, SBE header and fixed command block.
 fn place() -> Frame<Request> {
     Frame {
         venue_id: 7,

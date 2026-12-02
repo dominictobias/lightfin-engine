@@ -1,0 +1,10 @@
+[package]
+name = "lightfin_sbe"
+version = "0.1.0"
+authors = ["sbetool"]
+description = "Lightfin trusted venue commands, durable outcomes and feeds"
+edition = "2021"
+
+[lib]
+name = "lightfin_sbe"
+path = "src/lib.rs"

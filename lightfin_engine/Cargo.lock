@@ -761,6 +761,7 @@ name = "lightfin-protocol"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "lightfin_sbe",
 ]
 
 [[package]]
@@ -806,6 +807,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "lightfin_sbe"
+version = "0.1.0"
 
 [[package]]
 name = "linux-raw-sys"

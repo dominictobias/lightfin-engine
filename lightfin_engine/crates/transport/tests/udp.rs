@@ -258,7 +258,7 @@ fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
     let mut datagram = [0; MAX_PACKED_DATAGRAM_LEN];
     let mut len = encode_request(&deposit(1, 100), &mut datagram).unwrap();
     len += encode_request(&deposit(2, 200), &mut datagram[len..]).unwrap();
-    datagram[len..len + 4].copy_from_slice(b"LTFN");
+    datagram[len..len + 4].copy_from_slice(&64_u32.to_le_bytes());
     venue
         .send_to(&datagram[..len + 4], server.local_addr().unwrap())
         .unwrap();

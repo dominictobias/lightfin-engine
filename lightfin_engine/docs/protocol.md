@@ -28,44 +28,26 @@ entitlements, or user-facing identifiers.
 
 ## Framing
 
-Every integer is little-endian. The 24-byte common header is:
+The [Lightfin SBE schema](../schema/lightfin.xml) defines every command, acknowledgement, public market event and private account effect. It uses FIX Simple Binary Encoding with Lightfin application templates. A venue may generate its own bindings or use the [shared client](../../sdk/go/README.md). Upgrade the engine, command senders and feed consumers together.
 
-| Offset | Size | Field |
+All integers are little-endian. Each UDP frame contains these fields.
+
+| Offset | Bytes | Field |
 | ---: | ---: | --- |
-| 0 | 4 | ASCII magic `LTFN` |
-| 4 | 2 | Protocol version |
-| 6 | 2 | Message kind |
-| 8 | 2 | Payload length |
-| 10 | 2 | Flags; must be zero in version 2 |
-| 12 | 4 | Venue id |
-| 16 | 8 | Command sequence |
+| 0 | 4 | Total frame length including this prefix |
+| 4 | 2 | SBE fixed block length |
+| 6 | 2 | SBE template ID |
+| 8 | 2 | SBE schema ID (77) |
+| 10 | 2 | SBE schema version (1) |
+| 12 | block length | Generated message body |
 
-Unknown versions, kinds, flags, enum values, non-zero reserved fields, and
-incorrect lengths fail closed. Commands, responses, and public events remain
-below 128 bytes; the largest private event is below 192 bytes. Both are well
-below a normal Ethernet MTU.
+The four-byte length prefix is Lightfin UDP framing. Pass offset 4 to an SBE message-header accessor and offset 12 to a body accessor. All templates in this revision have fixed blocks. Validate the frame boundary, schema, version, template, exact block length, required enum values and reserved fields before acting on a frame. A place order uses 64 bytes including framing. Price and quantity are unsigned integers scaled by 1e8. Amounts and balances use the same scale and store the low and high 64-bit words of an unsigned 128-bit integer.
+
+Command and reply bodies start with the venue ID and command sequence. A durable reply uses one of four templates, `CommittedPlaced`, `CommittedCancelled`, `CommittedFunded`, or `CommittedRejected`. Each includes the original WAL sequence. A `ProtocolError` is a separate session-level reply. In particular, `OutcomeExpired` means a prior result has aged out of the engine's deduplication window and requires reconciliation. A `NotLeader` redirect carries address family 0 (unknown), 4 or 6, a port and sixteen address bytes. IPv4 uses the first four bytes.
 
 ### Packing
 
-The current protocol version is 2. A datagram carries one or more complete
-messages back to back, each self-delimiting through its header's payload
-length, up to 1400 bytes in total (`MAX_PACKED_DATAGRAM_LEN`, below a 1500-byte
-MTU after IP and UDP headers). Packing is optional for senders: a datagram
-holding exactly one message is valid. Lightfin packs the responses it sends
-to one destination in a flush, and processes the messages of a received
-datagram in order, as if each had arrived alone. Packing removes the
-per-message syscall, which is the dominant cost at high command rates.
-
-A datagram whose trailing bytes do not form a complete message (a short
-header, bad magic, or a payload length running past the end) ends there:
-the messages before it are processed and the remainder is counted as
-malformed. A message that is well framed but fails to decode is counted as
-malformed and processing continues with the next one.
-
-Order identifiers are `(venue_id, order_sequence)`. Keeping the venue id in
-the common header makes the common place-order frame exactly 64 bytes.
-Lightfin stamps the acceptance time at ingress rather than trusting a remote
-clock or spending eight bytes on it in every place command.
+Send one or more complete frames back-to-back in a command-plane datagram, up to 1,400 bytes including the length prefixes. A packet fits 21 place orders. Walk every reply in each datagram. Several durable acknowledgements may arrive packed together even when the sender issued commands individually. Lightfin skips a well-delimited invalid frame and stops at a broken frame boundary. Each live feed currently sends one event per datagram.
 
 ## Durability
 
@@ -79,7 +61,7 @@ business meaning.
 
 ## Public market-data exhaust
 
-Public events use the same fixed header followed by a stream epoch, packet
+Public events use the same SBE framing followed by a stream epoch, packet
 sequence, WAL sequence, and event index. The packet sequence is contiguous
 within one publisher epoch and makes multicast loss immediately visible. A
 new epoch means the publisher restarted; consumers obtain a new snapshot and

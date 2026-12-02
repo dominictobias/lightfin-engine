@@ -29,7 +29,7 @@ retries are handled by a bounded per-venue dedupe window at command ingress.
   allocation-free price/time-priority matching, accounting, durable records,
   recovery, and snapshots. Matching and accounting remain isolated internal
   modules behind the engine's single transition boundary.
-- `crates/protocol` - dependency-free, allocation-free fixed binary messages
+- `crates/protocol` - allocation-free FIX SBE messages
   for trusted venue gateways and public market-data consumers.
 - `crates/transport` - polling UDP order ingress, committed acknowledgements,
   committed balance reads, sequenced public and private event publication, and
@@ -95,9 +95,15 @@ cargo bench -p lightfin-consensus --bench raft_quorum
 
 On an Apple-silicon laptop, release build, real WAL on a temp directory:
 
-The protocol rows measure Lightfin's fixed 64-byte binary place-command
-codec, whose design follows [FIX Simple Binary Encoding](https://fixprotocol.io/fix-simple-binary-encoding/)
-principles without carrying the full FIX message vocabulary.
+The table below is the historical baseline from before the SBE migration.
+The SBE place frame also takes 64 bytes. On an Apple M4 Max the protocol
+benchmark measured about 2.27 ns to encode and 3.78 ns to decode after the
+migration. The release load generator averaged about 90,600 committed commands
+per second with SBE and 90,000 with the previous codec across three runs each.
+Both used three local nodes, page-cache sync, 1,024 commands in flight, packed
+UDP, enabled feed publishers, and 150,000 measured commands per run. These
+runs measured the engine wire path. See the [current venue schema and
+framing](docs/protocol.md) and [venue SDK](../sdk/go/README.md).
 
 | Path | Cost | Throughput |
 | --- | --- | --- |

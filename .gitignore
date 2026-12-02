@@ -1,2 +1,3 @@
 .DS_Store
 ./claude
+/venue_go_example/venue.outbox
