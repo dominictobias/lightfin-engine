@@ -8,7 +8,7 @@ Lightfin is a low-latency order matching and execution engine written in Rust. A
 
 - Limit and protected market orders with GTC, IOC, or FOK where applicable, plus post-only limit orders and cancel-newest self-trade prevention.
 - Standalone operation or a three-node Raft cluster with automatic leader failover. Acknowledgements and feed events wait for local commit in standalone mode and quorum commit in a cluster.
-- FIX Simple Binary Encoding (SBE) over UDP for trusted venue gateways, with sequenced public market-data and private account feeds. The Go SDK provides command batching, retries, leader discovery, and a transactional outbox.
+- FIX Simple Binary Encoding (SBE) over UDP for trusted venue gateways, with sequenced public market-data and private account feeds. The venue SDKs provides command batching, retries, leader discovery, and a transactional outbox.
 
 Lightfin currently handles balance reservations and settlement for spot trades. For planned derivatives support, Lightfin will sequence and match orders and publish replayable executions. The venue will implement pre-trade risk, positions, collateral, and settlement. [Derivatives roadmap](TODO.md#venue-managed-derivatives)
 
