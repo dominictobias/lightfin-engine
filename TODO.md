@@ -33,6 +33,11 @@ Learner rejoin remains unsupported. See [replication.md](lightfin_engine/docs/re
   assign new priority on price changes or size increases. Carry the result
   through the protocol, feeds and SDK.
 
+## Venue SDKs
+
+- **Add venue SDKs for more major programming languages.** Use the Go SDK as
+  a reference for protocol support, integration examples and tests.
+
 ## Venue-managed derivatives
 
 Lightfin owns order sequencing, matching, market controls and replayable
