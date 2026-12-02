@@ -1,0 +1,24 @@
+[Unit]
+Description=Lightfin Raft voter 3
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/var/lib/lightfin
+AssertPathIsMountPoint=/var/lib/lightfin
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=lightfin
+Group=lightfin
+EnvironmentFile=/etc/lightfin/cluster.env
+ExecStart=/usr/local/bin/lightfin --node-id 3 \
+    --config /etc/lightfin/venue.toml --data-dir /var/lib/lightfin --sync-level data \
+    --repl-bind ${LIGHTFIN_NODE_3_IP}:7001 --bind ${LIGHTFIN_NODE_3_IP}:9000 \
+    --peer 1=${LIGHTFIN_NODE_1_IP}:7001@${LIGHTFIN_NODE_1_IP}:9000 \
+    --peer 2=${LIGHTFIN_NODE_2_IP}:7001@${LIGHTFIN_NODE_2_IP}:9000
+Restart=always
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

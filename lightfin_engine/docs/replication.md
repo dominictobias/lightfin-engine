@@ -71,18 +71,10 @@ The cluster uses the following components and policies:
   `Wal::install_snapshot` installs consensus snapshots, and the checkpoint
   barrier prevents snapshots beyond the commit index. Snapshots record the
   last included index and term as well as membership.
-- **Supervision: systemd per host, not a scheduler.** Membership is static —
-  three voters whose ids are bound to their WAL on a named host's local NVMe —
-  so there is nothing for a scheduler to place or reschedule: a node cannot
-  move off the disk its state lives on. Each host runs one `Restart=always`
-  systemd unit with backoff; that covers crash restarts, static ports, and
-  host-pinned storage with far less operational surface than a scheduler that
-  runs its own consensus alongside this one. The supervisor never chooses the
-  leader — consensus does — and leader discovery is in-protocol (`NotLeader` +
-  health), so there is no Consul or service-registry dependency. Rolling
-  upgrades restart one node at a time, waiting for the next node's health and
-  `leader_ready` between steps. A fleet already standardized on Nomad/k8s can
-  run the same three units under it, but nothing here needs one.
+- **Supervision: systemd per host.** Each voter keeps its ID and WAL on its
+  assigned host's local NVMe. systemd restarts the local process with a rate
+  limit, and Raft elects the leader. Venues discover the leader through
+  `NotLeader` and health responses.
 
 ### Record lifecycle vocabulary
 
@@ -137,9 +129,11 @@ and WAL healthy
 and engine not poisoned
 ```
 
-Health/status additionally reports: node_id, cluster_id, role, term,
-leader_id, last_log_index, commit_index, applied_index, per-peer replication
-lag.
+The UDP health response reports engine and WAL health, `is_leader`, `term`,
+`leader_id`, and the applied, committed, and durable WAL watermarks.
+`ready` describes local engine health on both followers and leaders. The
+server sets `is_leader` when it starts serving after Raft's `leader_ready`
+gate. Use both fields to identify a healthy serving leader.
 
 ## Replication and storage
 
@@ -227,45 +221,104 @@ The automated consensus and transport suites cover:
 
 ## Deployment with systemd
 
-Three machines, independent local NVMe. Each host runs one Lightfin process
-under a `Restart=always` systemd unit — its whole job is to keep the process
-alive with backoff. It is told its own id and replication bind, and every
-peer as `--peer id=replication_addr@command_addr` — the command address is
-what a `NotLeader` redirect points a venue at. One node may carry
-`--force-leader` as a `bootstrap_campaign` hint so a fresh cluster elects
-promptly; it is not required and does not affect failover.
+Assign each host a permanent voter ID and private IPv4 address. Allow TCP
+7001 between voters and UDP 9000 between voters and from trusted gateways
+and health clients. Configure gateways with all three UDP addresses so
+they can follow `NotLeader` redirects and rediscover leadership on timeout.
 
-```
-# node 1 (analogous units on nodes 2 and 3, with matching --peer lists)
-lightfin --node-id 1 --repl-bind N1:7001 --bind N1:9000 \
-         --data-dir /var/lib/lightfin \
-         --peer 2=N2:7001@N2:9000 --peer 3=N3:7001@N3:9000 --force-leader
-```
+On each host, configure its local NVMe filesystem to mount at
+`/var/lib/lightfin`, for example in `/etc/fstab` by filesystem UUID. Keep each
+voter on its own existing filesystem across upgrades. The units require
+this path to be a mount point before starting. Use the same venue config on
+all three hosts and a matching copy of `/etc/lightfin/cluster.env` with the
+three real addresses substituted for these examples.
 
-```ini
-# /etc/systemd/system/lightfin.service
-[Service]
-ExecStart=/usr/local/bin/lightfin --node-id 1 --repl-bind N1:7001 --bind N1:9000 \
-  --data-dir /var/lib/lightfin \
-  --peer 2=N2:7001@N2:9000 --peer 3=N3:7001@N3:9000 --force-leader
-Restart=always
-RestartSec=1
-# Bound crash-loop restarts so a genuinely poisoned node fails loudly.
-StartLimitIntervalSec=60
-StartLimitBurst=5
-[Install]
-WantedBy=multi-user.target
+```sh
+LIGHTFIN_NODE_1_IP=192.0.2.11
+LIGHTFIN_NODE_2_IP=192.0.2.12
+LIGHTFIN_NODE_3_IP=192.0.2.13
 ```
 
-The unit never chooses the leader — consensus does. Discovery is in-protocol
-(`NotLeader` plus health), so there is no Consul or service-registry
-dependency: a gateway is configured with all three command addresses, sends
-to any, and is redirected to the current leader. A rolling upgrade restarts
-one node at a time, waiting for the next node's health and `leader_ready`
-between steps so quorum is never lost. `protoc` is a build prerequisite (the
-raft prost codec). A fleet already on Nomad/k8s can run these same three units
-under it, treating each as pinned to its host and volume — but nothing here
-requires a scheduler.
+Build `lightfin` with `cargo build --locked --release -p lightfin-server`
+from `lightfin_engine/` on a compatible Linux build host with `protoc`.
+On each voter, create the system account if needed and check the mount
+before assigning ownership. Stage the built binary, venue TOML, and
+`cluster.env` alongside the checkout for the following install commands.
+
+```sh
+getent passwd lightfin >/dev/null || sudo useradd --system --user-group --no-create-home lightfin
+mountpoint -q /var/lib/lightfin && sudo chown lightfin:lightfin /var/lib/lightfin
+```
+
+Continue after the mount and ownership check succeeds. Run from
+`lightfin_engine/` on the assigned host, setting `node` to its voter ID.
+Install exactly one of the three files as `lightfin.service`.
+
+```sh
+node=1
+sudo install -d -m 0755 /etc/lightfin
+sudo install -m 0644 ./cluster.env /etc/lightfin/cluster.env
+sudo install -m 0644 ./venue.toml /etc/lightfin/venue.toml
+sudo install -m 0755 ./lightfin /usr/local/bin/lightfin
+sudo install -m 0644 "deploy/systemd/lightfin-node${node}.service" /etc/systemd/system/lightfin.service
+sudo systemd-analyze verify /etc/systemd/system/lightfin.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now lightfin.service
+```
+
+Raft elects a leader once a quorum is online. Each unit uses `--sync-level data`
+and retries process exits after two seconds. A sixth start within 60 seconds
+is denied and systemd reports the failure. Use `systemctl status lightfin`
+and `journalctl -u lightfin -n 100` to diagnose it. After addressing the cause,
+run `sudo systemctl reset-failed lightfin` and `sudo systemctl start lightfin`.
+See [systemd unit start limits](https://www.freedesktop.org/software/systemd/man/252/systemd.unit.html#StartLimitIntervalSec=interval).
+
+### Check cluster health
+
+On a machine with UDP access to all three voters, build the read-only probe
+from the repository root. Load the same `cluster.env` used by the voters and
+query each endpoint individually.
+
+```sh
+(cd sdk/go && go build -o ../../lightfin-health ./cmd/lightfin-health)
+. ./cluster.env
+./lightfin-health "${LIGHTFIN_NODE_1_IP}:9000"
+./lightfin-health "${LIGHTFIN_NODE_2_IP}:9000"
+./lightfin-health "${LIGHTFIN_NODE_3_IP}:9000"
+```
+
+Wait for three responses with `ready=true`, `poisoned=false`, and agreement
+on the same term and nonzero `leader_id`. Exactly one host must report
+`is_leader=true` and its voter ID must match `leader_id`. Sample the serving
+leader's `committed_through` first, then check that all three voters report
+both `applied_through` and `committed_through` at or beyond that sample. This
+gives catch-up a fixed target while writes continue. Repeat the checks if the
+term or leader changes during the sample.
+
+### Rolling upgrade
+
+1. Confirm the current and new binaries can replicate together and read the
+   existing WAL and snapshots. Keep the current binary available and run the
+   cluster health check before the first restart.
+2. Upgrade one host at a time. Choose a follower among the remaining hosts
+   whenever possible. Restarting the serving leader triggers an election and
+   command processing pauses until the new leader commits its term barrier.
+   Stage `lightfin.new` on the selected host and replace the binary atomically.
+
+   ```sh
+   sudo install -m 0755 ./lightfin.new /usr/local/bin/lightfin.next &&
+     sudo mv -f /usr/local/bin/lightfin.next /usr/local/bin/lightfin &&
+   sudo systemctl restart lightfin.service
+   ```
+
+3. Check `systemctl is-active lightfin.service` on that host, then repeat the
+   cluster health check, including the fresh commit sample and the serving
+   leader check. Proceed to the next host only once the restarted voter has
+   rejoined and all three pass. Repeat until all three have been upgraded.
+4. If any check fails, stop the rollout with the other two voters running.
+   Inspect the restarted voter's journal and restore the previous binary on
+   that host if it can read the WAL and snapshots written by the new version.
+   Repeat the same health check before continuing.
 
 ## Tradeoffs
 

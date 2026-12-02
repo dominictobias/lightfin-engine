@@ -8,10 +8,9 @@
 //! throughput and send->commit latency — i.e. the quorum round trip that is the
 //! binding constraint once the matching path is off the critical path.
 //!
-//! Run it **on the leader host** against `127.0.0.1:<bind>`: the command
-//! ingress is then loopback, but the replication it triggers still crosses the
-//! real LAN to the two followers, so the committed-throughput number reflects
-//! real inter-host consensus. See `docs/ec2-cluster.md`.
+//! Run it on the leader host against the leader's command bind address.
+//! Command ingress stays on the host while replication crosses the LAN to
+//! the followers. See `docs/ec2-cluster.md`.
 //!
 //! The defaults match market 1 (BTC-USD) of `config/venue.example.toml`. If you
 //! deploy a different venue config, pass `--market-id/--base-asset/--quote-asset`
@@ -33,7 +32,7 @@ const SCALE: u64 = 100_000_000;
 #[command(name = "lightfin-loadgen", about)]
 struct Args {
     /// Node command-plane address to start against. `NotLeader` redirects are
-    /// followed, so any node works; prefer the leader (or localhost on it).
+    /// followed, so any node works. Prefer the leader's bound command address.
     #[arg(long, default_value = "127.0.0.1:9000")]
     target: SocketAddr,
 

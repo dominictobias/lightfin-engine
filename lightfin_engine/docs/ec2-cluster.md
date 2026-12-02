@@ -10,10 +10,9 @@ production hardening guide; for supervision and rolling upgrades see
 ## What you are measuring, and where to run the load
 
 The remaining bottleneck after the A0/A1 work is the **inter-node quorum round
-trip**. Run `lightfin-loadgen` **on the leader host**, pointed at
-`127.0.0.1:9000`. Command ingress is then loopback, but the replication it
-triggers still crosses the real network to the two followers, so the committed
-number reflects real consensus latency. You do not need a fourth machine.
+trip**. Run `lightfin-loadgen` **on the leader host** and target that host's
+private address on port 9000. Command ingress stays on the host and consensus
+traffic crosses the network to the followers. You do not need a fourth machine.
 
 ## 1. Instances
 
@@ -173,21 +172,20 @@ mkdir -p ~/cfg && cp venue.toml ~/cfg/
 
 ## 5. Start the cluster
 
-Use the private IPs. One node carries `--force-leader` so the fresh cluster
-elects promptly. `--flush-micros 200 --max-batch 4096` match the in-repo
+Use the private IPs. Raft elects a leader once a quorum is online.
+`--flush-micros 200 --max-batch 4096` match the in-repo
 benchmark's WAL tuning so the hosted numbers are comparable; start at
 `--sync-level page-cache` to isolate the network from fsync, then repeat at
 `data`.
 
 ```sh
-# node 1 (the designated bootstrap leader) — on N1
+# node 1 — on N1
 lightfin --node-id 1 --repl-bind <N1_IP>:7001 --bind <N1_IP>:9000 \
   --config ~/cfg/venue.toml --data-dir /var/lib/lightfin \
   --sync-level page-cache --flush-micros 200 --max-batch 4096 \
-  --peer 2=<N2_IP>:7001@<N2_IP>:9000 --peer 3=<N3_IP>:7001@<N3_IP>:9000 \
-  --force-leader
+  --peer 2=<N2_IP>:7001@<N2_IP>:9000 --peer 3=<N3_IP>:7001@<N3_IP>:9000
 
-# node 2 — on N2 (own ids/binds, matching peer list, NO --force-leader)
+# node 2 — on N2
 lightfin --node-id 2 --repl-bind <N2_IP>:7001 --bind <N2_IP>:9000 \
   --config ~/cfg/venue.toml --data-dir /var/lib/lightfin \
   --sync-level page-cache --flush-micros 200 --max-batch 4096 \
@@ -200,9 +198,11 @@ lightfin --node-id 3 --repl-bind <N3_IP>:7001 --bind <N3_IP>:9000 \
   --peer 1=<N1_IP>:7001@<N1_IP>:9000 --peer 2=<N2_IP>:7001@<N2_IP>:9000
 ```
 
-For a quick run just background them (`nohup … &`); for anything repeated, wrap
-each in the `Restart=always` systemd unit from `docs/replication.md`. Node 1's
-log printing `leadership established; serving command plane` means it leads.
+For a quick run, background the commands (`nohup … &`). For supervised runs,
+follow the [systemd install and health check](replication.md#deployment-with-systemd)
+and use a service drop-in to set the benchmark flags. The serving leader logs
+`leadership established; serving command plane` after its election. Use the
+[health probe](replication.md#check-cluster-health) to identify the current leader.
 
 ## 6. Drive the load (on the leader node)
 
@@ -212,8 +212,8 @@ alternating maker/taker limit workload and reports committed throughput +
 latency:
 
 ```sh
-# on N1 (the leader). --peers lets it re-find the leader after a failover.
-lightfin-loadgen --target 127.0.0.1:9000 \
+# On the current leader. --peers lets it re-find the leader after a failover.
+lightfin-loadgen --target <LEADER_IP>:9000 \
   --peers <N1_IP>:9000,<N2_IP>:9000,<N3_IP>:9000 \
   --commands 5000000 --warmup 100000 --in-flight 4096
 ```

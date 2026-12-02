@@ -15,13 +15,11 @@
 //!
 //! # Replicated mode
 //!
-//! With `--node-id`, `--repl-bind`, and one `--peer id=addr` per peer, the
-//! process joins a three-node consensus group (see `docs/replication.md`).
-//! The node started with `--force-leader` campaigns, serves the UDP planes,
-//! and acknowledges a command only once its record is durable on a quorum;
-//! the others replicate, fsync, and apply committed records into a warm
-//! engine. Manual failover is restarting a follower with `--force-leader`
-//! (its log-freshness still has to win the vote).
+//! With `--node-id`, `--repl-bind`, and one `--peer id=repl_addr@command_addr`
+//! per peer, the process joins a three-node group (see `docs/replication.md`).
+//! Raft elects the leader. It serves commands after committing its term
+//! barrier, while followers replicate and apply committed records into a
+//! warm engine.
 //!
 //! The loop is deliberately a single polling thread so the deployment owns its
 //! CPU, its idle strategy, and its checkpoint cadence. It is not a throughput
@@ -138,9 +136,7 @@ struct Args {
     #[arg(long = "peer", value_parser = parse_peer, requires = "node_id")]
     peers: Vec<PeerSpec>,
 
-    /// Campaign for leadership and serve the UDP command plane. Exactly one
-    /// node per cluster runs with this flag; failover is restarting another
-    /// node with it.
+    /// Campaign early to bootstrap a leaderless cluster.
     #[arg(long, requires = "node_id")]
     force_leader: bool,
 }
@@ -399,12 +395,9 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
     .context("starting consensus service")?;
     tracing::info!(node_id, %repl_bind, bootstrap_campaign = args.force_leader, "replication plane ready");
 
-    // The command plane binds once for the process's whole life. The engine
-    // inside it is swapped on every role change and only served while this
-    // node leads; a follower drains its socket and drops (active `NotLeader`
-    // redirection replaces the drop in a later step). We start as a follower
-    // rebuilt from the committed prefix and let the loop promote us if and
-    // when we win leadership.
+    // The command plane binds once. A follower answers health and redirects
+    // commands. We start with the committed prefix and open a leader engine
+    // after winning the election and committing the term barrier.
     let follower = open_follower_engine(
         service.shared(),
         &storage,
