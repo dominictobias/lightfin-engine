@@ -26,20 +26,58 @@ consensus runtime want real cores, not burstable credits):
 - Three of them, in **one Availability Zone**, placed in a **cluster placement
   group** for the lowest, most consistent inter-node RTT.
 
-```sh
-aws ec2 create-placement-group --group-name lightfin-pg --strategy cluster
+Sign in with your AWS console session. This stores temporary credentials and
+refreshes them until the session expires. When the browser asks, use an account
+user that can launch EC2 and choose **us-east-1**:
 
-# Repeat for n1/n2/n3 (same subnet, same placement group, same SG, same key):
-aws ec2 run-instances \
-  --image-id <AL2023_AMI> --instance-type c6id.2xlarge \
-  --key-name <your-key> --subnet-id <subnet-in-one-az> \
-  --security-group-ids <sg-id> \
-  --placement GroupName=lightfin-pg \
-  --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=lightfin-n1}]'
+```sh
+aws login --region us-east-1
+export AWS_DEFAULT_REGION=us-east-1
 ```
 
-Note each instance's **private IPv4** (e.g. `10.0.1.11 / .12 / .13`) — those go
-straight into the `--peer` flags.
+Then create the key, the security group, the placement group, and the three
+instances. The AMI and the subnet are resolved here rather than pasted in: the
+current Amazon Linux 2023 x86 AMI from the public SSM parameter, and the
+default VPC's subnet in the first Availability Zone. The key is written to
+`~/.ssh/lightfin.pem` (skip `create-key-pair` on a re-run if that file is
+already there).
+
+```sh
+AMI=$(aws ssm get-parameter \
+  --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 \
+  --query Parameter.Value --output text)
+
+SUBNET=$(aws ec2 describe-subnets \
+  --filters Name=default-for-az,Values=true \
+  --query 'sort_by(Subnets, &AvailabilityZone)[0].SubnetId' \
+  --output text)
+
+aws ec2 create-key-pair --key-name lightfin \
+  --query KeyMaterial --output text > ~/.ssh/lightfin.pem
+chmod 400 ~/.ssh/lightfin.pem
+
+SG=$(aws ec2 create-security-group \
+  --group-name lightfin \
+  --description "lightfin test cluster" \
+  --query GroupId --output text)
+
+aws ec2 create-placement-group --group-name lightfin-pg --strategy cluster
+
+for NAME in lightfin-n1 lightfin-n2 lightfin-n3; do
+  aws ec2 run-instances \
+    --image-id "$AMI" --instance-type c6id.2xlarge \
+    --key-name lightfin --subnet-id "$SUBNET" \
+    --security-group-ids "$SG" \
+    --associate-public-ip-address \
+    --placement GroupName=lightfin-pg \
+    --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$NAME}]" \
+    --query 'Instances[0].InstanceId' --output text
+done
+```
+
+For the Graviton option, use SSM parameter
+`al2023-ami-kernel-default-arm64` and `--instance-type c7gd.2xlarge`. Run
+section 2 next, before SSHing.
 
 ## 2. Networking
 
@@ -47,14 +85,37 @@ One security group, referencing **itself** so the three nodes can reach each
 other, plus SSH from your IP:
 
 ```sh
+export AWS_DEFAULT_REGION=us-east-1
+SG=$(aws ec2 describe-security-groups --group-names lightfin \
+  --query 'SecurityGroups[0].GroupId' --output text)
+MYIP=$(curl -fsS https://checkip.amazonaws.com)
+
 # TCP 7001 = Raft replication plane; UDP 9000 = command plane (NotLeader
 # redirects point peers here, so it must be reachable node-to-node).
-aws ec2 authorize-security-group-ingress --group-id <sg-id> \
-  --protocol tcp --port 7001 --source-group <sg-id>
-aws ec2 authorize-security-group-ingress --group-id <sg-id> \
-  --protocol udp --port 9000 --source-group <sg-id>
-aws ec2 authorize-security-group-ingress --group-id <sg-id> \
-  --protocol tcp --port 22 --cidr <your-ip>/32
+# Port 22 is limited to the public IP this command sees right now.
+aws ec2 authorize-security-group-ingress --group-id "$SG" \
+  --protocol tcp --port 7001 --source-group "$SG"
+aws ec2 authorize-security-group-ingress --group-id "$SG" \
+  --protocol udp --port 9000 --source-group "$SG"
+aws ec2 authorize-security-group-ingress --group-id "$SG" \
+  --protocol tcp --port 22 --cidr "${MYIP}/32"
+```
+
+Wait until the three instances are running, then print their addresses. Private
+IPv4s go straight into the `--peer` flags. SSH as `ec2-user` with
+`~/.ssh/lightfin.pem` and the public IPv4:
+
+```sh
+export AWS_DEFAULT_REGION=us-east-1
+IDS=$(aws ec2 describe-instances \
+  --filters Name=tag:Name,Values=lightfin-n1,lightfin-n2,lightfin-n3 \
+            Name=instance-state-name,Values=pending,running \
+  --query 'Reservations[].Instances[].InstanceId' --output text)
+aws ec2 wait instance-running --instance-ids $IDS
+
+aws ec2 describe-instances --instance-ids $IDS \
+  --query 'Reservations[].Instances[].{Name:Tags[?Key==`Name`]|[0].Value,Private:PrivateIpAddress,Public:PublicIpAddress}' \
+  --output table
 ```
 
 ## 3. OS tuning (do this on all three nodes)
@@ -192,8 +253,22 @@ Reading it:
 ## 8. Teardown
 
 ```sh
-aws ec2 terminate-instances --instance-ids <i-1> <i-2> <i-3>
+export AWS_DEFAULT_REGION=us-east-1
+IDS=$(aws ec2 describe-instances \
+  --filters Name=tag:Name,Values=lightfin-n1,lightfin-n2,lightfin-n3 \
+            Name=instance-state-name,Values=pending,running,stopping,stopped \
+  --query 'Reservations[].Instances[].InstanceId' --output text)
+aws ec2 terminate-instances --instance-ids $IDS
+aws ec2 wait instance-terminated --instance-ids $IDS
 aws ec2 delete-placement-group --group-name lightfin-pg
+```
+
+The `lightfin` key pair and security group stay behind so the next run can
+reuse `~/.ssh/lightfin.pem`. Delete them when you want the account clean:
+
+```sh
+aws ec2 delete-key-pair --key-name lightfin
+aws ec2 delete-security-group --group-name lightfin
 ```
 
 Instance-store NVMe is ephemeral, so terminating the instances discards the WAL
