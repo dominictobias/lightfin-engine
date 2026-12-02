@@ -23,34 +23,33 @@ The engine is a **single writer** by design: one thread owns every book and the
 ledger so the WAL is a single deterministic sequence. Matching for a market
 cannot be parallelized without giving that up, so "more throughput" means making
 the one hot thread do more per second and keeping everything else off its path —
-not adding a different concurrency model. The current single-threaded poll loop
-in `crates/server` is the right *shape*; the items below raise its ceiling.
+not adding a different concurrency model.
 
-Measure first: the bottleneck is one of syscalls, matching CPU, or fsync. The
-list is roughly in order of impact.
+Where it stands (3-node replicated cluster on c6id.2xlarge, `page-cache` sync,
+checkpoints every 2 s): ~780K committed commands/s at 1024–4096 in flight,
+p99.9 5.7 ms at 1024; 164 µs p50 at in-flight 1. Already done: `recvmmsg` /
+`sendmmsg` batching, packed datagrams (several messages per datagram, protocol
+v2), 32 MiB socket buffers, spin-then-sleep idling (`--spin-micros`; a large
+value busy-polls), batched raft proposals, background WAL writeback, and a
+block-structured in-memory raft log. Measure before picking the next item; the
+transport and consensus threads log `max_pass_micros` every 5 s.
 
-- [ ] **Batch the ingress/egress syscalls (biggest win).** `UdpServer::poll`
-      currently does one `recv_from` and one `send_to` per datagram. On Linux,
-      `recvmmsg`/`sendmmsg` move a whole batch per syscall; `receive_batch`
-      (256) already bounds the batch. Change lives in the **transport** crate;
-      guard behind a Linux `cfg` and keep the per-datagram path as the portable
-      fallback (macOS dev machines have no `recvmmsg`).
+- [ ] **Move leader checkpoint serialization off the matching thread.** The
+      largest remaining pause is on the leader: each checkpoint spends about
+      4–5 ms serializing engine state (~1.5 MB) on the matching thread. Moving
+      that off the matching thread would be the next tail-latency fix.
 
-- [ ] **Dedicated, pinned core with a busy-poll mode.** Add a `--busy-poll`
-      server flag that spins instead of `sleep(idle_micros)`, intended to run on
-      an isolated CPU (`isolcpus`, IRQ affinity, `SO_BUSY_POLL`). Trades a burned
-      core for latency + throughput. The design already anticipates the
-      deployment owning its idle strategy.
+- [ ] **Move feed publishing off the hot thread.** Feed serialization and
+      sends for the market and private feeds still run inline in
+      `flush_committed` on the matching thread (acks are packed and batched,
+      feeds are not packed). Hand committed records to a publisher thread over
+      an SPSC ring so the hot thread only does recv → match → journal, or at
+      least pack feed events into datagrams the way acks are.
 
-- [ ] **Move I/O off the hot thread.** Feed publishing (serialize + `send_to`
-      for both the market and private feeds) and response sending run inline in
-      `flush_committed` on the matching thread today. Hand committed records to
-      a publisher thread over an SPSC ring so the hot thread only does
-      recv → match → journal. The WAL fsync is already offloaded to the
-      group-commit thread; this finishes that idea.
-
-- [ ] **Socket / NIC tuning.** Larger `SO_RCVBUF`/`SO_SNDBUF` so bursts don't
-      drop under load; RSS, IRQ affinity, hugepages at the OS level.
+- [ ] **Pin the hot threads.** Run the matching, consensus, and WAL writer
+      threads on isolated cores (`isolcpus`, IRQ affinity, `SO_BUSY_POLL`), with
+      RSS and hugepages tuned at the OS level. The spin idling already exists;
+      this stops the scheduler and interrupts from stealing those cores.
 
 - [ ] **Kernel bypass (extreme end, only after the above).** `io_uring` with
       multishot recv is the pragmatic Rust step; `AF_XDP`/DPDK if chasing
@@ -66,5 +65,5 @@ single engine.
 
 - **HTTP / async web frameworks (axum, etc.).** Wrong tool: HTTP-over-TCP adds
   framing bytes, parse CPU, and scheduler jitter, and buys nothing on the
-  single-writer matching path. The protocol is intentionally one UDP datagram
-  per message.
+  single-writer matching path. The protocol is intentionally small binary
+  messages over UDP, never fragmented across datagrams.
