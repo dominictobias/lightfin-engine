@@ -44,13 +44,13 @@ Lightfin owns order sequencing, matching, market controls and replayable
 executions. The venue owns pre-trade risk, positions, collateral, marks,
 funding, liquidation, exercise and settlement.
 
-- **Validate the matching contract for venue-cleared instruments.** The
-  current place path reserves spot assets and settles both legs. Identify the
-  smallest changes needed to reuse matching with venue-authorized orders and
-  venue-owned settlement. Trace how the venue reserves exposure through
-  partial fills, amendments, cancels and uncertain acknowledgements. Verify
-  that committed fills carry stable identities for reconciliation after
-  failover.
+The [venue-cleared matching contract](lightfin_engine/docs/venue-cleared-matching.md)
+describes the engine changes and venue exposure lifecycle. A three-node
+failover test verifies the existing committed fill identities.
+
+- **Implement venue-cleared matching.** Reuse the deterministic book
+  transitions and publish replayable executions and order outcomes for
+  instruments cleared by the venue.
 - **Write integration guides once the contract is ready.** Cover linear and
   inverse perps, European cash-settled options and American physically
   settled options. For each, map the instrument fields, commands to send,

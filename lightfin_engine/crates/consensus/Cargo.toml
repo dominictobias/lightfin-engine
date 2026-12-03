@@ -24,6 +24,8 @@ tokio = { workspace = true, features = ["net", "sync", "io-util", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+lightfin-protocol = { path = "../protocol" }
+lightfin-transport = { path = "../transport" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 criterion = { workspace = true }

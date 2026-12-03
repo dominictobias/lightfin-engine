@@ -718,6 +718,8 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "lightfin-engine",
+ "lightfin-protocol",
+ "lightfin-transport",
  "lightfin-wal",
  "prost",
  "raft",

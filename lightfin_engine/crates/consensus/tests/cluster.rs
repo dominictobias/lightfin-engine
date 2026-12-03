@@ -25,6 +25,8 @@ use engine::{
     MarketId, OrderId, OrderType, PlaceOrder, Proposal, ReplicatedLog, SCALE, Side, TimeInForce,
     VenueConfig, VenueId, WalTuning,
 };
+use lightfin_protocol::{AccountEvent, LiquidityRole, MarketEvent};
+use lightfin_transport::{RecoveryCursor, replay_private_events, replay_public_events};
 
 const BTC: AssetId = AssetId(1);
 const USD: AssetId = AssetId(2);
@@ -669,7 +671,7 @@ async fn a_lagging_replica_is_caught_up_by_a_snapshot() {
 }
 
 #[tokio::test]
-async fn automatic_failover_preserves_committed_state_and_dedupe() {
+async fn automatic_failover_preserves_committed_state_and_execution_ids() {
     let root = tempfile::tempdir().unwrap();
     let addresses: Vec<(u64, SocketAddr)> =
         [1u64, 2, 3].into_iter().zip(free_addresses(3)).collect();
@@ -690,11 +692,94 @@ async fn automatic_failover_preserves_committed_state_and_dedupe() {
                 SELLER,
                 Side::Sell,
                 price(100),
-                qty_millis(4000),
+                qty_millis(2000),
             ),
         )
         .await;
     resting.confirm().await.unwrap();
+    let resting = cluster
+        .commit_on_leader(
+            1,
+            limit(
+                cmd(2, 2),
+                2,
+                SELLER,
+                Side::Sell,
+                price(100),
+                qty_millis(2000),
+            ),
+        )
+        .await;
+    let after = Some(RecoveryCursor::after_record(resting.sequence));
+    resting.confirm().await.unwrap();
+
+    let sweep = limit(cmd(3, 1), 1, BUYER, Side::Buy, price(100), qty_millis(3000));
+    let commit = cluster.commit_on_leader(1, sweep).await;
+    let sweep_sequence = commit.sequence;
+    let sweep_outcome = commit.confirm().await.unwrap();
+    let replay = |node: &Node| {
+        let log = node.engine().committed_log();
+        let mut public = Vec::new();
+        let mut private = Vec::new();
+        replay_public_events(&log, after, |event| public.push(event)).unwrap();
+        replay_private_events(&log, after, |event| private.push(event)).unwrap();
+        (public, private)
+    };
+    let before = replay(cluster.node(1));
+    let (public, private) = &before;
+    assert_eq!(public.len(), 2);
+    assert_eq!(private.len(), 5);
+    for (index, (trade, (maker_order, quantity, remaining))) in public
+        .iter()
+        .zip([(1, 2000, 0), (2, 1000, 1000)])
+        .enumerate()
+    {
+        assert_eq!(trade.wal_sequence, sweep_sequence);
+        assert_eq!(trade.event_index as usize, index);
+        assert!(matches!(
+            trade.event,
+            MarketEvent::Trade {
+                maker_venue_id: 2,
+                maker_order_sequence,
+                taker_venue_id: 3,
+                taker_order_sequence: 1,
+                quantity: filled,
+                maker_remaining_quantity,
+                ..
+            } if maker_order_sequence == maker_order
+                && filled == qty_millis(quantity)
+                && maker_remaining_quantity == qty_millis(remaining)
+        ));
+    }
+    for (index, event) in private.iter().enumerate() {
+        assert_eq!(event.wal_sequence, sweep_sequence);
+        assert_eq!(event.event_index as usize, index);
+        assert_eq!(event.event_count, 5);
+    }
+    for (reports, maker_order) in private[1..].chunks_exact(2).zip([1, 2]) {
+        assert!(matches!(
+            reports[0].event,
+            AccountEvent::Fill {
+                liquidity: LiquidityRole::Maker,
+                order_venue_id: 2,
+                order_sequence,
+                counterparty_venue_id: 3,
+                counterparty_order_sequence: 1,
+                ..
+            } if order_sequence == maker_order
+        ));
+        assert!(matches!(
+            reports[1].event,
+            AccountEvent::Fill {
+                liquidity: LiquidityRole::Taker,
+                order_venue_id: 3,
+                order_sequence: 1,
+                counterparty_venue_id: 2,
+                counterparty_order_sequence,
+                ..
+            } if counterparty_order_sequence == maker_order
+        ));
+    }
     let old_term = cluster.node(1).driver.term();
 
     // The leader dies. No operator action and no flag: the two survivors
@@ -706,37 +791,40 @@ async fn automatic_failover_preserves_committed_state_and_dedupe() {
     let follower = if leader == 2 { 3 } else { 2 };
     assert!(cluster.node(leader).driver.term() > old_term);
 
-    // Committed state survived: the resting order is on the new leader's book.
+    // The partially filled maker and both committed trades survive the election.
     assert_eq!(
         cluster.node(leader).engine().best_ask(MARKET),
-        Some((price(100), u128::from(qty_millis(4000))))
+        Some((price(100), u128::from(qty_millis(1000))))
     );
+    assert_eq!(replay(cluster.node(leader)), before);
+
+    // The gateway lost the sweep's acknowledgement and retries it verbatim.
+    let head_before = cluster.node(leader).driver.last_index();
+    let mut duplicate = cluster
+        .node_mut(leader)
+        .engine_mut()
+        .submit(sweep, 1_700_000_001_000)
+        .unwrap();
+    assert_eq!(duplicate.sequence, sweep_sequence);
+    assert!(duplicate.take_record().is_none());
+    assert_eq!(duplicate.confirm().await.unwrap(), sweep_outcome);
+    assert_eq!(cluster.node(leader).driver.last_index(), head_before);
+    assert_eq!(replay(cluster.node(leader)), before);
 
     // New traffic commits under the new leader with the remaining quorum.
     let fill = cluster
         .commit_on_leader(
             leader,
-            limit(cmd(3, 1), 1, BUYER, Side::Buy, price(100), qty_millis(4000)),
+            limit(cmd(3, 2), 2, BUYER, Side::Buy, price(100), qty_millis(1000)),
         )
         .await;
     let outcome = fill.confirm().await.unwrap();
     match outcome {
         engine::Outcome::Placed {
             filled_quantity, ..
-        } => assert_eq!(filled_quantity, qty_millis(4000)),
+        } => assert_eq!(filled_quantity, qty_millis(1000)),
         other => panic!("unexpected outcome: {other:?}"),
     }
-
-    // The dedupe window replicated: a duplicate of a command acknowledged
-    // by the dead leader replays its original outcome on the new one.
-    let head_before = cluster.node(leader).driver.last_index();
-    let duplicate = cluster
-        .node_mut(leader)
-        .engine_mut()
-        .submit(deposit(cmd(1, 2), BUYER, USD, 10_000), 1_700_000_000_000)
-        .unwrap();
-    assert_eq!(cluster.node(leader).driver.last_index(), head_before);
-    duplicate.confirm().await.unwrap();
 
     assert_converged(
         cluster.node(leader).engine(),
