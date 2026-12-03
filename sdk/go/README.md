@@ -26,6 +26,8 @@ replies, err := box.Submit(ctx, client, venueID, operationID, func(b *lightfin.B
 
 Use one outbox per engine deployment and one sequencer per venue ID. A batch holds up to 1,024 commands for one venue. Reuse a stable operation key and the same command data when repeating a business operation. `Recover` finishes a pending operation using its persisted bytes. The outbox keeps completed receipts for the life of the database. A venue with its own transactional command log can call `Exchange` with presequenced SBE batches.
 
+Configure each gateway's venue ID, source IPs and permissions on every engine node. The client returns a `RefusedError` with code `Unauthorized` when the engine refuses a request under these grants. [Gateway permissions](../../lightfin_engine/docs/protocol.md#gateway-permissions)
+
 `ListenMarket` and `ListenPrivate` return typed events backed by their receive bytes. A gap or epoch change means the consumer needs its recovery path before applying further live events. Apply a private WAL record only after receiving all of its events. The [protocol contract](../../lightfin_engine/docs/protocol.md) describes the snapshot and replay primitives available to an engine embedder.
 
 ## Native ABI and other languages

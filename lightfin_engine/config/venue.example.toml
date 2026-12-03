@@ -14,6 +14,23 @@
 
 venue_id = "example-venue"
 
+# Local load generator (1) and Go example (7 and 8).
+# Use separate source IPs and narrow grants when deploying real gateways.
+[[gateway]]
+venue_id = 1
+source_ips = ["127.0.0.1"]
+permissions = ["trading", "funding"]
+
+[[gateway]]
+venue_id = 7
+source_ips = ["127.0.0.1"]
+permissions = ["trading", "funding", "balance_read"]
+
+[[gateway]]
+venue_id = 8
+source_ips = ["127.0.0.1"]
+permissions = ["trading", "funding"]
+
 # Decimal fields are strings so base-10 precision survives parsing. They are
 # converted to the engine's 1e8 fixed point.
 #

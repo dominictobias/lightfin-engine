@@ -6,7 +6,8 @@ WebSocket, and FIX are the venue's responsibility.
 
 ## Venue contract
 
-- The venue assigns every gateway session a stable non-zero `venue_id`.
+- The venue assigns every gateway session a stable non-zero `venue_id` and
+  configures its source IPs and command permissions on every engine node.
 - A venue persists its next command sequence and never reuses a
   `(venue_id, sequence)` for different command bytes.
 - Sequences start at one and increase by exactly one.
@@ -23,8 +24,41 @@ WebSocket, and FIX are the venue's responsibility.
 - Health and balance requests are unsequenced and do not participate in
   command ordering.
 
-The network is trusted. The protocol contains no authentication, encryption,
-entitlements, or user-facing identifiers.
+## Gateway permissions
+
+Configure a `[[gateway]]` entry for each sequencer in the venue TOML.
+
+```toml
+[[gateway]]
+venue_id = 7
+source_ips = ["192.0.2.17"]
+permissions = ["trading"]
+```
+
+The numeric gateway `venue_id` identifies a command sequence stream.
+The top-level string `venue_id` identifies the venue's durable history.
+Each sequenced frame needs a configured ID, a matching UDP source IP, and
+the permission for that request. Source ports can change between retries.
+
+| Permission | Requests |
+| --- | --- |
+| `trading` | Place and cancel |
+| `funding` | Deposit and withdraw |
+| `balance_read` | Unsequenced balance queries from a listed source IP |
+| `market_administration` | Reserved for future market lifecycle commands |
+
+Use separate source IPs and stream IDs for gateways with different privileges.
+Processes sharing an IP share the grants for that address. Use a private
+command network that enforces source IP ownership. Lightfin checks the UDP
+source IP and the configured grants. Venue gateways enforce user entitlements.
+Health probes are available from any source that can reach the command socket.
+
+A denied request receives `ProtocolError { Unauthorized }` (7) from either
+a leader or a follower. It leaves the sequence and WAL untouched and does
+not return any previous receipt for that sequence. An empty gateway list
+allows health probes only. Configure identical grants on all voters so they
+enforce the same policy across failover. Grant changes take effect at process
+startup and can use the existing WAL and sequence streams.
 
 ## Framing
 

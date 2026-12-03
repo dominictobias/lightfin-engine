@@ -17,6 +17,7 @@ const (
 	ProtocolErrorCode_InvalidField       ProtocolErrorCode = ProtocolErrorCode(uint8(4))
 	ProtocolErrorCode_EngineUnavailable  ProtocolErrorCode = ProtocolErrorCode(uint8(5))
 	ProtocolErrorCode_OutcomeExpired     ProtocolErrorCode = ProtocolErrorCode(uint8(6))
+	ProtocolErrorCode_Unauthorized       ProtocolErrorCode = ProtocolErrorCode(uint8(7))
 	ProtocolErrorCode_NULL_VALUE         ProtocolErrorCode = ProtocolErrorCode(uint8(255))
 )
 
@@ -36,6 +37,8 @@ func LookupProtocolErrorCode(value uint8) (ProtocolErrorCode, error) {
 		return ProtocolErrorCode_EngineUnavailable, nil
 	case uint8(6):
 		return ProtocolErrorCode_OutcomeExpired, nil
+	case uint8(7):
+		return ProtocolErrorCode_Unauthorized, nil
 	case uint8(255):
 		return ProtocolErrorCode_NULL_VALUE, nil
 	}
@@ -57,6 +60,8 @@ func (value ProtocolErrorCode) String() string {
 		return "EngineUnavailable"
 	case ProtocolErrorCode_OutcomeExpired:
 		return "OutcomeExpired"
+	case ProtocolErrorCode_Unauthorized:
+		return "Unauthorized"
 	case ProtocolErrorCode_NULL_VALUE:
 		return "NULL_VALUE"
 	}

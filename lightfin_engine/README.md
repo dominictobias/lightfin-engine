@@ -188,7 +188,8 @@ cargo bench -p lightfin-engine --bench order_hot_path -- \
 
 ## Configuration
 
-Venue topology lives in a TOML file. Copy the example and edit it:
+Venue topology and [gateway grants](docs/protocol.md#gateway-permissions)
+live in a TOML file. Copy the example and edit it:
 
 ```sh
 cp config/venue.example.toml config/venue.toml
@@ -199,6 +200,10 @@ The WAL directory is bound to a BLAKE3 fingerprint of the venue id plus every
 market definition; startup compares it and **fails closed** on a mismatch
 rather than replaying orders under different asset ids, ticks, lots, or
 capacities.
+
+Gateway grants are loaded at startup. Deploy the same grants to all voters.
+The example authorizes loopback sources for the local Go demo and load
+generator.
 
 Changing any market field, adding or removing a market, or changing
 `venue_id` is an incompatible state change. There is no implicit in-place

@@ -5,9 +5,10 @@
 //! venue id and its market definitions.
 
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
-use crate::accounting::{AssetId, MarketId, SCALE};
+use crate::accounting::{AssetId, MarketId, SCALE, VenueId};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
@@ -24,6 +25,8 @@ pub enum ConfigError {
     DuplicateMarket(String),
     #[error("invalid market: {0}")]
     InvalidMarket(String),
+    #[error("invalid gateway: {0}")]
+    InvalidGateway(String),
 }
 
 /// Top-level shape of the venue TOML.
@@ -35,6 +38,29 @@ pub struct VenueConfig {
     pub venue_id: String,
     #[serde(rename = "market", default)]
     pub markets: Vec<Market>,
+    /// Command-plane grants. These can change without changing WAL identity.
+    #[serde(rename = "gateway", default)]
+    pub gateways: Vec<GatewayConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayConfig {
+    /// Stable numeric identity of the gateway's command sequence stream.
+    pub venue_id: VenueId,
+    /// Source addresses on the trusted command network.
+    pub source_ips: Vec<IpAddr>,
+    pub permissions: Vec<GatewayPermission>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayPermission {
+    Trading,
+    Funding,
+    BalanceRead,
+    /// Reserved for sequenced market controls.
+    MarketAdministration,
 }
 
 /// A single tradable pair and the parameters that describe it.
@@ -97,6 +123,31 @@ impl VenueConfig {
             return Err(ConfigError::InvalidVenue(
                 "at least one market must be defined".to_string(),
             ));
+        }
+
+        let mut seen_gateways = Vec::new();
+        for gateway in &self.gateways {
+            let id = gateway.venue_id;
+            if id.0 == 0 || seen_gateways.contains(&id) {
+                return Err(ConfigError::InvalidGateway(format!(
+                    "gateway venue_id {id} must be non-zero and unique"
+                )));
+            }
+            seen_gateways.push(id);
+            if gateway.source_ips.is_empty() || gateway.permissions.is_empty() {
+                return Err(ConfigError::InvalidGateway(format!(
+                    "gateway {id} requires source_ips and permissions"
+                )));
+            }
+            for source in &gateway.source_ips {
+                let ip = source.to_canonical();
+                if ip.is_unspecified() || ip.is_multicast() || ip == IpAddr::V4(Ipv4Addr::BROADCAST)
+                {
+                    return Err(ConfigError::InvalidGateway(format!(
+                        "gateway {id} requires a unicast source IP, got {source}"
+                    )));
+                }
+            }
         }
 
         let mut seen_symbols = Vec::new();
@@ -285,6 +336,29 @@ max_price_levels = 256
             VenueConfig::parse("venue_id = \"demo\""),
             Err(ConfigError::InvalidVenue(_))
         ));
+    }
+
+    #[test]
+    fn invalid_gateway_grants_are_rejected_at_startup() {
+        const GATEWAY: &str = r#"
+[[gateway]]
+venue_id = 7
+source_ips = ["127.0.0.1"]
+permissions = ["trading"]
+"#;
+        assert!(VenueConfig::parse(&format!("{MINIMAL}{GATEWAY}")).is_ok());
+        for grant in [
+            GATEWAY.replace("venue_id = 7", "venue_id = 0"),
+            GATEWAY.replace("[\"127.0.0.1\"]", "[]"),
+            GATEWAY.replace("127.0.0.1", "::ffff:0.0.0.0"),
+            GATEWAY.replace("[\"trading\"]", "[]"),
+            format!("{GATEWAY}{GATEWAY}"),
+        ] {
+            assert!(matches!(
+                VenueConfig::parse(&format!("{MINIMAL}{grant}")),
+                Err(ConfigError::InvalidGateway(_))
+            ));
+        }
     }
 
     #[test]

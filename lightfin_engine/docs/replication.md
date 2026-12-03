@@ -229,9 +229,10 @@ they can follow `NotLeader` redirects and rediscover leadership on timeout.
 On each host, configure its local NVMe filesystem to mount at
 `/var/lib/lightfin`, for example in `/etc/fstab` by filesystem UUID. Keep each
 voter on its own existing filesystem across upgrades. The units require
-this path to be a mount point before starting. Use the same venue config on
-all three hosts and a matching copy of `/etc/lightfin/cluster.env` with the
-three real addresses substituted for these examples.
+this path to be a mount point before starting. Use the same venue config,
+including [gateway grants](protocol.md#gateway-permissions), on all three
+hosts. Use a matching copy of `/etc/lightfin/cluster.env` with the three real
+addresses substituted for these examples.
 
 ```sh
 LIGHTFIN_NODE_1_IP=192.0.2.11

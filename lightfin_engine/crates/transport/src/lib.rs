@@ -18,6 +18,7 @@ use lightfin_protocol as wire;
 use thiserror::Error;
 
 mod feed_batch;
+mod gateway_access;
 mod market_data;
 mod private_data;
 mod replay;
@@ -34,6 +35,8 @@ pub use replay::{
     PrivateRecoveryEvent, RecoveryCursor, RecoveryEvent, ReplayError, ReplayResult,
     replay_private_events, replay_public_events,
 };
+
+use gateway_access::GatewayAccess;
 
 const RECEIVE_BUFFER_LEN: usize = wire::MAX_PACKED_DATAGRAM_LEN + 1;
 
@@ -66,6 +69,7 @@ pub struct TransportCounters {
     pub datagrams_received: u64,
     pub malformed_datagrams: u64,
     pub oversized_datagrams: u64,
+    pub unauthorized_requests: u64,
     pub commands_submitted: u64,
     pub duplicate_commands: u64,
     pub gaps_rejected: u64,
@@ -130,6 +134,7 @@ struct PendingRead {
 pub struct UdpServer {
     socket: UdpSocket,
     engine: Engine,
+    gateway_access: GatewayAccess,
     config: UdpServerConfig,
     pending: Vec<PendingResponse>,
     receive: udp::RecvBatch,
@@ -196,6 +201,7 @@ impl UdpServer {
         }
         Ok(Self {
             socket,
+            gateway_access: GatewayAccess::new(&engine.venue().gateways),
             engine,
             config,
             pending: Vec::with_capacity(config.pending_capacity),
@@ -359,6 +365,7 @@ impl UdpServer {
     /// fresh leader engine numbering the next log index; a deposed leader
     /// installs a follower engine rebuilt from the committed prefix. Any
     /// pending acknowledgements belong to the old engine and are dropped.
+    /// Gateway grants are fixed for the lifetime of the command socket.
     pub fn swap_engine(&mut self, engine: Engine) {
         self.pending.clear();
         self.engine = engine;
@@ -392,14 +399,14 @@ impl UdpServer {
     /// `now_millis` is read once by the embedding process and used for every
     /// place command in this batch. It becomes the durable execution time.
     pub fn poll(&mut self, now_millis: u64) -> Result<PollResult, TransportError> {
-        if !self.is_leader {
-            return self.serve_as_non_leader(now_millis);
-        }
         let sent_before = self.counters.responses_sent;
-        self.flush_committed()?;
-        self.flush_confirmed_reads()?;
+        if self.is_leader {
+            self.flush_committed()?;
+            self.flush_confirmed_reads()?;
+        }
         let mut received = 0;
-        while !self.intake_paused && received < self.config.receive_batch {
+        let accepting = !self.is_leader || !self.intake_paused;
+        while accepting && received < self.config.receive_batch {
             let batch = self
                 .receive
                 .recv(&self.socket, self.config.receive_batch - received)?;
@@ -422,7 +429,9 @@ impl UdpServer {
                 }
             }
         }
-        self.flush_committed()?;
+        if self.is_leader {
+            self.flush_committed()?;
+        }
         Ok(PollResult {
             received,
             sent: (self.counters.responses_sent - sent_before) as usize,
@@ -487,57 +496,6 @@ impl UdpServer {
         Some((frame, source))
     }
 
-    /// Serves one receive batch while this node is not the leader. Health is
-    /// answered from any node (it aids leader discovery); every command is
-    /// redirected with `NotLeader { term, leader }` so the venue retries the
-    /// same `(venue_id, sequence)` against the leader, where dedupe makes the
-    /// retry safe. Malformed datagrams are dropped, as on the leader.
-    fn serve_as_non_leader(&mut self, now_millis: u64) -> Result<PollResult, TransportError> {
-        let _ = now_millis;
-        let sent_before = self.counters.responses_sent;
-        let mut received = 0;
-        while received < self.config.receive_batch {
-            let batch = self
-                .receive
-                .recv(&self.socket, self.config.receive_batch - received)?;
-            if batch == 0 {
-                break;
-            }
-            for index in 0..batch {
-                received += 1;
-                self.counters.datagrams_received += 1;
-                let mut offset = 0;
-                while let Some((frame, source)) = self.next_frame(index, &mut offset) {
-                    let Ok(frame) = frame else {
-                        self.counters.malformed_datagrams += 1;
-                        continue;
-                    };
-                    let message = if matches!(frame.message, wire::Request::Health) {
-                        wire::Response::Health(self.engine_health())
-                    } else {
-                        wire::Response::NotLeader {
-                            term: self.term,
-                            leader: self.leader_addr,
-                        }
-                    };
-                    self.send_immediate(
-                        source,
-                        wire::Frame {
-                            venue_id: frame.venue_id,
-                            sequence: frame.sequence,
-                            message,
-                        },
-                    )?;
-                }
-            }
-        }
-        Ok(PollResult {
-            received,
-            sent: (self.counters.responses_sent - sent_before) as usize,
-            pending: 0,
-        })
-    }
-
     fn handle_frame(
         &mut self,
         frame: wire::Frame<wire::Request>,
@@ -552,6 +510,29 @@ impl UdpServer {
                     venue_id: frame.venue_id,
                     sequence: frame.sequence,
                     message: wire::Response::Health(health),
+                },
+            );
+        }
+
+        if !matches!(frame.message, wire::Request::Balance(_))
+            && (frame.venue_id == 0 || frame.sequence == 0)
+        {
+            return self.protocol_error(source, &frame, wire::ProtocolErrorCode::InvalidField);
+        }
+        if !self.gateway_access.allows(&frame, source.ip()) {
+            self.counters.unauthorized_requests += 1;
+            return self.protocol_error(source, &frame, wire::ProtocolErrorCode::Unauthorized);
+        }
+        if !self.is_leader {
+            return self.send_immediate(
+                source,
+                wire::Frame {
+                    venue_id: frame.venue_id,
+                    sequence: frame.sequence,
+                    message: wire::Response::NotLeader {
+                        term: self.term,
+                        leader: self.leader_addr,
+                    },
                 },
             );
         }
@@ -593,10 +574,6 @@ impl UdpServer {
                     self.protocol_error(source, &frame, wire::ProtocolErrorCode::EngineUnavailable)
                 }
             };
-        }
-
-        if frame.venue_id == 0 || frame.sequence == 0 {
-            return self.protocol_error(source, &frame, wire::ProtocolErrorCode::InvalidField);
         }
 
         let venue = VenueId(frame.venue_id);

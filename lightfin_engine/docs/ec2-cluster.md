@@ -158,9 +158,10 @@ curl https://sh.rustup.rs -sSf | sh -s -- -y && source "$HOME/.cargo/env"
 git clone <your-repo> lightfin && cd lightfin/lightfin_engine
 cargo build --release -p lightfin-server -p lightfin-loadgen
 
-# the venue config must be byte-for-byte identical on every node: the WAL dir is
-# fingerprinted from it and startup fails closed on a mismatch.
+# Use the same market definitions and command-plane grants on every voter.
 cp config/venue.example.toml venue.toml
+# Before copying, set source_ips for gateway venue_id 1 to the private IPs
+# of the hosts that will run loadgen. Its commands need trading and funding.
 
 for H in <N2_IP> <N3_IP>; do
   scp target/release/lightfin target/release/lightfin-loadgen venue.toml "$H":

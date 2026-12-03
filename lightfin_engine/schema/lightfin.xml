@@ -65,6 +65,7 @@
       <validValue name="InvalidField">4</validValue>
       <validValue name="EngineUnavailable">5</validValue>
       <validValue name="OutcomeExpired">6</validValue>
+      <validValue name="Unauthorized">7</validValue>
     </enum>
     <enum name="LiquidityRole" encodingType="uint8">
       <validValue name="Maker">1</validValue>

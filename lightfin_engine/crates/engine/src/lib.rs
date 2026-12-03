@@ -70,7 +70,9 @@ pub use accounting::{
     FundingTotals, Ledger, LevelQuantity, MarketId, OrderId, Price, Quantity, Reservation,
     ReservationId, SCALE, VenueId,
 };
-pub use config::{ConfigError, Market, VenueConfig, parse_scaled};
+pub use config::{
+    ConfigError, GatewayConfig, GatewayPermission, Market, VenueConfig, parse_scaled,
+};
 pub use error::{EngineError, ReadError, Rejection};
 pub use matching::OrderSide as Side;
 pub use record::{Disposition, OrderType, Record, TimeInForce};

@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use engine::{AccountId, AssetId, Engine, EngineConfig, ReplicatedLog, VenueConfig, WalTuning};
+use engine::{
+    AccountId, AssetId, Engine, EngineConfig, GatewayConfig, GatewayPermission, ReplicatedLog,
+    VenueConfig, VenueId, WalTuning,
+};
 use lightfin_protocol::{
     AccountEvent, BalanceQuery, EventFrame, Frame, Funding, FundingDirection, LiquidityRole,
     MAX_PACKED_DATAGRAM_LEN, MarketEvent, OrderType, Outcome, PlaceOrder, ProtocolErrorCode,
@@ -18,6 +21,16 @@ use lightfin_transport::{
 
 const VENUE: &str = r#"
 venue_id = "transport-test"
+
+[[gateway]]
+venue_id = 7
+source_ips = ["127.0.0.1"]
+permissions = ["trading", "funding", "balance_read"]
+
+[[gateway]]
+venue_id = 8
+source_ips = ["127.0.0.1"]
+permissions = ["trading", "funding"]
 
 [[market]]
 id = 1
@@ -394,6 +407,11 @@ fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
     let venue = venue();
     let mut datagram = [0; MAX_PACKED_DATAGRAM_LEN];
     let mut len = encode_request(&deposit(1, 100), &mut datagram).unwrap();
+    let denied = Frame {
+        venue_id: 99,
+        ..deposit(1, 100)
+    };
+    len += encode_request(&denied, &mut datagram[len..]).unwrap();
     len += encode_request(&deposit(2, 200), &mut datagram[len..]).unwrap();
     datagram[len..len + 4].copy_from_slice(&64_u32.to_le_bytes());
     venue
@@ -406,12 +424,18 @@ fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
     assert_eq!(server.engine().applied_through(), 2);
     assert_eq!(server.counters().commands_submitted, 2);
     assert_eq!(server.counters().malformed_datagrams, 1);
+    assert_eq!(server.counters().unauthorized_requests, 1);
+    let mut bytes = [0; MAX_PACKED_DATAGRAM_LEN];
+    let (len, _) = venue.recv_from(&mut bytes).unwrap();
+    assert_eq!(
+        decode_response(&bytes[..len]).unwrap().message,
+        Response::ProtocolError(ProtocolErrorCode::Unauthorized)
+    );
 
     // Both acks release at the same commit and share one datagram.
     committed.store(2, Ordering::Release);
     let polled = server.poll(1_700_000_000_000).unwrap();
     assert_eq!(polled.sent, 2);
-    let mut bytes = [0; MAX_PACKED_DATAGRAM_LEN];
     let deadline = Instant::now() + Duration::from_secs(2);
     let received = loop {
         match venue.recv_from(&mut bytes) {
@@ -675,6 +699,124 @@ fn zero_venue_and_sequence_are_refused_without_touching_state() {
         Response::ProtocolError(ProtocolErrorCode::InvalidField)
     );
     assert_eq!(server.engine().state().open_order_count(), 0);
+}
+
+#[test]
+fn gateway_source_and_permissions_are_checked_before_sequencing_and_redirects() {
+    use GatewayPermission::{Funding, MarketAdministration, Trading};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = engine_config(dir.path());
+    config.venue.gateways = [
+        (7, "::ffff:127.0.0.1", Trading),
+        (8, "127.0.0.1", Funding),
+        (9, "127.0.0.1", MarketAdministration),
+        (10, "127.0.0.2", Funding),
+    ]
+    .map(|(id, source, permission)| GatewayConfig {
+        venue_id: VenueId(id),
+        source_ips: vec![source.parse().unwrap()],
+        permissions: vec![permission],
+    })
+    .into();
+    let mut server = UdpServer::bind(
+        "127.0.0.1:0",
+        Engine::open(config).unwrap(),
+        UdpServerConfig::default(),
+    )
+    .unwrap();
+    let venue = venue();
+    let funded = deposit(1, u128::from(engine::SCALE));
+    let cancel = Frame {
+        venue_id: 8,
+        sequence: 1,
+        message: Request::Cancel(lightfin_protocol::CancelOrder {
+            order_sequence: 1,
+            account_id: 44,
+        }),
+    };
+    let balance = Frame {
+        venue_id: 0,
+        sequence: 1,
+        message: Request::Balance(BalanceQuery {
+            account_id: 44,
+            asset_id: 1,
+        }),
+    };
+    let denied = [
+        funded,
+        Frame {
+            sequence: 99,
+            ..funded
+        },
+        Frame {
+            venue_id: 9,
+            ..funded
+        },
+        Frame {
+            venue_id: 10,
+            ..funded
+        },
+        Frame {
+            venue_id: 11,
+            ..funded
+        },
+        cancel,
+        balance,
+    ];
+    let unauthorized = Response::ProtocolError(ProtocolErrorCode::Unauthorized);
+    for is_leader in [false, true] {
+        server.set_leader(is_leader);
+        server.set_confirm_reads(true);
+        for request in denied {
+            assert_eq!(exchange(&mut server, &venue, request).message, unauthorized);
+        }
+        assert!(server.take_unsubmitted_read_tokens().is_empty());
+    }
+    assert_eq!(server.counters().unauthorized_requests, 14);
+    assert_eq!(server.counters().commands_submitted, 0);
+    assert_eq!(server.counters().gaps_rejected, 0);
+    for id in 7..=11 {
+        assert_eq!(server.engine().next_sequence(VenueId(id)), 1);
+    }
+
+    let funded = Frame {
+        venue_id: 8,
+        ..funded
+    };
+    let receipt = exchange(&mut server, &venue, funded);
+    assert!(matches!(
+        receipt.message,
+        Response::Committed {
+            outcome: Outcome::Funded { .. },
+            ..
+        }
+    ));
+    assert_eq!(exchange(&mut server, &venue, cancel).message, unauthorized);
+    assert_eq!(server.counters().duplicate_commands, 0);
+    assert_eq!(exchange(&mut server, &venue, funded), receipt);
+    assert!(matches!(
+        exchange(&mut server, &venue, resting_sell(1, 1)).message,
+        Response::Committed {
+            outcome: Outcome::Placed { .. },
+            ..
+        }
+    ));
+
+    drop(server);
+    let mut config = engine_config(dir.path());
+    config.venue.gateways.clear();
+    let mut reopened = UdpServer::bind(
+        "127.0.0.1:0",
+        Engine::open(config).unwrap(),
+        UdpServerConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(reopened.engine().next_sequence(VenueId(8)), 2);
+    assert_eq!(
+        exchange(&mut reopened, &venue, funded).message,
+        unauthorized
+    );
 }
 
 #[tokio::test]

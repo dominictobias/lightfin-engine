@@ -208,6 +208,7 @@ pub enum ProtocolErrorCode {
     InvalidField = 4,
     EngineUnavailable = 5,
     OutcomeExpired = 6,
+    Unauthorized = 7,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -466,6 +467,7 @@ byte_enum!(ProtocolErrorCode, {
     4 => ProtocolErrorCode::InvalidField,
     5 => ProtocolErrorCode::EngineUnavailable,
     6 => ProtocolErrorCode::OutcomeExpired,
+    7 => ProtocolErrorCode::Unauthorized,
 });
 byte_enum!(LiquidityRole, {
     1 => LiquidityRole::Maker,

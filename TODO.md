@@ -22,11 +22,8 @@ Learner rejoin remains unsupported. See [replication.md](lightfin_engine/docs/re
 - **Add durable market controls and live instrument lifecycle.** Start with
   sequenced pause/resume that blocks new matches while allowing cancels. Add
   listing and retirement without reseeding the WAL or disturbing other
-  markets. Publish status changes and test that they survive leader failover.
-- **Scope permissions on the trusted command plane.** Bind sequence streams
-  to configured gateway identities and separate trading, funding and market
-  administration permissions. Reject unauthorized requests before they reach
-  the engine or consume a sequence.
+  markets. Require the market administration grant for these commands.
+  Publish status changes and test that they survive leader failover.
 - **Add atomic amend/cancel-replace.** Recheck collateral and update the book
   in one durable transition, leaving the original live if the replacement
   fails. Preserve FIFO on same-price reductions in remaining quantity and
