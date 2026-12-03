@@ -215,11 +215,7 @@ impl WalStorage {
         self.wal.checkpoint().await?;
         let barrier = started.elapsed();
         wal::write_snapshot(&self.dir, index, term, state_bytes)?;
-        tracing::debug!(
-            barrier_micros = barrier.as_micros() as u64,
-            snapshot_micros = (started.elapsed() - barrier).as_micros() as u64,
-            "checkpoint installed"
-        );
+        let snapshot_elapsed = started.elapsed() - barrier;
         let freed = {
             let mut core = self.write();
             let freed = core.log.compact_through(index);
@@ -228,6 +224,12 @@ impl WalStorage {
             core.snapshot_payload = state_bytes.to_vec();
             freed
         };
+        tracing::info!(
+            index,
+            barrier_micros = barrier.as_micros() as u64,
+            snapshot_micros = snapshot_elapsed.as_micros() as u64,
+            "committed checkpoint published"
+        );
         // Unlinking covered segments costs milliseconds per checkpoint; keep
         // it (and the freed blocks) off the consensus thread. The snapshot is
         // durable, so a segment that outlives a crash is only skipped by

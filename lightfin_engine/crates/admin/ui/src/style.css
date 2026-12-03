@@ -1,0 +1,23 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: Inter, system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  --color-canvas: #101319;
+  --color-ink: #e9edf3;
+  --color-panel: #171b23;
+  --color-panel-heading: #1d222c;
+  --color-line: #313744;
+  --color-muted: #a7b1c2;
+  --color-positive: #84dfc4;
+  --color-positive-surface: #1b3433;
+  --color-warning: #ffcf87;
+  --color-warning-surface: #372d22;
+  --color-neutral-surface: #252c38;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}

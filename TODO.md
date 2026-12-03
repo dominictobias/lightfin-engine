@@ -15,16 +15,11 @@ Learner rejoin remains unsupported. See [replication.md](lightfin_engine/docs/re
 ## Admin UI
 
 Run the UI, operator API, and recovery workers on separate operations
-infrastructure. Serve the dashboard from a shared cache populated by one
-collector at a bounded cadence using existing health replies, checkpoint
-logs, and venue-reported cursors. Show the sample age so operators can tell
-when status is stale. Measure committed throughput and p99.9 latency under
-realistic load with and without collection enabled.
+infrastructure. The [read-only admin dashboard](lightfin_engine/docs/admin-dashboard.md)
+shows cluster and venue projection status from a shared collector cache.
 
-- **Build a read-only admin dashboard.** Show the current leader and Raft
-  term, the committed WAL sequence, and the latest checkpoint's sequence
-  and age. Show each venue-reported projection cursor, its lag behind the
-  commit watermark, and whether the cursor has expired.
+- **Measure dashboard collection overhead.** Compare committed throughput
+  and p99.9 latency under realistic load with collection off and on.
 - **Add recovery controls.** Use the same operator API for the UI and CLI
   to launch recovery jobs, show progress, and audit who requested and
   approved each action. Support rebuilding a

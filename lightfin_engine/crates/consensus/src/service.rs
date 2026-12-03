@@ -372,14 +372,8 @@ async fn run_loop(
             driver.request_read_index(token);
         }
         while let Ok(request) = checkpoint_rx.try_recv() {
-            let started = Instant::now();
-            match driver.checkpoint(request.applied, &request.state).await {
-                Ok(index) => tracing::info!(
-                    index,
-                    micros = started.elapsed().as_micros() as u64,
-                    "consensus checkpoint installed"
-                ),
-                Err(error) => tracing::warn!(%error, "consensus service checkpoint skipped"),
+            if let Err(error) = driver.checkpoint(request.applied, &request.state).await {
+                tracing::warn!(%error, "consensus service checkpoint skipped");
             }
         }
 
