@@ -35,8 +35,9 @@ mod writer;
 
 pub use error::WalError;
 pub use recovery::{
-    HardState, WalSnapshot, claim_next_leader_term, latest_snapshot_seq, load_latest_snapshot,
-    read_hard_state, replay, replay_after, replay_through, write_hard_state, write_snapshot,
+    HardState, WalSnapshot, claim_next_leader_term, copy_committed_checkpoint, latest_snapshot_seq,
+    load_latest_snapshot, read_hard_state, replay, replay_after, replay_through, write_hard_state,
+    write_snapshot,
 };
 pub use segment::{EntryKind, WalEntry};
 pub use writer::{
@@ -512,6 +513,50 @@ mod tests {
             .unwrap();
         assert_eq!(seq, 42);
         wal.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoint_copy_refuses_a_missing_commit_or_existing_destination() {
+        let source = tempdir().unwrap();
+        let vault = tempdir().unwrap();
+        let archive = vault.path().join("archive");
+        write_snapshot(source.path(), 41, 7, b"checkpoint").unwrap();
+        let mut hard_state = HardState {
+            term: 8,
+            vote: 2,
+            commit: 43,
+        };
+        write_hard_state(source.path(), hard_state).unwrap();
+        let wal = Wal::open(config(source.path())).unwrap();
+        assert_eq!(wal.append_durable(b"committed".to_vec()).await.unwrap(), 42);
+        wal.close().unwrap();
+
+        assert!(matches!(
+            copy_committed_checkpoint(source.path(), &archive),
+            Err(WalError::Corrupt { .. })
+        ));
+        assert!(!archive.exists());
+
+        hard_state.commit = 42;
+        write_hard_state(source.path(), hard_state).unwrap();
+        assert_eq!(
+            copy_committed_checkpoint(source.path(), &archive).unwrap(),
+            (41, 42)
+        );
+        let archived_state = read_hard_state(&archive).unwrap();
+        assert_eq!(
+            archived_state,
+            HardState {
+                vote: 0,
+                ..hard_state
+            }
+        );
+        assert!(matches!(
+            copy_committed_checkpoint(source.path(), &archive),
+            Err(WalError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(read_hard_state(&archive).unwrap(), archived_state);
+        assert_eq!(replay(&archive).unwrap(), vec![entry(42, 8, b"committed")]);
     }
 
     #[tokio::test]

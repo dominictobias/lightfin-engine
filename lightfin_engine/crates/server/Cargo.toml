@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Official Lightfin engine server: UDP order entry plus public and private feeds"
+default-run = "lightfin"
 
 [[bin]]
 name = "lightfin"
@@ -18,6 +19,7 @@ lightfin-transport = { path = "../transport" }
 anyhow = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }
+tempfile = { workspace = true }
 signal-hook = "0.4"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

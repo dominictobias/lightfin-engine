@@ -547,6 +547,141 @@ async fn commits_stall_without_quorum_and_resume_when_a_follower_returns() {
 }
 
 #[tokio::test]
+async fn restore_drill_reconciles_an_isolated_cluster_after_total_loss() {
+    let source = tempfile::tempdir().unwrap();
+    let addresses: Vec<_> = [1, 2, 3].into_iter().zip(free_addresses(3)).collect();
+    let mut cluster = boot_cluster(source.path(), &addresses).await;
+    cluster
+        .commit_on_leader(1, deposit(cmd(1, 1), SELLER, BTC, 10))
+        .await;
+    cluster
+        .commit_on_leader(1, deposit(cmd(2, 1), BUYER, USD, 2000))
+        .await;
+    cluster
+        .commit_on_leader(
+            1,
+            limit(
+                cmd(1, 2),
+                1,
+                SELLER,
+                Side::Sell,
+                price(100),
+                qty_millis(4000),
+            ),
+        )
+        .await;
+    let checkpoint = {
+        let leader = cluster.node_mut(1);
+        let (applied, bytes) = leader.engine().committed_state_bytes().unwrap();
+        leader.driver.checkpoint(applied, &bytes).await.unwrap()
+    };
+
+    let cross = limit(cmd(2, 2), 1, BUYER, Side::Buy, price(100), qty_millis(1500));
+    let fill = cluster.commit_on_leader(1, cross).await;
+    let receipt = fill.confirm().await.unwrap();
+    let expected = cluster.node(1).engine().reconciliation().unwrap();
+    assert_eq!(expected.wal_sequence, checkpoint + 1);
+    assert_eq!(
+        expected.gateway_high_watermarks,
+        [(VenueId(1), 2), (VenueId(2), 2)]
+    );
+    assert_eq!(expected.open_holds.len(), 1);
+    assert_eq!(expected.open_holds[0].1.remaining, amt(2) + amt(1) / 2);
+    assert_eq!(
+        cluster.node(1).engine().balance(BUYER, USD).available,
+        amt(1850)
+    );
+
+    let isolated_addresses: Vec<_> = [1, 2, 3].into_iter().zip(free_addresses(3)).collect();
+    cluster.remove(2).await;
+    cluster.remove(3).await;
+    let minority = cluster
+        .node_mut(1)
+        .engine_mut()
+        .submit(deposit(cmd(2, 3), BUYER, USD, 999), 1_700_000_000_000)
+        .unwrap();
+    cluster
+        .drive_until("the minority tail is written locally", |cluster| {
+            cluster.node(1).engine().durable_sequence() >= minority.sequence
+        })
+        .await;
+    assert_eq!(
+        cluster.node(1).engine().commit_sequence(),
+        expected.wal_sequence
+    );
+    assert!(cluster.node(1).engine().reconciliation().is_err());
+    let source_voter = cluster.remove(1).await;
+
+    let vault = tempfile::tempdir().unwrap();
+    let archive = vault.path().join("archive");
+    assert_eq!(
+        wal::copy_committed_checkpoint(&source_voter, &archive).unwrap(),
+        (checkpoint, expected.wal_sequence)
+    );
+    source.close().unwrap();
+    assert_eq!(
+        wal::replay_after(&archive, Some(checkpoint))
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.index)
+            .collect::<Vec<_>>(),
+        [expected.wal_sequence]
+    );
+
+    let isolated = tempfile::tempdir().unwrap();
+    for (id, _) in &isolated_addresses {
+        wal::copy_committed_checkpoint(&archive, &isolated.path().join(format!("node-{id}")))
+            .unwrap();
+    }
+    let mut restored = boot_cluster(isolated.path(), &isolated_addresses).await;
+    let barrier = restored.node(1).driver.commit_index();
+    assert_eq!(barrier, expected.wal_sequence + 1);
+    restored
+        .drive_until(
+            "the restored cluster applies its elected leader's barrier",
+            |cluster| {
+                cluster
+                    .nodes
+                    .iter()
+                    .all(|node| node.engine().applied_through() == barrier)
+            },
+        )
+        .await;
+    for node in &restored.nodes {
+        let actual = node.engine().reconciliation().unwrap();
+        assert_eq!(actual.wal_sequence, barrier);
+        assert_eq!(
+            actual.balances, expected.balances,
+            "node {} balances",
+            node.id
+        );
+        assert_eq!(
+            actual.open_holds, expected.open_holds,
+            "node {} holds",
+            node.id
+        );
+        assert_eq!(
+            actual.gateway_high_watermarks, expected.gateway_high_watermarks,
+            "node {} gateway sequences",
+            node.id
+        );
+    }
+
+    let retry = restored.commit_on_leader(1, cross).await;
+    assert_eq!(retry.sequence, expected.wal_sequence);
+    assert_eq!(retry.confirm().await.unwrap(), receipt);
+    let next = restored
+        .commit_on_leader(1, deposit(cmd(2, 3), BUYER, USD, 7))
+        .await;
+    assert_eq!(next.sequence, barrier + 1);
+    next.confirm().await.unwrap();
+    assert_eq!(
+        restored.node(1).engine().balance(BUYER, USD).available,
+        amt(1857)
+    );
+}
+
+#[tokio::test]
 async fn a_follower_checkpoints_at_the_commit_index_and_restarts_from_it() {
     let root = tempfile::tempdir().unwrap();
     let addresses: Vec<(u64, SocketAddr)> =

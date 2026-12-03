@@ -777,6 +777,7 @@ dependencies = [
  "lightfin-transport",
  "lightfin-wal",
  "signal-hook",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

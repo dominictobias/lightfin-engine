@@ -52,15 +52,28 @@ impl Ledger {
         &self,
         account: AccountId,
     ) -> impl Iterator<Item = (AssetId, Balance)> + '_ {
+        self.nonzero_balances()
+            .filter_map(move |(owner, asset, balance)| {
+                (owner == account).then_some((asset, balance))
+            })
+    }
+
+    pub(crate) fn nonzero_balances(
+        &self,
+    ) -> impl Iterator<Item = (AccountId, AssetId, Balance)> + '_ {
         self.balances
             .iter()
             .filter_map(move |((owner, asset), balance)| {
-                (*owner == account && *balance != Balance::default()).then_some((*asset, *balance))
+                (*balance != Balance::default()).then_some((*owner, *asset, *balance))
             })
     }
 
     pub fn reservation(&self, reservation_id: &ReservationId) -> Option<&Reservation> {
         self.reservations.get(reservation_id)
+    }
+
+    pub(crate) fn reservations(&self) -> impl Iterator<Item = (ReservationId, Reservation)> + '_ {
+        self.reservations.iter().map(|(&id, &hold)| (id, hold))
     }
 
     pub fn open_reservation_count(&self) -> usize {

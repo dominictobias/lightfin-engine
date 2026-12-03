@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 
 use crate::error::WalError;
 use crate::segment::{
-    HeaderOutcome, ReadOutcome, WalEntry, entry_error, list_segments, read_entry,
+    EntryKind, HeaderOutcome, ReadOutcome, WalEntry, entry_error, list_segments, read_entry,
     read_segment_header,
 };
+use crate::writer::{SegmentWriter, SyncLevel};
 
 /// Replays every durable entry in `dir`, in sequence order, across all
 /// segments. Ignores incomplete entry tails, since they are the expected
@@ -30,17 +31,7 @@ pub fn replay_after(dir: &Path, after_seq: Option<u64>) -> Result<Vec<WalEntry>,
 /// Reads the complete range `(after, through]`. Stops at `through` without
 /// examining any bytes in the suffix, which may still be written or replaced.
 pub fn replay_through(dir: &Path, after: u64, through: u64) -> Result<Vec<WalEntry>, WalError> {
-    if after >= through {
-        return Ok(Vec::new());
-    }
-    let entries = replay_range(dir, Some(after), Some(through))?;
-    if entries.last().is_none_or(|entry| entry.index != through) {
-        return Err(WalError::Corrupt {
-            path: dir.to_path_buf(),
-            reason: format!("missing entries in replay range ({after}, {through}]"),
-        });
-    }
-    Ok(entries)
+    replay_range(dir, Some(after), Some(through))
 }
 
 fn replay_range(
@@ -48,7 +39,23 @@ fn replay_range(
     after_seq: Option<u64>,
     through: Option<u64>,
 ) -> Result<Vec<WalEntry>, WalError> {
-    let mut out: Vec<WalEntry> = Vec::new();
+    let mut out = Vec::new();
+    visit_entries(dir, after_seq, through, |entry| {
+        out.push(entry);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn visit_entries(
+    dir: &Path,
+    after_seq: Option<u64>,
+    through: Option<u64>,
+    mut visit: impl FnMut(WalEntry) -> Result<(), WalError>,
+) -> Result<(), WalError> {
+    if matches!((after_seq, through), (Some(after), Some(through)) if after >= through) {
+        return Ok(());
+    }
     let mut previous_seq = after_seq;
     let segments = list_segments(dir)?;
     let first = if let (Some(after), Some(_)) = (after_seq, through) {
@@ -88,9 +95,9 @@ fn replay_range(
                         }
                     }
                     previous_seq = Some(entry.index);
-                    out.push(entry);
+                    visit(entry)?;
                     if previous_seq == through {
-                        return Ok(out);
+                        return Ok(());
                     }
                 }
                 ReadOutcome::Eof => break,
@@ -108,7 +115,91 @@ fn replay_range(
             }
         }
     }
-    Ok(out)
+    if let Some(through) = through {
+        return Err(WalError::Corrupt {
+            path: dir.to_path_buf(),
+            reason: format!("missing entries after {previous_seq:?} through {through}"),
+        });
+    }
+    Ok(())
+}
+
+/// Copies a stopped voter's committed checkpoint and suffix to a new WAL
+/// directory on the destination filesystem. The source can also be a stable
+/// storage image or a previously exported archive. The persisted commit hint
+/// can lag a live voter, so the returned (checkpoint, commit) is the exact
+/// recovery point and must be reconciled with the venue before using the seed.
+/// The resulting directory may seed only an isolated replacement cluster.
+pub fn copy_committed_checkpoint(
+    source: &Path,
+    destination: &Path,
+) -> Result<(u64, u64), WalError> {
+    let corrupt = |reason: &str| WalError::Corrupt {
+        path: source.to_path_buf(),
+        reason: reason.to_string(),
+    };
+    let snapshot = load_latest_snapshot(source)?
+        .ok_or_else(|| corrupt("a committed Raft checkpoint is required"))?;
+    let hard_state = read_hard_state(source)?;
+    if snapshot.index == 0 || snapshot.term == 0 || hard_state.term < snapshot.term {
+        return Err(corrupt(
+            "checkpoint and hard state do not describe a Raft voter",
+        ));
+    }
+    let commit = hard_state.commit.max(snapshot.index);
+    commit.checked_add(1).ok_or(WalError::SequenceExhausted)?;
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stage = tempfile::tempdir_in(parent)?;
+    write_snapshot(
+        stage.path(),
+        snapshot.index,
+        snapshot.term,
+        &snapshot.payload,
+    )?;
+
+    if snapshot.index < commit {
+        let mut last_term = snapshot.term;
+        let mut writer = SegmentWriter::open_new(
+            stage.path(),
+            snapshot.index + 1,
+            64 * 1024 * 1024,
+            SyncLevel::Data,
+        )?;
+        visit_entries(source, Some(snapshot.index), Some(commit), |entry| {
+            if entry.kind != EntryKind::Normal
+                || entry.term < last_term
+                || entry.term > hard_state.term
+            {
+                return Err(corrupt(
+                    "invalid entry kind or term in committed Raft suffix",
+                ));
+            }
+            last_term = entry.term;
+            writer.write_entry(entry.index, entry.term, entry.kind, &entry.payload)
+        })?;
+        writer.force()?;
+    }
+    write_hard_state(
+        stage.path(),
+        HardState {
+            term: hard_state.term,
+            vote: 0,
+            commit,
+        },
+    )?;
+
+    // Reserve the name exclusively before replacing the empty directory with
+    // the completed archive. A failed or interrupted read leaves no seed.
+    fs::create_dir(destination)?;
+    if let Err(error) = fs::rename(stage.path(), destination) {
+        let _ = fs::remove_dir(destination);
+        return Err(error.into());
+    }
+    File::open(parent)?.sync_all()?;
+    Ok((snapshot.index, commit))
 }
 
 fn snapshot_path(dir: &Path, seq: u64) -> PathBuf {

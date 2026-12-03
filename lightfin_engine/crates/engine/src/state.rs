@@ -188,6 +188,12 @@ impl CommandLog {
             .get(&venue)
             .map_or(1, |stream| stream.high_water.saturating_add(1))
     }
+
+    pub(crate) fn high_watermarks(&self) -> impl Iterator<Item = (VenueId, u64)> + '_ {
+        self.venues
+            .iter()
+            .map(|(&venue, stream)| (venue, stream.high_water))
+    }
 }
 
 /// Everything a snapshot must contain to reconstruct the engine.

@@ -722,7 +722,7 @@ impl Drop for Wal {
     }
 }
 
-struct SegmentWriter {
+pub(crate) struct SegmentWriter {
     dir: PathBuf,
     file: BufWriter<File>,
     size: u64,
@@ -733,7 +733,7 @@ struct SegmentWriter {
 }
 
 impl SegmentWriter {
-    fn open_new(
+    pub(crate) fn open_new(
         dir: &Path,
         start_seq: u64,
         max_size: u64,
@@ -782,7 +782,7 @@ impl SegmentWriter {
         Ok(())
     }
 
-    fn write_entry(
+    pub(crate) fn write_entry(
         &mut self,
         seq: u64,
         term: u64,
@@ -841,7 +841,7 @@ impl SegmentWriter {
     /// Forces data pages to storage unconditionally. Segment boundaries and
     /// control barriers use this so their guarantees do not weaken with the
     /// configured level.
-    fn force(&mut self) -> Result<(), WalError> {
+    pub(crate) fn force(&mut self) -> Result<(), WalError> {
         self.file.flush()?;
         self.file.get_ref().sync_data()?;
         Ok(())

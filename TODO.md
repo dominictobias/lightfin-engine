@@ -7,10 +7,10 @@ Learner rejoin remains unsupported. See [replication.md](lightfin_engine/docs/re
 
 ## Correctness and recovery
 
-- **Prove restore and reconciliation after loss of the cluster.** Retain
-  committed checkpoints and a log suffix off-cluster. Drill restoring them
-  into an isolated cluster and reconcile balances, open holds and gateway
-  sequence watermarks before reopening ingress.
+- **Roll out off-cluster retention and drill the deployed environment.**
+  Schedule captures on operations infrastructure and measure the recovery
+  point and time using the venue's independent reconciliation records.
+  Follow the [cluster recovery runbook](lightfin_engine/docs/cluster-recovery.md).
 
 ## Admin UI
 
@@ -25,9 +25,9 @@ realistic load with and without collection enabled.
   term, the committed WAL sequence, and the latest checkpoint's sequence
   and age. Show each venue-reported projection cursor, its lag behind the
   commit watermark, and whether the cursor has expired.
-- **Add recovery controls after the cluster restore drill.** Use the same
-  operator API for the UI and CLI to launch recovery jobs, show progress,
-  and audit who requested and approved each action. Support rebuilding a
+- **Add recovery controls.** Use the same operator API for the UI and CLI
+  to launch recovery jobs, show progress, and audit who requested and
+  approved each action. Support rebuilding a
   venue projection from a committed snapshot and restoring a cluster from
   an off-cluster checkpoint and WAL suffix. Run replay and reconciliation
   in the recovery workers. Request a fresh engine snapshot only when a
@@ -50,8 +50,10 @@ realistic load with and without collection enabled.
 
 ## Venue SDKs
 
-- **Add venue SDKs for more major programming languages.** Use the Go SDK as
-  a reference for protocol support, integration examples and tests.
+- **Defer additional venue SDKs until the venue-facing APIs stabilize.** Other
+  roadmap work may change the command protocol and feeds. When this work
+  resumes, use the Go SDK as the reference for protocol support, integration
+  examples and tests.
 
 ## Venue-managed derivatives
 

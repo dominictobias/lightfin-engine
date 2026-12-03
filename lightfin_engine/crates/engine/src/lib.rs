@@ -481,6 +481,16 @@ pub struct AccountSnapshot {
     pub open_orders: Vec<AccountOpenOrder>,
 }
 
+/// Sorted state for offline reconciliation at one committed WAL position.
+/// Absent balances and gateway watermarks have value zero.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reconciliation {
+    pub wal_sequence: u64,
+    pub balances: Vec<(AccountId, AssetId, Balance)>,
+    pub open_holds: Vec<(ReservationId, Reservation)>,
+    pub gateway_high_watermarks: Vec<(VenueId, u64)>,
+}
+
 /// One public resting order in a durable market snapshot.
 ///
 /// Account and reservation data are deliberately absent. Position in the
@@ -773,6 +783,23 @@ impl Engine {
             account,
             balances,
             open_orders,
+        })
+    }
+
+    /// Enumerates the complete committed ledger and gateway sequence streams.
+    pub fn reconciliation(&self) -> Result<Reconciliation, ReadError> {
+        let wal_sequence = self.committed_read_sequence()?;
+        let mut balances: Vec<_> = self.state.ledger.nonzero_balances().collect();
+        balances.sort_unstable_by_key(|&(account, asset, _)| (account, asset));
+        let mut open_holds: Vec<_> = self.state.ledger.reservations().collect();
+        open_holds.sort_unstable_by_key(|&(id, _)| id);
+        let mut gateway_high_watermarks: Vec<_> = self.state.commands().high_watermarks().collect();
+        gateway_high_watermarks.sort_unstable_by_key(|&(venue, _)| venue);
+        Ok(Reconciliation {
+            wal_sequence,
+            balances,
+            open_holds,
+            gateway_high_watermarks,
         })
     }
 

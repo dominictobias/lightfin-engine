@@ -157,6 +157,9 @@ entry, Raft advances the commit index and `commit_sequence()` allows its
 effects to become visible. Followers apply committed records through the same
 `EngineState::apply` path used by the leader.
 
+For loss of all voters, use the [cluster recovery runbook](cluster-recovery.md)
+to retain a checkpoint and its committed suffix and seed an isolated cluster.
+
 ## Elections and failover
 
 Randomized election timeouts are driven by the server polling loop. Pre-vote
