@@ -12,6 +12,21 @@ Learner rejoin remains unsupported. See [replication.md](lightfin_engine/docs/re
   into an isolated cluster and reconcile balances, open holds and gateway
   sequence watermarks before reopening ingress.
 
+## Admin UI
+
+- **Build a read-only admin dashboard.** Show the current leader and Raft
+  term, the committed WAL sequence, and the latest checkpoint's sequence
+  and age. Show each venue-reported projection cursor, its lag behind the
+  commit watermark, and whether the cursor has expired.
+- **Add recovery controls after the cluster restore drill.** Use the same
+  operator API for the UI and CLI to launch recovery jobs, show progress,
+  and audit who requested and approved each action. Support rebuilding a
+  venue projection from a committed snapshot and restoring a cluster from
+  an off-cluster checkpoint and WAL suffix. Restore into an isolated
+  cluster, show reconciliation results for balances, open holds, and
+  gateway sequence watermarks, and require explicit operator approval
+  before reopening ingress.
+
 ## Shared trading features
 
 - **Add durable market controls and live instrument lifecycle.** Start with
