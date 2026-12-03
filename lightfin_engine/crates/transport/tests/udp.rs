@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -15,8 +16,9 @@ use lightfin_protocol::{
     encode_request, frames,
 };
 use lightfin_transport::{
-    MarketDataPublisher, PrivateDataPublisher, RecoveryCursor, UdpServer, UdpServerConfig,
-    replay_private_events, replay_public_events,
+    MarketDataPublisher, PrivateDataPublisher, RecoveryCursor, ReplayError, UdpServer,
+    UdpServerConfig, replay_private_batch, replay_private_events, replay_public_batch,
+    replay_public_events,
 };
 
 const VENUE: &str = r#"
@@ -69,6 +71,64 @@ fn server(dir: &std::path::Path) -> UdpServer {
         },
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn bounded_replay_reports_progress_across_eventless_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = server(dir.path());
+    let sender = venue();
+    server.checkpoint().await.unwrap();
+    let snapshot = server.engine().account_snapshot(AccountId(44)).unwrap();
+    let first = snapshot.wal_sequence + 1;
+    exchange(&mut server, &sender, deposit(1, u128::from(engine::SCALE)));
+    exchange(&mut server, &sender, resting_sell(2, 1));
+    let log = server.engine().committed_log();
+    let one_record = NonZeroU64::new(1).unwrap();
+    let cursor = RecoveryCursor::after_record(snapshot.wal_sequence);
+
+    let page =
+        replay_public_batch(&log, cursor, one_record, |_| panic!("funding is private")).unwrap();
+    assert_eq!(page.through, first);
+    assert_eq!(page.committed_through, first + 1);
+    assert_eq!(page.result.records_read, 1);
+    assert_eq!(page.result.events_visited, 0);
+
+    let mut public = Vec::new();
+    let page = replay_public_batch(
+        &log,
+        RecoveryCursor::after_record(page.through),
+        one_record,
+        |event| public.push(event),
+    )
+    .unwrap();
+    assert_eq!(page.through, page.committed_through);
+    assert_eq!(public.len(), 1);
+    assert!(matches!(public[0].event, MarketEvent::OrderRested { .. }));
+
+    let mut private = Vec::new();
+    let mut after = cursor;
+    for sequence in first..=first + 1 {
+        let page =
+            replay_private_batch(&log, after, one_record, |event| private.push(event)).unwrap();
+        assert_eq!(page.through, sequence);
+        assert_eq!(page.result.records_read, 1);
+        after = RecoveryCursor::after_record(page.through);
+    }
+    assert_eq!(private.len(), 2);
+    assert!(matches!(private[0].event, AccountEvent::Funding { .. }));
+    assert!(matches!(private[1].event, AccountEvent::Reserved { .. }));
+
+    server.checkpoint().await.unwrap();
+    assert!(matches!(
+        replay_private_batch(&log, cursor, one_record, |_| panic!(
+            "expired cursor replayed"
+        )),
+        Err(ReplayError::CursorUnavailable { .. })
+    ));
+    let page = replay_private_batch(&log, after, one_record, |_| panic!("head is empty")).unwrap();
+    assert_eq!(page.through, first + 1);
+    assert_eq!(page.result.records_read, 0);
 }
 
 #[tokio::test]
@@ -425,6 +485,10 @@ fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
     assert_eq!(server.counters().commands_submitted, 2);
     assert_eq!(server.counters().malformed_datagrams, 1);
     assert_eq!(server.counters().unauthorized_requests, 1);
+    venue.set_nonblocking(false).unwrap();
+    venue
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     let mut bytes = [0; MAX_PACKED_DATAGRAM_LEN];
     let (len, _) = venue.recv_from(&mut bytes).unwrap();
     assert_eq!(
@@ -436,16 +500,7 @@ fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
     committed.store(2, Ordering::Release);
     let polled = server.poll(1_700_000_000_000).unwrap();
     assert_eq!(polled.sent, 2);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let received = loop {
-        match venue.recv_from(&mut bytes) {
-            Ok((received, _)) => break received,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(error) => panic!("receive failed: {error}"),
-        }
-        assert!(Instant::now() < deadline, "venue did not receive the acks");
-        std::thread::yield_now();
-    };
+    let (received, _) = venue.recv_from(&mut bytes).unwrap();
     let sequences: Vec<u64> = frames(&bytes[..received])
         .map(|frame| {
             let response = decode_response(frame.unwrap()).unwrap();
@@ -1226,6 +1281,19 @@ fn private_events_are_durable_replayable_and_support_balance_bootstrap() {
     .unwrap();
     assert_eq!(after_maker.len(), 4);
     assert_eq!(after_maker[0].event_index, 2);
+
+    let mut one_record = Vec::new();
+    let page = replay_private_batch(
+        &log,
+        RecoveryCursor::after_record(trade_wal - 1),
+        NonZeroU64::MIN,
+        |event| one_record.push(event),
+    )
+    .unwrap();
+    assert_eq!(page.through, trade_wal);
+    assert_eq!(page.result.records_read, 1);
+    assert!(one_record.len() > 1);
+    assert_eq!(one_record.len(), one_record[0].event_count as usize);
 
     let mut after_snapshot = Vec::new();
     replay_private_events(

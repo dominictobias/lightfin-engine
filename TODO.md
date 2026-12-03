@@ -7,11 +7,6 @@ Learner rejoin remains unsupported. See [replication.md](lightfin_engine/docs/re
 
 ## Correctness and recovery
 
-- **Ship a snapshot-to-live recovery reference for venue integrations.** Take
-  a snapshot at a committed sequence, replay in bounded batches, and rejoin
-  the live feed by cursor. Exercise UDP loss, epoch changes and expired
-  cursors. The Go example should apply each private WAL record and its cursor
-  in one transaction. The venue chooses the reliable transport.
 - **Prove restore and reconciliation after loss of the cluster.** Retain
   committed checkpoints and a log suffix off-cluster. Drill restoring them
   into an isolated cluster and reconcile balances, open holds and gateway

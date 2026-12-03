@@ -24,12 +24,14 @@ func main() {
 	market := flag.String("market-data-listen", "127.0.0.1:9101", "public feed address")
 	private := flag.String("private-data-listen", "127.0.0.1:9102", "private feed address")
 	path := flag.String("outbox", "venue.outbox", "durable command and result database for this engine")
+	recoverySocket := flag.String("recovery-socket", "", "Unix socket of the venue recovery example")
+	projectionPath := flag.String("projection", "venue.projection", "durable balance projection for this engine")
 	flag.Parse()
-	if err := run(strings.Split(*nodes, ","), *market, *private, *path); err != nil {
+	if err := run(strings.Split(*nodes, ","), *market, *private, *path, *recoverySocket, *projectionPath); err != nil {
 		log.Fatal(err)
 	}
 }
-func run(nodes []string, market, private, path string) error {
+func run(nodes []string, market, private, path, recoverySocket, projectionPath string) error {
 	c, err := lf.Dial(nodes)
 	if err != nil {
 		return err
@@ -51,7 +53,6 @@ func run(nodes []string, market, private, path string) error {
 	}
 	defer accountFeed.Close()
 	go printFeed("market", publicFeed)
-	go printFeed("private", accountFeed)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -66,6 +67,34 @@ func run(nodes []string, market, private, path string) error {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+	var projected *projection
+	var projectionError <-chan error
+	if recoverySocket == "" {
+		go printFeed("private", accountFeed)
+	} else {
+		projected, err = openProjection(projectionPath)
+		if err != nil {
+			return err
+		}
+		defer projected.db.Close()
+		r := recovery{source: unixRecovery(recoverySocket), store: projected}
+		if err := r.start(ctx); err != nil {
+			return fmt.Errorf("bootstrap private projection: %w", err)
+		}
+		failure := make(chan error, 1)
+		done := make(chan struct{})
+		projectionError = failure
+		go func() {
+			defer close(done)
+			failure <- r.follow(ctx, accountFeed)
+		}()
+		defer func() {
+			cancel()
+			accountFeed.Close()
+			<-done
+		}()
+	}
+	var lastCommand uint64
 	// Stable operation keys let the same demo restart and recover the original outcomes.
 	for _, order := range []struct {
 		venue            uint32
@@ -89,12 +118,19 @@ func run(nodes []string, market, private, path string) error {
 		for _, reply := range replies {
 			switch v := reply.(type) {
 			case *sbe.CommittedFunded:
+				lastCommand = max(lastCommand, v.WalSequence())
 				log.Printf("account %d funded, available %s (WAL %d)", order.account, amount(v.AvailableAfter()), v.WalSequence())
 			case *sbe.CommittedPlaced:
+				lastCommand = max(lastCommand, v.WalSequence())
 				log.Printf("order %d/%d %s, filled %s resting %s (WAL %d)", order.venue, v.OrderSequence(), v.Disposition(), fixed(v.FilledQuantity()), fixed(v.RestingQuantity()), v.WalSequence())
 			case *sbe.CommittedRejected:
 				return fmt.Errorf("venue %d rejected: %v (detail %d)", order.venue, v.Reason(), v.Detail())
 			}
+		}
+	}
+	if projected != nil {
+		if err := waitForProjection(ctx, projected, lastCommand, projectionError); err != nil {
+			return err
 		}
 	}
 	for _, account := range []uint64{44, 55} {
@@ -104,9 +140,37 @@ func run(nodes []string, market, private, path string) error {
 				return err
 			}
 			log.Printf("account %d asset %d available %s reserved %s (WAL %d)", account, asset, amount(b.Available()), amount(b.Reserved()), b.WalSequence())
+			if projected != nil {
+				balance, err := projected.balance(account, asset)
+				if err != nil {
+					return err
+				}
+				log.Printf("[projection] account %d asset %d available %s reserved %s", account, asset, formatAmount(&balance.available), formatAmount(&balance.reserved))
+			}
 		}
 	}
 	return nil
+}
+
+func waitForProjection(ctx context.Context, db *projection, target uint64, failed <-chan error) error {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		cursor, _, err := db.cursor()
+		if err != nil {
+			return err
+		}
+		if cursor >= target {
+			return nil
+		}
+		select {
+		case err := <-failed:
+			return fmt.Errorf("follow private feed: %w", err)
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for projection at WAL %d: %w", target, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 func printFeed(name string, f *lf.Feed) {
 	for {
@@ -132,8 +196,9 @@ func printFeed(name string, f *lf.Feed) {
 	}
 }
 func amount(a *sbe.Amount) string {
-	n := new(big.Int).SetUint64(a.Hi())
-	n.Lsh(n, 64).Or(n, new(big.Int).SetUint64(a.Lo()))
+	return formatAmount(wireAmount(a))
+}
+func formatAmount(n *big.Int) string {
 	return new(big.Rat).SetFrac(n, big.NewInt(scale)).FloatString(8)
 }
 func fixed(v uint64) string { return fmt.Sprintf("%d.%08d", v/scale, v%scale) }

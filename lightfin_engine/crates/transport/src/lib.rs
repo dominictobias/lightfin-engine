@@ -32,8 +32,8 @@ pub use private_data::{
     visit_private_events,
 };
 pub use replay::{
-    PrivateRecoveryEvent, RecoveryCursor, RecoveryEvent, ReplayError, ReplayResult,
-    replay_private_events, replay_public_events,
+    PrivateRecoveryEvent, RecoveryCursor, RecoveryEvent, ReplayBatch, ReplayError, ReplayResult,
+    replay_private_batch, replay_private_events, replay_public_batch, replay_public_events,
 };
 
 use gateway_access::GatewayAccess;
@@ -350,8 +350,8 @@ impl UdpServer {
     }
 
     /// Retunes both feeds to `stream_epoch`, restarting their packet
-    /// sequences so consumers resnapshot. Under replication the epoch is the
-    /// raft term, set when this node becomes leader. A no-op when unchanged.
+    /// sequences so consumers recover from their cursors. Under replication the
+    /// epoch is the raft term, set when this node becomes leader. A no-op when unchanged.
     pub fn set_stream_epoch(&mut self, stream_epoch: u64) {
         if let Some(publisher) = &mut self.market_data {
             publisher.set_stream_epoch(stream_epoch);

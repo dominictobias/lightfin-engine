@@ -110,9 +110,9 @@ business meaning.
 
 Public events use the same SBE framing followed by a stream epoch, packet
 sequence, WAL sequence, and event index. The packet sequence is contiguous
-within one publisher epoch and makes multicast loss immediately visible. A
-new epoch means the publisher restarted; consumers obtain a new snapshot and
-resume rather than comparing packet sequences across epochs.
+within one publisher epoch. A jump signals missing frames. A new epoch
+signals a publisher restart or leadership change. On either discontinuity,
+resume recovery from the last applied WAL cursor in the same WAL history.
 
 `(wal_sequence, event_index)` is the stable recovery coordinate. It avoids
 false gaps when a private funding command or rejection produces no public
@@ -130,11 +130,20 @@ or reservation data. Resume public replay with
 `RecoveryCursor::after_record(sequence)`. The embedding venue chooses the
 reliable snapshot and replay transport, such as HTTP or gRPC.
 
-Get an `Engine::committed_log()` handle from the engine and pass it to either
-replay helper. The handle can be cloned for a recovery worker. Each scan
-captures the current commit watermark and reads through that index. In a Raft
-cluster the watermark is the quorum commit index. If replay returns
-`CursorUnavailable`, take a new snapshot and resume from its completed record.
+Get an `Engine::committed_log()` handle from the engine and clone it for a
+recovery worker. `replay_public_batch` and `replay_private_batch` return a
+bounded range of complete WAL records and the commit watermark captured for
+that call. In a Raft cluster the watermark is the quorum commit index. Page
+from `RecoveryCursor::after_record(batch.through)`, even if the batch had no
+events. This advances past commands and Raft entries that produce no effects
+on the selected feed. If replay returns `CursorUnavailable`, take a new
+snapshot and resume from its completed record.
+
+Open the live socket before requesting the snapshot. Use the WAL sequence of
+the first received live event as the handoff point. Replay through at least
+that entire record, then skip buffered live events covered by the applied
+cursor. Check packet continuity on subsequent live events. On a gap or new
+epoch, repeat the handoff from the durable cursor.
 
 ## Private account state plane
 
@@ -152,9 +161,9 @@ infrastructure. Each event is one of:
 Private frames carry `stream_epoch`, contiguous `packet_sequence`,
 `wal_sequence`, `event_index`, and `event_count`. Every event with the same WAL
 sequence is one ACID engine transition. A projection buffers all
-`event_count` indexes and applies them in one database transaction, recording
-the coordinates as its idempotency key. It must never expose a partially
-applied WAL record.
+`event_count` indexes and applies them in one database transaction with the
+completed WAL cursor. Discard any partial live record before replaying from
+that cursor.
 
 Live private events are emitted only after their source record is durable.
 `visit_private_events` is the canonical record visitor used by both live
@@ -165,7 +174,10 @@ the consumer to stop applying live data and recover over a reliable channel.
 For bootstrap or repair, `Engine::account_snapshot(account)` returns every
 non-zero asset balance plus the account's open orders and exact remaining
 reservations, tagged with one durable WAL sequence. Resume private replay with
-`RecoveryCursor::after_record(sequence)`.
+`RecoveryCursor::after_record(sequence)`. The Go venue example shows a
+transactional balance projection using this handoff and cursor repair.
+[Run the Go recovery example](../../venue_go_example/README.md#recover-a-private-balance-projection)
+
 `Engine::durable_balance` and the unsequenced UDP balance request provide the
 same durable point-in-time guarantee for one account/asset pair. They return
 `EngineUnavailable` rather than exposing applied-but-not-yet-fsynced state.

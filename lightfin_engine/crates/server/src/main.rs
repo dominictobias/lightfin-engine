@@ -80,8 +80,8 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:0")]
     private_data_bind: SocketAddr,
 
-    /// Feed stream epoch. Consumers must re-snapshot when it changes, so it
-    /// must differ across restarts; the default is the start time in seconds.
+    /// Feed stream epoch. Consumers recover from their cursor when it changes.
+    /// Use a distinct epoch on restart. The default is the start time in seconds.
     #[arg(long)]
     stream_epoch: Option<u64>,
 
@@ -489,8 +489,7 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
             )?;
             server.swap_engine(leader);
             // The feed stream epoch is the raft term: a new leader is a new
-            // epoch, so consumers resnapshot and resume rather than trusting
-            // packet sequences across the leadership change.
+            // epoch, so consumers resume from their applied WAL cursor.
             server.set_stream_epoch(shared.term());
             serving = true;
             tracing::info!(

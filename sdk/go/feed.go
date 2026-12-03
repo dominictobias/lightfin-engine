@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"time"
 )
 
 // Event carries its packet coordinates and durable WAL coordinate.
@@ -48,6 +49,13 @@ func listen(addr string, private bool) (*Feed, error) {
 	return &Feed{conn: c, private: private}, nil
 }
 func (f *Feed) Close() error { return f.conn.Close() }
+
+// LocalAddr returns the feed's bound socket address.
+func (f *Feed) LocalAddr() net.Addr { return f.conn.LocalAddr() }
+
+// SetReadDeadline sets the deadline for socket reads. Already buffered frames
+// remain readable. A zero deadline clears it.
+func (f *Feed) SetReadDeadline(t time.Time) error { return f.conn.SetReadDeadline(t) }
 
 // Read returns an independently owned event, skipping duplicates within an epoch.
 // A gap or epoch change means projections must recover before applying more live events.
