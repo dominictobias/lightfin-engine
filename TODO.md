@@ -15,8 +15,9 @@ Learner rejoin remains unsupported. See [replication.md](lightfin_engine/docs/re
 ## Admin UI
 
 Run the UI, operator API, and recovery workers on separate operations
-infrastructure. The [read-only admin dashboard](lightfin_engine/docs/admin-dashboard.md)
-shows cluster and venue projection status from a shared collector cache.
+infrastructure. The [admin dashboard](lightfin_engine/docs/admin-dashboard.md)
+shows cluster, venue projection, and market catalog status from a shared
+collector cache. Authorized operators can manage market lifecycle.
 
 - **Add recovery controls.** Use the same operator API for the UI and CLI
   to launch recovery jobs, show progress, and audit who requested and
@@ -27,13 +28,6 @@ shows cluster and venue projection status from a shared collector cache.
   recovery job needs one. Restore into an isolated cluster, show
   reconciliation results for balances, open holds, and gateway sequence
   watermarks, and require explicit operator approval before reopening ingress.
-- **Manage market lifecycle from the dashboard.** Show the committed market
-  catalog and let authorized operators list, pause, resume, and retire
-  markets through the operator API. Use a dedicated gateway with the
-  `market_administration` grant. Show committed outcomes and rejections,
-  explain the paused and empty book requirement for retirement, and audit
-  who submitted each action and its committed WAL sequence.
-  See the [market lifecycle protocol](lightfin_engine/docs/protocol.md#market-lifecycle).
 
 ## Shared trading features
 

@@ -867,6 +867,7 @@ dependencies = [
  "lightfin-protocol",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tower-http",
 ]
@@ -936,6 +937,7 @@ dependencies = [
  "lightfin-engine",
  "lightfin-transport",
  "lightfin-wal",
+ "serde_json",
  "signal-hook",
  "tempfile",
  "tokio",

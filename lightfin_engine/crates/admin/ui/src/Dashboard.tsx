@@ -1,5 +1,6 @@
 import { Badge } from "./components/Badge";
 import { ClusterStatus } from "./components/ClusterStatus";
+import { Markets } from "./components/Markets";
 import { RaftVoters } from "./components/RaftVoters";
 import { VenueProjections } from "./components/VenueProjections";
 import { useStatus } from "./hooks/useStatus";
@@ -54,6 +55,7 @@ export function Dashboard() {
             : "Waiting for the first collector sample."}
         </p>
       )}
+      <Markets />
     </main>
   );
 }

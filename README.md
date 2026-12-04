@@ -55,6 +55,6 @@ Run the Rust test suite with `cargo test --workspace --release` from `lightfin_e
 
 - [Engine architecture and recovery](lightfin_engine/docs/engine.md)
 - [Raft replication, failover, and deployment](lightfin_engine/docs/replication.md)
-- [Read-only admin dashboard](lightfin_engine/docs/admin-dashboard.md)
+- [Admin dashboard](lightfin_engine/docs/admin-dashboard.md)
 - [Go SDK and C ABI](sdk/go/README.md)
 - [Go venue example](venue_go_example/README.md)

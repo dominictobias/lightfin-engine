@@ -7,10 +7,11 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::net::UdpSocket;
 
-use crate::Counter;
+use crate::{Counter, markets::Catalog};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 const MAX_REPORT_BYTES: u64 = 16 * 1024;
+const MAX_CATALOG_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Serialize)]
 pub(crate) struct Checkpoint {
@@ -49,7 +50,7 @@ pub(crate) struct ProjectionReport {
 pub(crate) async fn read_voter(address: SocketAddr, sequence: u64, log: &Path) -> VoterReading {
     let (health, entry) = tokio::join!(
         tokio::time::timeout(PROBE_TIMEOUT, probe(address, sequence)),
-        read_file::<JournalEntry>(log),
+        read_file::<JournalEntry>(log, MAX_REPORT_BYTES),
     );
     VoterReading {
         health: health.ok().flatten(),
@@ -91,20 +92,26 @@ async fn probe(address: SocketAddr, sequence: u64) -> Option<wire::EngineHealth>
 }
 
 pub(crate) async fn read_projection(path: &Path) -> Option<ProjectionReport> {
-    read_file(path).await
+    read_file(path, MAX_REPORT_BYTES).await
 }
 
-async fn read_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+pub(crate) async fn read_catalog(path: Option<&Path>) -> Option<Catalog> {
+    let report: Catalog = read_file(path?, MAX_CATALOG_BYTES).await?;
+    // Small clock offsets are fine; a future timestamp must not pin the cache.
+    (report.reported_at_ms <= crate::unix_ms() + 1_000).then_some(report)
+}
+
+async fn read_file<T: serde::de::DeserializeOwned>(path: &Path, max_bytes: u64) -> Option<T> {
     if !tokio::fs::metadata(path).await.ok()?.is_file() {
         return None;
     }
     let file = tokio::fs::File::open(path).await.ok()?;
     let mut bytes = Vec::new();
-    file.take(MAX_REPORT_BYTES + 1)
+    file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .await
         .ok()?;
-    if bytes.len() as u64 > MAX_REPORT_BYTES {
+    if bytes.len() as u64 > max_bytes {
         return None;
     }
     serde_json::from_slice(&bytes).ok()

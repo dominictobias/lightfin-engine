@@ -25,6 +25,8 @@
 //! CPU, its idle strategy, and its checkpoint cadence. It is not a throughput
 //! showcase - it is the smallest correct way to run the engine.
 
+mod catalog;
+
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
@@ -89,6 +91,10 @@ struct Args {
     /// WAL segments. Zero disables periodic checkpoints.
     #[arg(long, default_value = "30")]
     checkpoint_secs: u64,
+
+    /// Atomically publish a committed market catalog report to this file.
+    #[arg(long)]
+    market_catalog_report: Option<PathBuf>,
 
     /// Busy-poll for this long after the last command, ack, or applied record
     /// before falling back to `--idle-micros` sleeps. It should cover a
@@ -292,9 +298,11 @@ fn run_local(mut server: UdpServer, args: &Args, shutdown: &AtomicBool) -> anyho
         .context("building runtime")?;
     let mut idle = idle(args);
     let mut checkpoint = Every::secs(args.checkpoint_secs);
+    let mut catalog = catalog::Publisher::new(args.market_catalog_report.clone())?;
 
     while !shutdown.load(Ordering::Relaxed) {
         let polled = server.poll(now_millis())?;
+        catalog.poll(server.engine());
         if checkpoint.due() {
             let sequence = runtime
                 .block_on(server.checkpoint())
@@ -422,6 +430,7 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
     let mut quiesce_since: Option<Instant> = None;
     let mut stats = Every::secs(STATS_SECS);
     let mut max_pass = Duration::ZERO;
+    let mut catalog = catalog::Publisher::new(args.market_catalog_report.clone())?;
 
     while !shutdown.load(Ordering::Relaxed) {
         // Fail stop: without its consensus thread this node can neither
@@ -530,6 +539,11 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
             server
                 .apply_committed(entry.index, &entry.payload)
                 .context("applying committed record")?;
+        }
+        // Followers already apply only committed records. Capture the catalog
+        // there so allocating a copy stays off the matching leader's thread.
+        if !serving || args.peers.is_empty() {
+            catalog.poll(server.engine());
         }
 
         // A leader's engine runs speculatively ahead of the commit index, so

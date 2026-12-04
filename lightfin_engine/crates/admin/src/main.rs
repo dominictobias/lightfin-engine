@@ -1,3 +1,4 @@
+mod markets;
 mod sources;
 
 use std::collections::HashSet;
@@ -21,7 +22,7 @@ use tower_http::services::ServeDir;
 use sources::{Checkpoint, ProjectionReport, VoterReading};
 
 #[derive(Parser)]
-#[command(about = "Serve cached Lightfin Raft and venue projection status")]
+#[command(about = "Serve Lightfin cluster status and market administration")]
 struct Args {
     #[arg(long)]
     config: PathBuf,
@@ -39,6 +40,7 @@ struct Config {
     voters: Vec<Voter>,
     #[serde(default)]
     projections: Vec<Projection>,
+    market_administration: Option<markets::Config>,
 }
 
 #[derive(Deserialize)]
@@ -47,6 +49,7 @@ struct Voter {
     id: u64,
     command_address: SocketAddr,
     checkpoint_log: PathBuf,
+    market_catalog_report: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -84,13 +87,21 @@ impl Config {
 }
 
 // WAL indexes, Raft terms, and node IDs can exceed JavaScript's exact integer range.
-#[derive(Clone, Copy, Serialize)]
-#[serde(into = "String")]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(into = "String", try_from = "String")]
 struct Counter(u64);
 
 impl From<Counter> for String {
     fn from(counter: Counter) -> Self {
         counter.0.to_string()
+    }
+}
+
+impl TryFrom<String> for Counter {
+    type Error = std::num::ParseIntError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse().map(Self)
     }
 }
 
@@ -121,6 +132,8 @@ struct Sample {
     checkpoint: Option<Checkpoint>,
     voters: Vec<VoterStatus>,
     projections: Vec<ProjectionStatus>,
+    #[serde(skip)]
+    catalog: Option<Arc<markets::Catalog>>,
 }
 
 #[derive(Clone)]
@@ -146,7 +159,7 @@ fn unix_ms() -> u64 {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let config: Config = serde_json::from_slice(&std::fs::read(&args.config)?)
+    let mut config: Config = serde_json::from_slice(&std::fs::read(&args.config)?)
         .with_context(|| format!("reading {}", args.config.display()))?;
     config.validate()?;
     ensure!(
@@ -161,10 +174,33 @@ async fn main() -> Result<()> {
         current: Arc::default(),
         stale_after_ms: args.poll_seconds * 3_000,
     };
+    let catalog_configured = config
+        .voters
+        .iter()
+        .any(|voter| voter.market_catalog_report.is_some());
+    let operations = config
+        .market_administration
+        .take()
+        .map(|administration| {
+            ensure!(
+                args.bind.ip().is_loopback(),
+                "market administration requires a loopback bind behind a trusted proxy"
+            );
+            markets::Operations::open(administration, &config.voters)
+        })
+        .transpose()?;
+    let worker = operations
+        .clone()
+        .map(|operations| tokio::spawn(operations.run()));
     let app = Router::new()
         .route("/api/status", get(status))
-        .fallback_service(ServeDir::new(args.ui_dir))
-        .with_state(cache.clone());
+        .with_state(cache.clone())
+        .merge(markets::routes(
+            cache.clone(),
+            operations,
+            catalog_configured,
+        ))
+        .fallback_service(ServeDir::new(args.ui_dir));
     let interval = Duration::from_secs(args.poll_seconds);
     let collector = tokio::spawn(collect(config, cache, interval));
     eprintln!(
@@ -175,6 +211,9 @@ async fn main() -> Result<()> {
         .with_graceful_shutdown(shutdown())
         .await;
     collector.abort();
+    if let Some(worker) = worker {
+        worker.abort();
+    }
     result.context("serving dashboard")
 }
 
@@ -211,19 +250,33 @@ async fn status(State(cache): State<Cache>) -> impl IntoResponse {
 
 async fn collect(config: Config, cache: Cache, interval: Duration) {
     let mut sequence = unix_ms();
+    let mut catalog: Option<Arc<markets::Catalog>> = None;
     loop {
         sequence = sequence.wrapping_add(1);
         let mut probes = JoinSet::new();
         for (index, voter) in config.voters.iter().enumerate() {
             let address = voter.command_address;
             let log = voter.checkpoint_log.clone();
-            probes
-                .spawn(async move { (index, sources::read_voter(address, sequence, &log).await) });
+            let catalog_path = voter.market_catalog_report.clone();
+            probes.spawn(async move {
+                let (reading, report) = tokio::join!(
+                    sources::read_voter(address, sequence, &log),
+                    sources::read_catalog(catalog_path.as_deref()),
+                );
+                (index, reading, report)
+            });
         }
         let mut readings = vec![VoterReading::default(); config.voters.len()];
         while let Some(result) = probes.join_next().await {
-            if let Ok((index, reading)) = result {
+            if let Ok((index, reading, report)) = result {
                 readings[index] = reading;
+                if let Some(report) = report
+                    && catalog
+                        .as_ref()
+                        .is_none_or(|current| current.position() < report.position())
+                {
+                    catalog = Some(Arc::new(report));
+                }
             }
         }
         let health: Vec<_> = config
@@ -275,6 +328,7 @@ async fn collect(config: Config, cache: Cache, interval: Duration) {
             checkpoint,
             voters,
             projections,
+            catalog: catalog.clone(),
         };
         *cache.current.write().expect("sample cache") = Some(Arc::new(sample));
         tokio::time::sleep(interval).await;
