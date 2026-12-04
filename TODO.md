@@ -18,8 +18,6 @@ Run the UI, operator API, and recovery workers on separate operations
 infrastructure. The [read-only admin dashboard](lightfin_engine/docs/admin-dashboard.md)
 shows cluster and venue projection status from a shared collector cache.
 
-- **Measure dashboard collection overhead.** Compare committed throughput
-  and p99.9 latency under realistic load with collection off and on.
 - **Add recovery controls.** Use the same operator API for the UI and CLI
   to launch recovery jobs, show progress, and audit who requested and
   approved each action. Support rebuilding a

@@ -215,3 +215,55 @@ the cluster is idle. The second alternating trial's receiver missed 4,207
 of 16,777,216 private feed events (0.025%). The other trials received every
 expected event on both feeds. All trials had zero retransmitted command
 prefixes, leader redirects, and skipped checkpoints during load.
+
+## Dashboard collection overhead
+
+On 4 December 2026, three `c6id.2xlarge` voters ran in one cluster placement
+group in `us-east-1a`. A separate `c6i.large` operations host ran
+`lightfin-admin` when collection was on. All four used Amazon Linux 2023
+with kernel 6.18.65 and release binaries from `bcdbccf` built with Rust
+1.100.1. The voters used fresh XFS directories on instance-store NVMe for
+every trial. Voter 1 was the fixed leader and ran loadgen.
+
+Each trial used the [deep-book fixture](#deep-books-with-data-sync) with 32
+markets, 64 price levels per side, and 16 resting orders per level. The
+workload mixed cancels, fills, and replenishment. After seeding 65,536 orders
+and warming up for 131,072 commands, loadgen measured 16,777,216 committed
+commands at 1,024 in flight. The voters used `--sync-level data`,
+`--flush-micros 200`, `--max-batch 4096`, `--spin-micros 1000`, two-second
+checkpoints, and 32 MiB UDP receive buffers.
+
+Both packed feeds were enabled throughout. Voter 3 counted public events
+and the operations host counted private events. The private receiver
+published a benchmark projection report about once per second, using the
+last complete WAL record it could identify in the contiguous event stream.
+That report supplied a cursor and timestamp. Each voter forwarded its
+checkpoint journal records to the operations host for atomic replacement
+of the dashboard input file. Reporting and forwarding ran with collection
+off and on. Enabled trials used the default five-second collector interval
+and verified the samples through the local `/api/status` cache.
+
+| Trial | Collection | Committed commands/s | Send-to-commit p99.9 | Missing private events |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Off | 489,437 | 17.982 ms | 0 |
+| 2 | On | 466,990 | 18.623 ms | 0 |
+| 3 | On | 454,316 | 17.692 ms | 216 |
+| 4 | Off | 465,192 | 20.463 ms | 0 |
+| 5 | Off | 489,594 | 18.441 ms | 0 |
+| 6 | On | 486,012 | 17.733 ms | 0 |
+| 7 | On | 485,940 | 15.296 ms | 252 |
+| 8 | Off | 484,075 | 17.750 ms | 0 |
+
+Mean throughput was **482,075 commands/s off** and **473,315 on** (−1.8%).
+Mean trial p99.9 was **18.659 ms off** and **17.336 ms on** (−7.1%). Both
+differences were within the observed run-to-run spread. Across adjacent
+off/on pairs, the throughput change ranged from −4.6% to +0.4% and the
+p99.9 change ranged from −13.8% to +3.6%.
+
+All 28 collector samples during measured load contained health replies from
+all three voters, a checkpoint, and a projection cursor. Samples were
+5.001–5.006 seconds apart within each trial. Each trial expected 16,777,216
+public events and 25,165,824 private events. The public receiver saw every
+event. In trials 3 and 7, the reported cursor stopped at the first
+private-feed gap. All eight trials had zero retransmitted command prefixes,
+leader redirects, and skipped leader checkpoints during measured load.

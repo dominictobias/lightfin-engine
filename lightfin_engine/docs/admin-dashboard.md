@@ -102,3 +102,5 @@ Use the same representative order workload, warmup, in-flight window, and
 targets. Alternate off and on runs and record committed commands per second,
 send-to-commit p99.9, and the collector cadence. Use the load and reporting
 procedure in the [cluster benchmark runbook](ec2-cluster.md).
+The [EC2 comparison](performance-experiments.md#dashboard-collection-overhead)
+records the results at the default five-second interval.
