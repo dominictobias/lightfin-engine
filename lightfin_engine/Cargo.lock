@@ -912,6 +912,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "lightfin-engine",
  "lightfin-protocol",
  "lightfin-transport",
  "socket2",

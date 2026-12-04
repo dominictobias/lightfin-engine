@@ -1,8 +1,8 @@
-# EC2 performance experiments
+# Performance experiments
 
 These results record the implementation and workload for each experiment so
-future tuning can start from the measurements. See the [EC2 runbook](ec2-cluster.md)
-for the cluster setup and load generator.
+future tuning can start from the measurements. The [EC2 runbook](ec2-cluster.md)
+covers cluster setup and load generation on separate hosts.
 
 ## Public and private feed publishing
 
@@ -120,3 +120,98 @@ prefixes and zero leader redirects.
 Mean throughput fell 5.3% and mean p99.9 rose 16.8%. Commit `1fd141d`
 removed the TODO after the experiment. The matching thread still serializes
 checkpoints inline.
+
+## Deep books with data sync
+
+Use a fresh benchmark cluster and pass the same venue TOML to the server and
+`lightfin-loadgen --book-config`. The load generator funds two accounts in
+every configured asset and seeds both sides of every market. The lowest bid
+uses the market's minimum price (one tick when the collar has no floor), and
+the spread is one tick. Orders use the configured minimum quantity. Set
+`--levels` and `--orders-per-level` to size the book within the market's price
+collar and capacity.
+
+Each round visits every market. For each market it cancels and replaces an
+order away from the best price, fills one best-price maker, then replenishes
+the best price. Rounds alternate bid and ask sides. Each committed response
+must report the expected cancel, fill, or resting order. Funding, seeding,
+and warmup are excluded from the throughput and latency samples.
+
+Start all three voters with `--sync-level data --checkpoint-secs 2` and both
+feed destinations. Start a receiver for each feed before running loadgen.
+
+```sh
+lightfin-loadgen --target "$leader" --peers "$voters" \
+  --book-config benchmark.toml --levels 64 --orders-per-level 16 \
+  --warmup 65536 --commands 1572864 --in-flight 1024
+```
+
+To measure feed loss, decode packed datagrams and count unique feed packet
+sequences in the measured WAL range printed by loadgen. Use a single leader
+epoch and choose warmup and measured counts divisible by four. Expect one
+public event per measured command and six private events per four measured
+commands. Subtract the number of unique events received from the expected
+count to include missing events at either end of the window.
+
+Find `checkpoint requested` records on the leader with `applied` in the
+measured WAL range, then add `quiesce_micros` and `serialize_micros` to measure
+the intake pause. Check for skipped checkpoints. The corresponding `committed
+checkpoint published` record reports the consensus thread's WAL barrier and
+snapshot write separately.
+
+### Three-voter loopback results
+
+On 4 December 2026, three release-mode voters, loadgen, and both receivers ran
+on one Apple silicon Mac (`Mac16,6`, 16 CPUs, 64 GiB RAM, macOS 27.2.1).
+Each trial used fresh WAL directories, `--flush-micros 200 --max-batch 4096`,
+and the command above. The synthetic venue had 32 markets with distinct base
+assets and one shared quote asset. All markets used a 0.01 tick, a 0.0001 lot,
+a 0.01 minimum order, and capacity for 4,096 orders at 256 prices. The price
+floor for market `i` was `100 + 10 × i`, with IDs from 1 to 32 and no ceiling.
+Seeding placed 2,048 orders per market, or 65,536 in total.
+
+| Trial | Committed commands/s | Send-to-commit p99.9 | Missing public / private events | Leader intake pause p50 / max | Longest checkpoint barrier and snapshot write |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 23,218 | 616.3 ms | 0 / 0 | 25.5 / 80.1 ms | 59.8 ms |
+| 2 | 22,010 | 752.5 ms | 0 / 0 | 23.8 / 64.3 ms | 606.5 ms |
+
+Each trial received all 1,572,864 public events and 2,359,296 private events
+in its measured window. The leader completed 34 and 36 checkpoints during
+the measured windows, respectively. It skipped one checkpoint during the
+first trial's warmup. Loadgen retried eight and ten in-flight prefixes over
+the full trials and reported zero leader redirects. The figures describe
+the shared-host loopback and local storage setup.
+
+### Three-voter EC2 comparison
+
+On 4 December 2026, three `c6id.2xlarge` voters ran in one cluster placement
+group in `us-east-1a`, with Amazon Linux 2023, kernel `6.18.65`, and release
+binaries built with Rust `1.100.1`. Each voter used an XFS filesystem on its
+instance-store NVMe. Loadgen ran on voter 1, the fixed leader, and voter 3
+received both packed feeds over the LAN. Each run used fresh WAL directories,
+`--sync-level data --flush-micros 200 --max-batch 4096 --spin-micros 1000`,
+two-second checkpoints, and 32 MiB UDP receive buffers. Each measured
+8,388,608 commands after a 131,072-command warmup, at 1,024 in flight.
+
+All trials used the 32-market fixture above. The alternating control traded
+market 1 at price 110.63 and quantity 0.01. Both mixed workloads ran across
+all 32 markets with 16 resting orders per level and the same cancel, fill,
+and replenishment mix. The shallow workload used two levels per side (2,048
+resting orders in total), and the deep workload used 64 (65,536 total). Run
+order was alternating, shallow, deep, deep, shallow, alternating.
+
+| Workload | Committed commands/s | Send-to-commit p99.9 | Longest leader intake pause during load |
+| --- | ---: | ---: | ---: |
+| Alternating rest/fill | 516,162 / 497,018 | 11.949 / 12.170 ms | 5.223 / 6.593 ms |
+| Shallow mixed books | 517,553 / 484,431 | 11.965 / 12.273 ms | 5.754 / 7.141 ms |
+| Deep mixed books | 478,994 / 466,166 | 15.433 / 16.581 ms | 15.243 / 16.214 ms |
+
+The deep workload averaged **472,580 committed commands/s**, 5.7% below the
+shallow workload's 500,992. The mean of the two p99.9 readings rose 32%.
+The largest shallow and deep snapshots were 1.57 MB and 4.05 MB. Intake
+pauses include quiescing and serializing state on the leader and exclude
+checkpoint requests at the final measured WAL index, which can recur when
+the cluster is idle. The second alternating trial's receiver missed 4,207
+of 16,777,216 private feed events (0.025%). The other trials received every
+expected event on both feeds. All trials had zero retransmitted command
+prefixes, leader redirects, and skipped checkpoints during load.

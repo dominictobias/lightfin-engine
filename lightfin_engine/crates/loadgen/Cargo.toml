@@ -10,6 +10,7 @@ name = "lightfin-loadgen"
 path = "src/main.rs"
 
 [dependencies]
+engine = { package = "lightfin-engine", path = "../engine" }
 lightfin-protocol = { path = "../protocol" }
 lightfin-transport = { path = "../transport" }
 clap = { workspace = true }

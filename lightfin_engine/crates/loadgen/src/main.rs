@@ -4,7 +4,9 @@
 //! it funds two accounts, then drives an alternating maker/taker limit-order
 //! workload (each taker exactly fills the resting maker, so the book stays
 //! tiny and every command exercises match + settle) against a node's command
-//! plane, following `NotLeader` redirects. It measures **committed**
+//! plane, following `NotLeader` redirects. With `--book-config` it seeds deep
+//! two-sided books and runs a mix of cancels, fills, and resting orders across
+//! all configured markets. It measures **committed**
 //! throughput and send->commit latency — i.e. the quorum round trip that is the
 //! binding constraint once the matching path is off the critical path.
 //!
@@ -17,16 +19,18 @@
 //! and a `--price`/`--quantity` within that market's limits.
 
 use std::net::{SocketAddr, UdpSocket};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, anyhow, bail, ensure};
 use clap::Parser;
+use engine::{VenueConfig, parse_scaled};
 use lightfin_protocol as wire;
 use lightfin_transport::udp;
 
-/// The engine's fixed-point scale (1e8). Decimal `--price`/`--quantity` are
-/// converted to this, matching the venue config's conversion.
-const SCALE: u64 = 100_000_000;
+mod books;
+
+use books::Books;
 
 #[derive(Debug, Parser)]
 #[command(name = "lightfin-loadgen", about)]
@@ -66,19 +70,33 @@ struct Args {
     #[arg(long, default_value = "1.0")]
     quantity: String,
 
-    /// Maker (selling) account id.
+    /// Use the server's venue TOML to seed and trade all markets. Requires a
+    /// fresh benchmark cluster. Single-market price, quantity, and asset flags
+    /// apply only to the default alternating workload.
+    #[arg(long)]
+    book_config: Option<PathBuf>,
+
+    /// Number of price levels seeded per side in each market.
+    #[arg(long, default_value_t = 64, requires = "book_config")]
+    levels: u32,
+
+    /// Number of resting orders seeded at each price level.
+    #[arg(long, default_value_t = 16, requires = "book_config")]
+    orders_per_level: u32,
+
+    /// Account that supplies resting liquidity.
     #[arg(long, default_value_t = 1)]
     maker: u64,
 
-    /// Taker (buying) account id.
+    /// Account that takes resting liquidity.
     #[arg(long, default_value_t = 2)]
     taker: u64,
 
-    /// Place commands to measure (after warmup).
+    /// Commands to measure (after seeding and warmup).
     #[arg(long, default_value_t = 1_000_000)]
     commands: u64,
 
-    /// Place commands to send before starting the measurement, so the pipeline
+    /// Commands to send before starting the measurement, so the pipeline
     /// and any election have settled.
     #[arg(long, default_value_t = 50_000)]
     warmup: u64,
@@ -110,8 +128,31 @@ struct Args {
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let price = to_fixed(&args.price).context("parsing --price")?;
-    let quantity = to_fixed(&args.quantity).context("parsing --quantity")?;
+    let workload = if let Some(path) = &args.book_config {
+        ensure!(
+            args.maker != args.taker,
+            "--maker and --taker must differ for deep books"
+        );
+        let config =
+            VenueConfig::load(path).with_context(|| format!("loading {}", path.display()))?;
+        Workload::Deep(Books::new(config, args.levels, args.orders_per_level)?)
+    } else {
+        Workload::Alternating {
+            price: parse_scaled(&args.price).map_err(|error| anyhow!("--price: {error}"))?,
+            quantity: parse_scaled(&args.quantity)
+                .map_err(|error| anyhow!("--quantity: {error}"))?,
+        }
+    };
+    let funding = workload.funding(&args);
+    let first_seq = 1 + funding.len() as u64;
+    ensure!(
+        first_seq
+            .checked_add(workload.seed_orders())
+            .and_then(|seq| seq.checked_add(args.warmup))
+            .and_then(|seq| seq.checked_add(args.commands))
+            .is_some(),
+        "command sequences overflow u64",
+    );
 
     let socket = open_socket(args.sockbuf)?;
     let mut leader = args.target;
@@ -121,56 +162,135 @@ fn main() -> anyhow::Result<()> {
         args.peers.clone()
     };
 
-    // Fund both accounts (sequences 1 and 2). Huge deposits so nothing in the
-    // run can run out of inventory or cash.
-    let endowment = u128::MAX / 4;
     eprintln!("discovering leader and funding accounts…");
-    await_committed(&socket, &mut leader, &candidates, args.venue_id, 1, || {
-        wire::Request::Deposit(wire::Funding {
-            account_id: args.maker,
-            asset_id: args.base_asset,
-            amount: endowment,
-        })
-    })?;
-    await_committed(&socket, &mut leader, &candidates, args.venue_id, 2, || {
-        wire::Request::Deposit(wire::Funding {
-            account_id: args.taker,
-            asset_id: args.quote_asset,
-            amount: endowment,
-        })
-    })?;
+    for (index, deposit) in funding.into_iter().enumerate() {
+        await_funded(
+            &socket,
+            &mut leader,
+            &candidates,
+            args.venue_id,
+            1 + index as u64,
+            deposit,
+        )?;
+    }
     eprintln!("leader = {leader}; funded. driving load…");
+    if let Workload::Deep(books) = &workload {
+        books.describe();
+    }
 
-    let summary = run_load(&socket, &mut leader, &candidates, &args, price, quantity)?;
+    let summary = run_load(
+        &socket,
+        &mut leader,
+        &candidates,
+        &args,
+        &workload,
+        first_seq,
+    )?;
     summary.print();
     Ok(())
 }
 
-/// Builds the place command for place-index `i` (0-based): even is the maker's
-/// resting sell, odd is the taker's crossing buy. `sequence` is both the
-/// command sequence and the order sequence (so order ids are unique).
-fn place_request(args: &Args, price: u64, quantity: u64, i: u64, sequence: u64) -> wire::Request {
-    let maker = i.is_multiple_of(2);
-    wire::Request::Place(wire::PlaceOrder {
-        order_sequence: sequence,
-        account_id: if maker { args.maker } else { args.taker },
-        market_id: args.market_id,
-        side: if maker {
-            wire::Side::Sell
+enum Workload {
+    Alternating { price: u64, quantity: u64 },
+    Deep(Books),
+}
+
+impl Workload {
+    fn funding(&self, args: &Args) -> Vec<wire::Funding> {
+        let deposit = |account_id, asset_id| wire::Funding {
+            account_id,
+            asset_id,
+            amount: u128::MAX / 4,
+        };
+        match self {
+            Self::Alternating { .. } => vec![
+                deposit(args.maker, args.base_asset),
+                deposit(args.taker, args.quote_asset),
+            ],
+            Self::Deep(books) => books
+                .assets()
+                .into_iter()
+                .flat_map(|asset| [deposit(args.maker, asset), deposit(args.taker, asset)])
+                .collect(),
+        }
+    }
+
+    fn seed_orders(&self) -> u64 {
+        match self {
+            Self::Alternating { .. } => 0,
+            Self::Deep(books) => books.seed_orders(),
+        }
+    }
+
+    fn command(&self, args: &Args, first_seq: u64, sequence: u64) -> Command {
+        let (price, quantity) = match *self {
+            Self::Alternating { price, quantity } => (price, quantity),
+            Self::Deep(ref books) => return books.command(args, first_seq, sequence),
+        };
+        let maker = (sequence - first_seq).is_multiple_of(2);
+        let (account_id, side, disposition) = if maker {
+            (args.maker, wire::Side::Sell, wire::Disposition::Resting)
         } else {
-            wire::Side::Buy
-        },
-        order_type: wire::OrderType::Limit,
-        time_in_force: wire::TimeInForce::GoodTilCancelled,
-        post_only: false,
-        self_trade_prevention: false,
-        price,
-        quantity,
-    })
+            (args.taker, wire::Side::Buy, wire::Disposition::Filled)
+        };
+        Command::Place(
+            wire::PlaceOrder {
+                order_sequence: sequence,
+                account_id,
+                market_id: args.market_id,
+                side,
+                order_type: wire::OrderType::Limit,
+                time_in_force: wire::TimeInForce::GoodTilCancelled,
+                post_only: false,
+                self_trade_prevention: false,
+                price,
+                quantity,
+            },
+            disposition,
+        )
+    }
+}
+
+enum Command {
+    Place(wire::PlaceOrder, wire::Disposition),
+    Cancel(wire::CancelOrder),
+}
+
+impl Command {
+    fn request(self) -> wire::Request {
+        match self {
+            Self::Place(order, _) => wire::Request::Place(order),
+            Self::Cancel(order) => wire::Request::Cancel(order),
+        }
+    }
+
+    fn matches(self, outcome: wire::Outcome) -> bool {
+        match self {
+            Self::Place(order, disposition) => {
+                let (filled_quantity, resting_quantity) =
+                    if disposition == wire::Disposition::Filled {
+                        (order.quantity, 0)
+                    } else {
+                        (0, order.quantity)
+                    };
+                outcome
+                    == (wire::Outcome::Placed {
+                        order_sequence: order.order_sequence,
+                        filled_quantity,
+                        resting_quantity,
+                        disposition,
+                    })
+            }
+            Self::Cancel(order) => {
+                matches!(outcome, wire::Outcome::Cancelled { order_sequence, .. } if order_sequence == order.order_sequence)
+            }
+        }
+    }
 }
 
 struct Summary {
     measured: u64,
+    measured_wal_range: (u64, u64),
     elapsed: Duration,
     in_flight: u64,
     retransmits: u64,
@@ -190,6 +310,8 @@ impl Summary {
             self.measured, secs, rate
         );
         if !self.latencies_us.is_empty() {
+            let (first, last) = self.measured_wal_range;
+            println!("measured WAL sequences: {first}..={last}");
             // With a deep window this is latency *at load* — each command queues
             // behind up to `in_flight` others, so it tracks in_flight / rate.
             // For the unloaded send→commit round trip, run with --in-flight 1.
@@ -215,34 +337,35 @@ fn run_load(
     leader: &mut SocketAddr,
     candidates: &[SocketAddr],
     args: &Args,
-    price: u64,
-    quantity: u64,
+    workload: &Workload,
+    first_seq: u64,
 ) -> anyhow::Result<Summary> {
-    const FIRST_PLACE_SEQ: u64 = 3; // sequences 1,2 are the funding deposits.
-    let total = args.warmup + args.commands;
-    let last_seq = FIRST_PLACE_SEQ + total - 1;
-    let measure_from = FIRST_PLACE_SEQ + args.warmup;
+    let total = workload.seed_orders() + args.warmup + args.commands;
+    let last_seq = first_seq + total - 1;
+    let measure_from = last_seq + 1 - args.commands;
 
     let window = args.in_flight.max(1);
     let ring = (window * 2).next_power_of_two() as usize;
     let mask = ring - 1;
-    let mut sent_at: Vec<Instant> = vec![Instant::now(); ring];
+    let mut sent_at: Vec<Option<Instant>> = vec![None; ring];
     let mut acked: Vec<bool> = vec![false; ring];
 
-    // `base` is the next sequence we still need an ack for; everything below it
-    // is committed. `sent_upto` is the highest sequence put on the wire.
-    let mut base = FIRST_PLACE_SEQ;
-    let mut sent_upto = FIRST_PLACE_SEQ - 1;
+    // `base` is the next sequence we need an ack for. `sent_upto` can rewind
+    // on retry, while `highest_sent` lets us accept late acks for prior sends.
+    let mut base = first_seq;
+    let mut sent_upto = first_seq - 1;
+    let mut highest_sent = sent_upto;
 
     let mut latencies: Vec<u32> = Vec::with_capacity(args.commands.min(5_000_000) as usize);
     let mut measured: u64 = 0;
-    let mut measuring = false;
-    let mut measure_start = Instant::now();
+    let mut measured_wal_range = (0, 0);
+    let mut measure_start = None;
 
     let mut retransmits = 0u64;
     let mut not_leader = 0u64;
     let mut cand_idx = 0usize;
     let mut last_progress = Instant::now();
+    let mut last_retry = last_progress;
     let mut last_report = Instant::now();
 
     let per_datagram = args.frames_per_datagram.max(1);
@@ -269,28 +392,44 @@ fn run_load(
                         continue;
                     };
                     match frame.message {
-                        wire::Response::Committed { .. } => {
+                        wire::Response::Committed {
+                            wal_sequence,
+                            outcome,
+                        } => {
                             let seq = frame.sequence;
-                            if seq >= base && seq <= sent_upto && !acked[(seq as usize) & mask] {
-                                acked[(seq as usize) & mask] = true;
-                                if seq >= measure_from {
-                                    if !measuring {
-                                        measuring = true;
-                                        measure_start = Instant::now();
-                                    }
-                                    let us = sent_at[(seq as usize) & mask].elapsed().as_micros();
-                                    latencies.push(us.min(u32::MAX as u128) as u32);
+                            let slot = (seq as usize) & mask;
+                            if seq < base || seq > highest_sent || acked[slot] {
+                                continue;
+                            }
+                            let received_at = Instant::now();
+                            ensure!(
+                                workload.command(args, first_seq, seq).matches(outcome),
+                                "unexpected committed outcome for sequence {seq}: {outcome:?}",
+                            );
+                            acked[slot] = true;
+                            if seq >= measure_from {
+                                let us = (received_at - sent_at[slot].expect("command was sent"))
+                                    .as_micros();
+                                latencies.push(us.min(u32::MAX as u128) as u32);
+                                if seq == measure_from {
+                                    measured_wal_range.0 = wal_sequence;
+                                }
+                                if seq == last_seq {
+                                    measured_wal_range.1 = wal_sequence;
                                 }
                             }
                             // Advance the contiguous commit frontier.
-                            while base <= sent_upto && acked[(base as usize) & mask] {
-                                acked[(base as usize) & mask] = false;
+                            while base <= highest_sent && acked[(base as usize) & mask] {
+                                let slot = (base as usize) & mask;
+                                acked[slot] = false;
+                                sent_at[slot] = None;
                                 if base >= measure_from {
                                     measured += 1;
                                 }
                                 base += 1;
-                                last_progress = Instant::now();
+                                last_progress = received_at;
                             }
+                            sent_upto = sent_upto.max(base - 1);
                         }
                         wire::Response::NotApplied { expected_sequence } => {
                             // The node has a gap; rewind the send pointer so we
@@ -328,10 +467,14 @@ fn run_load(
         }
 
         // 2. If the commit frontier has stalled, resend the in-flight prefix.
-        if base <= last_seq && last_progress.elapsed() > stall {
+        ensure!(
+            base > last_seq || last_progress.elapsed() < Duration::from_secs(30),
+            "no commit progress for 30s starting at sequence {base}",
+        );
+        if base <= last_seq && last_progress.max(last_retry).elapsed() > stall {
             sent_upto = base - 1;
             retransmits += 1;
-            last_progress = Instant::now();
+            last_retry = Instant::now();
         }
 
         // 3. Fill the window: commands packed into datagrams, a batch of
@@ -350,12 +493,12 @@ fn run_load(
                     let frame = wire::Frame {
                         venue_id: args.venue_id,
                         sequence: seq,
-                        message: place_request(args, price, quantity, seq - FIRST_PLACE_SEQ, seq),
+                        message: workload.command(args, first_seq, seq).request(),
                     };
                     match wire::encode_request(&frame, &mut encoded[count][len..]) {
                         Ok(frame_len) => len += frame_len,
                         Err(wire::CodecError::BufferTooSmall) if frames > 0 => break,
-                        Err(e) => bail!("encoding place command: {e:?}"),
+                        Err(e) => bail!("encoding command {seq}: {e:?}"),
                     }
                     frames += 1;
                     seq += 1;
@@ -368,18 +511,21 @@ fn run_load(
             for slot in 0..count {
                 datagrams[slot] = (&encoded[slot][..encoded_len[slot]], *leader);
             }
+            let now = Instant::now();
             let sent = match sender.send(socket, &datagrams[..count]) {
                 Ok(sent) => sent,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e).context("send"),
             };
             let commands: u64 = encoded_frames[..sent].iter().sum();
-            let now = Instant::now();
             for seq in sent_upto + 1..=sent_upto + commands {
-                sent_at[(seq as usize) & mask] = now;
-                acked[(seq as usize) & mask] = false;
+                sent_at[(seq as usize) & mask].get_or_insert(now);
             }
             sent_upto += commands;
+            highest_sent = highest_sent.max(sent_upto);
+            if sent_upto >= measure_from {
+                measure_start.get_or_insert(now);
+            }
             if sent < count {
                 break; // The socket buffer is full; drain acks first.
             }
@@ -387,7 +533,7 @@ fn run_load(
 
         // 4. Periodic progress line.
         if last_report.elapsed() >= Duration::from_secs(1) {
-            let done = base.saturating_sub(FIRST_PLACE_SEQ);
+            let done = base - first_seq;
             eprintln!(
                 "  committed {done}/{total} (in-flight {})",
                 sent_upto + 1 - base
@@ -396,13 +542,10 @@ fn run_load(
         }
     }
 
-    let elapsed = if measuring {
-        measure_start.elapsed()
-    } else {
-        Duration::from_secs(0)
-    };
+    let elapsed = measure_start.map_or(Duration::ZERO, |started| last_progress - started);
     Ok(Summary {
         measured,
+        measured_wal_range,
         elapsed,
         in_flight: window,
         retransmits,
@@ -411,16 +554,16 @@ fn run_load(
     })
 }
 
-/// Sends `build()` as `(venue, sequence)` and blocks until it commits, handling
+/// Sends a deposit as `(venue, sequence)` and blocks until it commits, handling
 /// `NotLeader` (switch leader / rotate candidates) and transient
 /// `EngineUnavailable`. Used for funding and leader discovery.
-fn await_committed(
+fn await_funded(
     socket: &UdpSocket,
     leader: &mut SocketAddr,
     candidates: &[SocketAddr],
     venue_id: u32,
     sequence: u64,
-    build: impl Fn() -> wire::Request,
+    funding: wire::Funding,
 ) -> anyhow::Result<()> {
     let mut send_buf = [0u8; wire::MAX_COMMAND_DATAGRAM_LEN];
     let mut recv_buf = [0u8; wire::MAX_PACKED_DATAGRAM_LEN];
@@ -431,7 +574,7 @@ fn await_committed(
         let frame = wire::Frame {
             venue_id,
             sequence,
-            message: build(),
+            message: wire::Request::Deposit(funding),
         };
         let len = wire::encode_request(&frame, &mut send_buf)
             .map_err(|e| anyhow!("encoding command: {e:?}"))?;
@@ -457,7 +600,15 @@ fn await_committed(
                             continue;
                         }
                         match response.message {
-                            wire::Response::Committed { .. } => return Ok(()),
+                            wire::Response::Committed {
+                                outcome: wire::Outcome::Funded { .. },
+                                ..
+                            } => return Ok(()),
+                            wire::Response::Committed { outcome, .. } => {
+                                bail!(
+                                    "unexpected funding outcome for sequence {sequence}: {outcome:?}"
+                                );
+                            }
                             // expected past us ⇒ already applied on an earlier try.
                             wire::Response::NotApplied { expected_sequence }
                                 if expected_sequence > sequence =>
@@ -508,32 +659,6 @@ fn open_socket(bufsize: usize) -> anyhow::Result<UdpSocket> {
     socket.bind(&"0.0.0.0:0".parse::<SocketAddr>().unwrap().into())?;
     socket.set_nonblocking(true)?;
     Ok(socket.into())
-}
-
-/// Parses a decimal string into engine 1e8 fixed point (e.g. "1000.00" ->
-/// 100_000_000_000). Rejects more than 8 fractional digits.
-fn to_fixed(input: &str) -> anyhow::Result<u64> {
-    let (int_part, frac_part) = match input.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (input, ""),
-    };
-    if frac_part.len() > 8 {
-        bail!("{input}: more than 8 fractional digits");
-    }
-    let int: u64 = int_part
-        .parse()
-        .with_context(|| format!("integer part of {input}"))?;
-    let frac: u64 = if frac_part.is_empty() {
-        0
-    } else {
-        let padded = format!("{frac_part:0<8}");
-        padded
-            .parse()
-            .with_context(|| format!("fractional part of {input}"))?
-    };
-    int.checked_mul(SCALE)
-        .and_then(|scaled| scaled.checked_add(frac))
-        .ok_or_else(|| anyhow!("{input}: value too large for the engine's u64 fixed point"))
 }
 
 fn percentile(sorted_us: &[u32], p: f64) -> u32 {
