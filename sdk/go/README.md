@@ -28,6 +28,13 @@ Use one outbox per engine deployment and one sequencer per venue ID. A batch hol
 
 Configure each gateway's venue ID, source IPs and permissions on every engine node. The client returns a `RefusedError` with code `Unauthorized` when the engine refuses a request under these grants. [Gateway permissions](../../lightfin_engine/docs/protocol.md#gateway-permissions)
 
+A gateway with `market_administration` can append `Batch.ListMarket` and
+`Batch.SetMarketStatus` commands. Persist the encoded command bytes with the
+original sequence and use `Exchange`, or pass the encoded templates through
+`Outbox.SubmitFrames` for sequencing and persistence. Successful replies
+decode as `*sbe.CommittedMarketChanged`. Public feed consumers receive
+`*sbe.MarketListed` and `*sbe.MarketStatusChanged`. [Market lifecycle](../../lightfin_engine/docs/protocol.md#market-lifecycle)
+
 `ListenMarket` and `ListenPrivate` return typed events backed by their receive bytes. A gap or epoch change means the consumer needs its recovery path before applying further live events. Apply a private WAL record only after receiving all of its events. [Protocol contract](../../lightfin_engine/docs/protocol.md) · [Go snapshot-to-live recovery example](../../venue_go_example/README.md#recover-a-private-balance-projection)
 
 ## Native ABI and other languages

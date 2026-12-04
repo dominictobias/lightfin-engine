@@ -9,6 +9,7 @@
 //! A trade has one durable boundary: the complete transition either survived
 //! or it did not.
 
+use crate::Market;
 use crate::accounting::{
     AccountId, Amount, AssetId, CommandId, MarketId, OrderId, Price, Quantity, ReservationId,
 };
@@ -129,6 +130,39 @@ pub struct FundingRecord {
     pub amount: Amount,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum MarketStatus {
+    Active = 1,
+    Paused = 2,
+    Retired = 3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MarketChange {
+    List(Market),
+    SetStatus {
+        market_id: MarketId,
+        status: MarketStatus,
+    },
+}
+
+impl MarketChange {
+    pub fn market_id(&self) -> MarketId {
+        match self {
+            Self::List(market) => market.id,
+            Self::SetStatus { market_id, .. } => *market_id,
+        }
+    }
+
+    pub fn status(&self) -> MarketStatus {
+        match self {
+            Self::List(_) => MarketStatus::Active,
+            Self::SetStatus { status, .. } => *status,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Record {
     /// Always the first record in a fresh log. Binds the directory to a venue
@@ -146,6 +180,10 @@ pub enum Record {
         cmd_id: CommandId,
         rejection: Rejection,
     },
+    MarketChanged {
+        cmd_id: CommandId,
+        change: MarketChange,
+    },
 }
 
 impl Record {
@@ -155,7 +193,7 @@ impl Record {
             Record::Placed(record) => Some(record.cmd_id),
             Record::Cancelled(record) => Some(record.cmd_id),
             Record::Deposited(record) | Record::Withdrawn(record) => Some(record.cmd_id),
-            Record::Rejected { cmd_id, .. } => Some(*cmd_id),
+            Record::Rejected { cmd_id, .. } | Record::MarketChanged { cmd_id, .. } => Some(*cmd_id),
         }
     }
 }

@@ -265,7 +265,7 @@ pub fn visit_private_events(
                 amount: funding.amount,
             });
         }
-        Record::Binding { .. } | Record::Rejected { .. } => {}
+        Record::Binding { .. } | Record::Rejected { .. } | Record::MarketChanged { .. } => {}
     }
     debug_assert_eq!(index, count);
     Ok(index as usize)
@@ -284,7 +284,7 @@ fn private_event_count(record: &Record) -> Result<u32, PrivatePublishError> {
             .and_then(|count| count.checked_add(usize::from(placed.taker_release.is_some())))
             .ok_or(PrivatePublishError::TooManyEvents)?,
         Record::Cancelled(_) | Record::Deposited(_) | Record::Withdrawn(_) => 1,
-        Record::Binding { .. } | Record::Rejected { .. } => 0,
+        Record::Binding { .. } | Record::Rejected { .. } | Record::MarketChanged { .. } => 0,
     };
     u32::try_from(count).map_err(|_| PrivatePublishError::TooManyEvents)
 }

@@ -106,6 +106,10 @@ func requests(data []byte) (items []item, venue uint32, first uint64, err error)
 			id = v
 		case *sbe.Withdraw:
 			id = v
+		case *sbe.ListMarket:
+			id = v
+		case *sbe.SetMarketStatus:
+			id = v
 		case *sbe.HealthRequest:
 			id = v
 		case *sbe.BalanceRequest:
@@ -271,6 +275,8 @@ func matches(request, reply uint16) bool {
 		return reply == sbe.BalanceResponseSbeTemplateID
 	case sbe.PlaceSbeTemplateID:
 		return reply == sbe.CommittedPlacedSbeTemplateID || reply == sbe.CommittedRejectedSbeTemplateID
+	case sbe.ListMarketSbeTemplateID, sbe.SetMarketStatusSbeTemplateID:
+		return reply == sbe.CommittedMarketChangedSbeTemplateID || reply == sbe.CommittedRejectedSbeTemplateID
 	case sbe.CancelSbeTemplateID:
 		return reply == sbe.CommittedCancelledSbeTemplateID || reply == sbe.CommittedRejectedSbeTemplateID
 	default:
@@ -377,6 +383,8 @@ func ReplyCapacity(data []byte) (int, error) {
 			size = sbe.CommittedPlacedSbeBlockLength
 		case sbe.CancelSbeTemplateID:
 			size = sbe.CommittedCancelledSbeBlockLength
+		case sbe.ListMarketSbeTemplateID, sbe.SetMarketStatusSbeTemplateID:
+			size = sbe.CommittedMarketChangedSbeBlockLength
 		case sbe.HealthRequestSbeTemplateID:
 			size = sbe.HealthResponseSbeBlockLength
 		case sbe.BalanceRequestSbeTemplateID:

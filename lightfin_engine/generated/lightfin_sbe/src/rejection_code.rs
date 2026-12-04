@@ -19,6 +19,11 @@ pub enum RejectionCode {
     InvalidAmount = 0x10_u8,
     BalanceOverflow = 0x11_u8,
     OrderWorkLimit = 0x12_u8,
+    MarketUnavailable = 0x13_u8,
+    DuplicateMarket = 0x14_u8,
+    InvalidMarketDefinition = 0x15_u8,
+    InvalidMarketTransition = 0x16_u8,
+    MarketHasOpenOrders = 0x17_u8,
     #[default]
     NullVal = 0xff_u8,
 }
@@ -44,6 +49,11 @@ impl From<u8> for RejectionCode {
             0x10_u8 => Self::InvalidAmount,
             0x11_u8 => Self::BalanceOverflow,
             0x12_u8 => Self::OrderWorkLimit,
+            0x13_u8 => Self::MarketUnavailable,
+            0x14_u8 => Self::DuplicateMarket,
+            0x15_u8 => Self::InvalidMarketDefinition,
+            0x16_u8 => Self::InvalidMarketTransition,
+            0x17_u8 => Self::MarketHasOpenOrders,
             _ => Self::NullVal,
         }
     }
@@ -70,6 +80,11 @@ impl From<RejectionCode> for u8 {
             RejectionCode::InvalidAmount => 0x10_u8,
             RejectionCode::BalanceOverflow => 0x11_u8,
             RejectionCode::OrderWorkLimit => 0x12_u8,
+            RejectionCode::MarketUnavailable => 0x13_u8,
+            RejectionCode::DuplicateMarket => 0x14_u8,
+            RejectionCode::InvalidMarketDefinition => 0x15_u8,
+            RejectionCode::InvalidMarketTransition => 0x16_u8,
+            RejectionCode::MarketHasOpenOrders => 0x17_u8,
             RejectionCode::NullVal => 0xff_u8,
         }
     }
@@ -98,6 +113,11 @@ impl core::str::FromStr for RejectionCode {
             "InvalidAmount" => Ok(Self::InvalidAmount),
             "BalanceOverflow" => Ok(Self::BalanceOverflow),
             "OrderWorkLimit" => Ok(Self::OrderWorkLimit),
+            "MarketUnavailable" => Ok(Self::MarketUnavailable),
+            "DuplicateMarket" => Ok(Self::DuplicateMarket),
+            "InvalidMarketDefinition" => Ok(Self::InvalidMarketDefinition),
+            "InvalidMarketTransition" => Ok(Self::InvalidMarketTransition),
+            "MarketHasOpenOrders" => Ok(Self::MarketHasOpenOrders),
             _ => Ok(Self::NullVal),
         }
     }
@@ -124,6 +144,11 @@ impl core::fmt::Display for RejectionCode {
             Self::InvalidAmount => write!(f, "InvalidAmount"),
             Self::BalanceOverflow => write!(f, "BalanceOverflow"),
             Self::OrderWorkLimit => write!(f, "OrderWorkLimit"),
+            Self::MarketUnavailable => write!(f, "MarketUnavailable"),
+            Self::DuplicateMarket => write!(f, "DuplicateMarket"),
+            Self::InvalidMarketDefinition => write!(f, "InvalidMarketDefinition"),
+            Self::InvalidMarketTransition => write!(f, "InvalidMarketTransition"),
+            Self::MarketHasOpenOrders => write!(f, "MarketHasOpenOrders"),
             Self::NullVal => write!(f, "NullVal"),
         }
     }

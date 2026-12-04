@@ -141,8 +141,9 @@ a self-trade-prevented cancellation.
 
 1. Load the latest snapshot, if any.
 2. Verify the venue fingerprint. A mismatch fails closed.
-3. Rebuild every book by inserting open orders in `(priority_sequence,
-   order_id)` order - the exact order they gained priority.
+3. Restore market definitions and statuses from the snapshot and bootstrap
+   configuration, then rebuild books by inserting open orders in
+   `(priority_sequence, order_id)` order.
 4. Replay every record after the snapshot through `apply`.
 5. Open the WAL writer and, on a fresh directory, write the binding record.
 
@@ -164,9 +165,10 @@ and obtain replay over a venue-supplied reliable connection.
 
 Public recovery starts from `Engine::market_snapshot(market_id)`, a complete
 L3 book tagged with its durable WAL sequence, then resumes
-`replay_public_events` after that record. The snapshot contains only public
-order ids, prices, and remaining quantities; bids and asks are in exact
-price/time priority. Private recovery similarly starts from
+`replay_public_events` after that record. The snapshot includes market status,
+public order IDs, prices, and remaining quantities. Bids and asks are in exact
+price/time priority. `Engine::market_catalog()` provides the committed market
+definitions and statuses for discovery. Private recovery starts from
 `Engine::account_snapshot(account)` and resumes `replay_private_events`.
 
 The server exposes `UdpServer::checkpoint` so a long-running embedding process
@@ -177,12 +179,18 @@ or send pending durable output; the next `poll` preserves normal WAL order.
 ## Durable state identity
 
 The WAL directory is bound to a BLAKE3 fingerprint of a schema tag, the
-`venue_id`, and every market's complete definition (id, symbol, asset ids,
+`venue_id`, and the bootstrap market definitions (id, symbol, asset IDs,
 tick, lot, minimum, limits, capacities). Startup compares before serving.
 
-Runtime-only changes - WAL tuning, the command window - do not alter the
-binding. Changing `venue_id`, adding/removing a market, or changing any market
-field is an incompatible state change requiring a drain and reseed:
+Use [sequenced market commands](protocol.md#market-lifecycle) to list, pause,
+resume, or retire markets on an existing WAL. Keep the bootstrap market
+configuration with that WAL for restart and restore. WAL records and
+checkpoints carry live definitions and statuses. Listing allocates a new
+book at its configured capacity on the engine writer. Retirement releases
+that book's storage after its orders are cancelled or filled.
+
+Changes to `venue_id` or the bootstrap market definitions require a drain
+and reseed:
 
 1. Stop ingress; cancel every open order through the normal command path.
 2. Stop the process and archive the WAL directory as an immutable audit

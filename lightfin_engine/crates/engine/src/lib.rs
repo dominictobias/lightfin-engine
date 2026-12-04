@@ -60,7 +60,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::Duration;
 
-use ahash::AHashMap;
 use matching::{Fill, IncomingOrder, MatchError, OrderKind, OrderSide};
 pub use wal::SyncLevel;
 use wal::{DurabilityFuture, DurableWatermark, Wal, WalConfig};
@@ -75,7 +74,7 @@ pub use config::{
 };
 pub use error::{EngineError, ReadError, Rejection};
 pub use matching::OrderSide as Side;
-pub use record::{Disposition, OrderType, Record, TimeInForce};
+pub use record::{Disposition, MarketChange, MarketStatus, OrderType, Record, TimeInForce};
 pub use state::{EngineState, Lookup, OpenOrder, Outcome};
 
 use record::{CancelledRecord, FundingRecord, PlacedRecord, RecordedFill};
@@ -92,13 +91,17 @@ pub const MAX_MAKER_VISITS_PER_ORDER: usize = 256;
 /// Maximum encoded WAL payload of a newly planned placement.
 pub const MAX_PLACED_RECORD_BYTES: usize = 8 * 1024;
 
-/// A venue order-entry request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A sequenced venue command.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Place(PlaceOrder),
     Cancel(CancelOrder),
     Deposit(Funding),
     Withdraw(Funding),
+    Market {
+        cmd_id: CommandId,
+        change: MarketChange,
+    },
 }
 
 impl Command {
@@ -107,6 +110,7 @@ impl Command {
             Command::Place(place) => place.cmd_id,
             Command::Cancel(cancel) => cancel.cmd_id,
             Command::Deposit(funding) | Command::Withdraw(funding) => funding.cmd_id,
+            Command::Market { cmd_id, .. } => *cmd_id,
         }
     }
 }
@@ -420,7 +424,6 @@ impl EngineConfig {
 /// The engine. Single writer, single process, every market and account.
 pub struct Engine {
     venue: VenueConfig,
-    markets: AHashMap<MarketId, MarketMeta>,
     state: EngineState,
     books: Books,
     journal: Journal,
@@ -511,6 +514,7 @@ pub struct MarketSnapshotOrder {
 pub struct MarketSnapshot {
     pub wal_sequence: u64,
     pub market_id: MarketId,
+    pub status: MarketStatus,
     pub bids: Vec<MarketSnapshotOrder>,
     pub asks: Vec<MarketSnapshotOrder>,
 }
@@ -571,7 +575,6 @@ impl Engine {
             .validate()
             .map_err(|error| EngineError::Config(error.to_string()))?;
         let fingerprint = fingerprint(&config.venue);
-        let markets = market_meta(&config.venue);
 
         // Load the latest snapshot, then replay everything after it (up to
         // the committed bound in replicated mode). A snapshot is only ever
@@ -580,7 +583,7 @@ impl Engine {
         let mut state = match wal::load_latest_snapshot(&config.dir)? {
             Some(snapshot) => {
                 let sequence = snapshot.index;
-                let mut state: EngineState = postcard::from_bytes(&snapshot.payload)
+                let mut state: EngineState = EngineState::decode_snapshot(&snapshot.payload)
                     .map_err(|source| EngineError::Decode { sequence, source })?;
                 state.applied_through = sequence;
                 state
@@ -647,13 +650,12 @@ impl Engine {
                 continue;
             }
             state
-                .apply(&mut books, &markets, &record, sequence)
+                .apply(&mut books, &record, sequence)
                 .map_err(|reason| EngineError::Replay { sequence, reason })?;
         }
 
         let mut engine = Self {
             venue: config.venue,
-            markets,
             state,
             books,
             journal,
@@ -711,10 +713,7 @@ impl Engine {
                 configured: hex(&self.fingerprint),
             });
         }
-        if let Err(reason) = self
-            .state
-            .apply(&mut self.books, &self.markets, &record, sequence)
-        {
+        if let Err(reason) = self.state.apply(&mut self.books, &record, sequence) {
             self.poisoned = Some(sequence);
             return Err(EngineError::Replay { sequence, reason });
         }
@@ -803,14 +802,28 @@ impl Engine {
         })
     }
 
+    /// Returns market definitions and statuses at one committed WAL position.
+    pub fn market_catalog(&self) -> Result<(u64, Vec<(Market, MarketStatus)>), ReadError> {
+        let sequence = self.committed_read_sequence()?;
+        let mut markets: Vec<_> = self
+            .books
+            .markets()
+            .map(|market| (market.definition.clone(), market.status))
+            .collect();
+        markets.sort_unstable_by_key(|(definition, _)| definition.id);
+        Ok((sequence, markets))
+    }
+
     /// Builds a deterministic public order-book snapshot without exposing
     /// account ownership or collateral. This is a cold bootstrap/gap-repair
     /// path and deliberately allocates.
     pub fn market_snapshot(&self, market_id: MarketId) -> Result<MarketSnapshot, ReadError> {
-        if self.venue.market(market_id).is_none() {
-            return Err(ReadError::UnknownMarket(market_id));
-        }
         let wal_sequence = self.committed_read_sequence()?;
+        let status = self
+            .books
+            .market(market_id)
+            .ok_or(ReadError::UnknownMarket(market_id))?
+            .status;
         let mut bids: Vec<&OpenOrder> = Vec::new();
         let mut asks: Vec<&OpenOrder> = Vec::new();
         for order in self
@@ -840,6 +853,7 @@ impl Engine {
         Ok(MarketSnapshot {
             wal_sequence,
             market_id,
+            status,
             bids: bids.into_iter().map(public_order).collect(),
             asks: asks.into_iter().map(public_order).collect(),
         })
@@ -985,6 +999,10 @@ impl Engine {
             Command::Cancel(cancel) => self.plan_cancel(cancel),
             Command::Deposit(funding) => self.plan_funding(funding, true),
             Command::Withdraw(funding) => self.plan_funding(funding, false),
+            Command::Market { cmd_id, change } => self
+                .books
+                .validate_change(&change)
+                .map(|()| Record::MarketChanged { cmd_id, change }),
         };
         let record = match record {
             Ok(record) => record,
@@ -1029,10 +1047,7 @@ impl Engine {
         // against it; the caller owes the venue a `confirm()` before acking.
         // If applying our own record fails, the log and this process disagree
         // about what the record means - refuse to serve rather than continue.
-        if let Err(reason) = self
-            .state
-            .apply(&mut self.books, &self.markets, &record, sequence)
-        {
+        if let Err(reason) = self.state.apply(&mut self.books, &record, sequence) {
             self.poisoned = Some(sequence);
             return Err(EngineError::Replay { sequence, reason });
         }
@@ -1107,11 +1122,14 @@ impl Engine {
     /// plan - all without mutating anything.
     fn plan_place(&mut self, place: PlaceOrder, now_millis: u64) -> Result<Record, Rejection> {
         let market = self
-            .venue
+            .books
             .market(place.market_id)
             .ok_or(Rejection::UnknownMarket(place.market_id))?;
-        let meta = self.markets[&place.market_id];
-        validate_order(&place, market)?;
+        if market.status != MarketStatus::Active {
+            return Err(Rejection::MarketUnavailable(place.market_id));
+        }
+        let meta = MarketMeta::from(&market.definition);
+        validate_order(&place, &market.definition)?;
 
         // An order id that is still open anywhere on the venue cannot be
         // reused. The book below only detects a duplicate within its own
@@ -1153,10 +1171,7 @@ impl Engine {
             self_trade_prevention: place.self_trade_prevention,
         };
 
-        let book = self
-            .books
-            .get(place.market_id)
-            .ok_or(Rejection::UnknownMarket(place.market_id))?;
+        let book = market.book.as_ref().expect("active market has a book");
 
         let report = book
             .preview_fills_with_limit(incoming, &mut self.fills, MAX_MAKER_VISITS_PER_ORDER)
@@ -1262,7 +1277,7 @@ impl Engine {
         if sequence == 0 {
             return Ok(0);
         }
-        let bytes = postcard::to_allocvec(&self.state).map_err(EngineError::Encode)?;
+        let bytes = self.state.encode_snapshot().map_err(EngineError::Encode)?;
         wal::write_snapshot(&self.dir, sequence, wal.term(), &bytes)?;
         wal.compact_through(sequence)?;
         Ok(sequence)
@@ -1277,7 +1292,7 @@ impl Engine {
         if let Some(sequence) = self.poisoned {
             return Err(EngineError::Poisoned { sequence });
         }
-        let bytes = postcard::to_allocvec(&self.state).map_err(EngineError::Encode)?;
+        let bytes = self.state.encode_snapshot().map_err(EngineError::Encode)?;
         Ok((self.state.applied_through, bytes))
     }
 
@@ -1342,22 +1357,6 @@ fn map_match_error(error: MatchError) -> Rejection {
             unreachable!("the fill buffer covers the maker limit and the book is configured")
         }
     }
-}
-
-fn market_meta(venue: &VenueConfig) -> AHashMap<MarketId, MarketMeta> {
-    venue
-        .markets
-        .iter()
-        .map(|market| {
-            (
-                market.id,
-                MarketMeta {
-                    base_asset: market.base_asset_id,
-                    quote_asset: market.quote_asset_id,
-                },
-            )
-        })
-        .collect()
 }
 
 /// Binds a WAL directory to a venue and its exact market definitions.

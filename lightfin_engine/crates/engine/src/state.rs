@@ -12,47 +12,134 @@ use crate::accounting::{
     AccountId, Amount, AssetId, CommandId, Ledger, MarketId, OrderId, Price, Quantity,
     ReservationId, SCALE, VenueId,
 };
-use crate::config::VenueConfig;
+use crate::config::{Market, VenueConfig};
 use crate::matching::{MatchingConfig, OrderBook, OrderSide};
 use ahash::{AHashMap, AHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Rejection;
-use crate::record::{Disposition, PlacedRecord, Record};
+use crate::record::{Disposition, MarketChange, MarketStatus, PlacedRecord, Record};
 
-/// Static per-market facts settlement needs, resolved once at startup.
+/// The asset identities needed to settle a spot trade.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarketMeta {
     pub base_asset: AssetId,
     pub quote_asset: AssetId,
 }
 
-/// Every market's book, allocated to its configured capacity at startup.
+impl From<&Market> for MarketMeta {
+    fn from(market: &Market) -> Self {
+        Self {
+            base_asset: market.base_asset_id,
+            quote_asset: market.quote_asset_id,
+        }
+    }
+}
+
+const MARKET_SYMBOL_BYTES: usize = 24;
+const ASSET_SYMBOL_BYTES: usize = 16;
+// Limit the book allocation a single live listing can request on every voter.
+const MAX_LISTED_ORDERS: u32 = 1_000_000;
+const MAX_LISTED_LEVELS: u32 = 100_000;
+const MARKET_SNAPSHOT_HEADER: &[u8] = b"lightfin-markets\x01";
+
 pub struct Books {
-    books: AHashMap<MarketId, OrderBook>,
+    markets: AHashMap<MarketId, MarketBook>,
+}
+
+pub(crate) struct MarketBook {
+    pub definition: Market,
+    pub status: MarketStatus,
+    pub book: Option<OrderBook>,
+}
+
+impl MarketBook {
+    fn new(definition: Market, status: MarketStatus) -> Result<Self, String> {
+        let book = if status == MarketStatus::Retired {
+            None
+        } else {
+            Some(
+                OrderBook::new(MatchingConfig {
+                    max_orders: definition.max_orders as usize,
+                    max_price_levels: definition.max_price_levels as usize,
+                })
+                .map_err(|error| format!("market {}: {error:?}", definition.symbol))?,
+            )
+        };
+        Ok(Self {
+            definition,
+            status,
+            book,
+        })
+    }
 }
 
 impl Books {
-    pub fn new(venue: &VenueConfig) -> Result<Self, String> {
-        let mut books = AHashMap::with_capacity(venue.markets.len());
-        for market in &venue.markets {
-            let book = OrderBook::new(MatchingConfig {
-                max_orders: market.max_orders as usize,
-                max_price_levels: market.max_price_levels as usize,
-            })
-            .map_err(|error| format!("market {}: {error:?}", market.symbol))?;
-            books.insert(market.id, book);
-        }
-        Ok(Self { books })
+    pub(crate) fn market(&self, market_id: MarketId) -> Option<&MarketBook> {
+        self.markets.get(&market_id)
+    }
+
+    pub(crate) fn markets(&self) -> impl Iterator<Item = &MarketBook> {
+        self.markets.values()
     }
 
     pub fn get(&self, market_id: MarketId) -> Option<&OrderBook> {
-        self.books.get(&market_id)
+        self.market(market_id)?.book.as_ref()
     }
 
     pub fn get_mut(&mut self, market_id: MarketId) -> Option<&mut OrderBook> {
-        self.books.get_mut(&market_id)
+        self.markets.get_mut(&market_id)?.book.as_mut()
     }
+
+    pub(crate) fn validate_change(&self, change: &MarketChange) -> Result<(), Rejection> {
+        match change {
+            MarketChange::List(definition) => {
+                let id = definition.id;
+                let valid_name = |name: &str, max: usize| {
+                    !name.trim().is_empty() && name.len() <= max && !name.contains('\0')
+                };
+                if definition.validate().is_err()
+                    || !valid_name(&definition.symbol, MARKET_SYMBOL_BYTES)
+                    || !valid_name(&definition.base_asset, ASSET_SYMBOL_BYTES)
+                    || !valid_name(&definition.quote_asset, ASSET_SYMBOL_BYTES)
+                    || definition.max_orders > MAX_LISTED_ORDERS
+                    || definition.max_price_levels > MAX_LISTED_LEVELS
+                {
+                    return Err(Rejection::InvalidMarketDefinition(id));
+                }
+                if self.markets.contains_key(&id)
+                    || self
+                        .markets
+                        .values()
+                        .any(|market| market.definition.symbol == definition.symbol)
+                {
+                    return Err(Rejection::DuplicateMarket(id));
+                }
+            }
+            MarketChange::SetStatus { market_id, status } => {
+                let id = *market_id;
+                let market = self.market(id).ok_or(Rejection::UnknownMarket(id))?;
+                match (market.status, status) {
+                    (MarketStatus::Active, MarketStatus::Paused)
+                    | (MarketStatus::Paused, MarketStatus::Active) => {}
+                    (MarketStatus::Paused, MarketStatus::Retired) => {
+                        if self.get(id).is_some_and(|book| !book.is_empty()) {
+                            return Err(Rejection::MarketHasOpenOrders(id));
+                        }
+                    }
+                    _ => return Err(Rejection::InvalidMarketTransition(id)),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MarketOverride {
+    /// Absent for markets defined in the bootstrap configuration.
+    definition: Option<Market>,
+    status: MarketStatus,
 }
 
 /// An order this engine has accepted, reserved funds for, and left resting.
@@ -89,6 +176,10 @@ pub enum Outcome {
         available_after: Amount,
     },
     Rejected(Rejection),
+    MarketChanged {
+        market_id: MarketId,
+        status: MarketStatus,
+    },
 }
 
 /// Bounded per-venue dedupe.
@@ -210,6 +301,9 @@ pub struct EngineState {
     next_reservation: u64,
     /// Highest WAL sequence this state has applied.
     pub applied_through: u64,
+    // Stored in the versioned market snapshot payload.
+    #[serde(skip)]
+    market_overrides: AHashMap<MarketId, MarketOverride>,
 }
 
 impl EngineState {
@@ -221,7 +315,35 @@ impl EngineState {
             commands: CommandLog::new(command_window),
             next_reservation: 1,
             applied_through: 0,
+            market_overrides: AHashMap::new(),
         }
+    }
+
+    pub(crate) fn encode_snapshot(&self) -> Result<Vec<u8>, postcard::Error> {
+        if self.market_overrides.is_empty() {
+            return postcard::to_allocvec(self);
+        }
+        postcard::to_extend(
+            &(self, &self.market_overrides),
+            MARKET_SNAPSHOT_HEADER.to_vec(),
+        )
+    }
+
+    pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        if let Some(payload) = bytes.strip_prefix(MARKET_SNAPSHOT_HEADER) {
+            let ((mut state, overrides), remaining): ((Self, _), _) =
+                postcard::take_from_bytes(payload)?;
+            if !remaining.is_empty() {
+                return Err(postcard::Error::DeserializeBadEncoding);
+            }
+            state.market_overrides = overrides;
+            return Ok(state);
+        }
+        let (state, remaining) = postcard::take_from_bytes(bytes)?;
+        if !remaining.is_empty() {
+            return Err(postcard::Error::DeserializeBadEncoding);
+        }
+        Ok(state)
     }
 
     pub fn open_order(&self, order_id: &OrderId) -> Option<&OpenOrder> {
@@ -258,7 +380,30 @@ impl EngineState {
     /// the exact order they originally gained priority in, so a recovered
     /// book has byte-identical FIFO behaviour to the one that was lost.
     pub fn rebuild_books(&self, venue: &VenueConfig) -> Result<Books, String> {
-        let mut books = Books::new(venue)?;
+        let mut books = Books {
+            markets: AHashMap::with_capacity(venue.markets.len() + self.market_overrides.len()),
+        };
+        for definition in &venue.markets {
+            let status = self
+                .market_overrides
+                .get(&definition.id)
+                .map_or(MarketStatus::Active, |entry| entry.status);
+            books
+                .markets
+                .insert(definition.id, MarketBook::new(definition.clone(), status)?);
+        }
+        for (&id, entry) in &self.market_overrides {
+            if let Some(definition) = &entry.definition {
+                if definition.id != id || books.market(id).is_some() {
+                    return Err(format!("invalid listed market {id} in snapshot"));
+                }
+                books
+                    .markets
+                    .insert(id, MarketBook::new(definition.clone(), entry.status)?);
+            } else if books.market(id).is_none() {
+                return Err(format!("snapshot references unknown market {id}"));
+            }
+        }
         let mut ordered: Vec<&OpenOrder> = self.open_orders.values().collect();
         ordered.sort_unstable_by_key(|order| (order.priority_sequence, order.order_id));
         for order in ordered {
@@ -284,7 +429,6 @@ impl EngineState {
     pub fn apply(
         &mut self,
         books: &mut Books,
-        markets: &AHashMap<MarketId, MarketMeta>,
         record: &Record,
         sequence: u64,
     ) -> Result<(), String> {
@@ -294,7 +438,7 @@ impl EngineState {
                     return Err("binding record does not match the configured venue".to_string());
                 }
             }
-            Record::Placed(placed) => self.apply_placed(books, markets, placed, sequence)?,
+            Record::Placed(placed) => self.apply_placed(books, placed, sequence)?,
             Record::Cancelled(cancelled) => {
                 let open = self
                     .open_orders
@@ -364,6 +508,46 @@ impl EngineState {
                 self.commands.record(
                     funding.cmd_id,
                     Outcome::Funded { available_after },
+                    sequence,
+                );
+            }
+            Record::MarketChanged { cmd_id, change } => {
+                books
+                    .validate_change(change)
+                    .map_err(|error| error.to_string())?;
+                let market_id = change.market_id();
+                let status = change.status();
+                match change {
+                    MarketChange::List(definition) => {
+                        books
+                            .markets
+                            .insert(market_id, MarketBook::new(definition.clone(), status)?);
+                        self.market_overrides.insert(
+                            market_id,
+                            MarketOverride {
+                                definition: Some(definition.clone()),
+                                status,
+                            },
+                        );
+                    }
+                    MarketChange::SetStatus { .. } => {
+                        let market = books.markets.get_mut(&market_id).expect("validated market");
+                        market.status = status;
+                        if status == MarketStatus::Retired {
+                            market.book = None;
+                        }
+                        self.market_overrides
+                            .entry(market_id)
+                            .and_modify(|entry| entry.status = status)
+                            .or_insert(MarketOverride {
+                                definition: None,
+                                status,
+                            });
+                    }
+                }
+                self.commands.record(
+                    *cmd_id,
+                    Outcome::MarketChanged { market_id, status },
                     sequence,
                 );
             }
@@ -440,13 +624,16 @@ impl EngineState {
     fn apply_placed(
         &mut self,
         books: &mut Books,
-        markets: &AHashMap<MarketId, MarketMeta>,
         placed: &PlacedRecord,
         sequence: u64,
     ) -> Result<(), String> {
-        let meta = *markets
-            .get(&placed.market_id)
+        let market = books
+            .market(placed.market_id)
             .ok_or_else(|| format!("unknown market {}", placed.market_id))?;
+        if market.status != MarketStatus::Active {
+            return Err(format!("placement in inactive market {}", placed.market_id));
+        }
+        let meta = MarketMeta::from(&market.definition);
         if placed.base_asset != meta.base_asset || placed.quote_asset != meta.quote_asset {
             return Err(format!(
                 "recorded assets for market {} do not match venue configuration",

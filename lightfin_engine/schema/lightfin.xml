@@ -13,6 +13,27 @@
       <type name="lo" primitiveType="uint64" maxValue="18446744073709551615"/>
       <type name="hi" primitiveType="uint64" maxValue="18446744073709551615"/>
     </composite>
+    <composite name="MarketDefinition">
+      <type name="marketId" primitiveType="uint16"/>
+      <type name="symbol" primitiveType="uint8" length="24"/>
+      <type name="baseAssetId" primitiveType="uint32"/>
+      <type name="baseSymbol" primitiveType="uint8" length="16"/>
+      <type name="quoteAssetId" primitiveType="uint32"/>
+      <type name="quoteSymbol" primitiveType="uint8" length="16"/>
+      <type name="tickSize" primitiveType="uint64"/>
+      <type name="lotSize" primitiveType="uint64"/>
+      <type name="minOrderSize" primitiveType="uint64"/>
+      <type name="maxOrderQuantity" primitiveType="uint64"/>
+      <type name="minPrice" primitiveType="uint64"/>
+      <type name="maxPrice" primitiveType="uint64"/>
+      <type name="maxOrders" primitiveType="uint32"/>
+      <type name="maxPriceLevels" primitiveType="uint32"/>
+    </composite>
+    <enum name="MarketStatus" encodingType="uint8">
+      <validValue name="Active">1</validValue>
+      <validValue name="Paused">2</validValue>
+      <validValue name="Retired">3</validValue>
+    </enum>
     <type name="AddressBytes" primitiveType="uint8" length="16"/>
     <enum name="Boolean" encodingType="uint8">
       <validValue name="False">0</validValue>
@@ -57,6 +78,11 @@
       <validValue name="InvalidAmount">16</validValue>
       <validValue name="BalanceOverflow">17</validValue>
       <validValue name="OrderWorkLimit">18</validValue>
+      <validValue name="MarketUnavailable">19</validValue>
+      <validValue name="DuplicateMarket">20</validValue>
+      <validValue name="InvalidMarketDefinition">21</validValue>
+      <validValue name="InvalidMarketTransition">22</validValue>
+      <validValue name="MarketHasOpenOrders">23</validValue>
     </enum>
     <enum name="ProtocolErrorCode" encodingType="uint8">
       <validValue name="Malformed">1</validValue>
@@ -120,6 +146,17 @@
     <field name="sequence" id="2" type="uint64"/>
     <field name="accountId" id="3" type="uint64"/>
     <field name="assetId" id="4" type="uint32"/>
+  </sbe:message>
+  <sbe:message name="ListMarket" id="7">
+    <field name="venueId" id="1" type="uint32"/>
+    <field name="sequence" id="2" type="uint64"/>
+    <field name="definition" id="3" type="MarketDefinition"/>
+  </sbe:message>
+  <sbe:message name="SetMarketStatus" id="8">
+    <field name="venueId" id="1" type="uint32"/>
+    <field name="sequence" id="2" type="uint64"/>
+    <field name="marketId" id="3" type="uint16"/>
+    <field name="status" id="4" type="MarketStatus"/>
   </sbe:message>
   <sbe:message name="CommittedPlaced" id="101">
     <field name="venueId" id="1" type="uint32"/>
@@ -193,6 +230,13 @@
     <field name="sequence" id="2" type="uint64"/>
     <field name="code" id="3" type="ProtocolErrorCode"/>
   </sbe:message>
+  <sbe:message name="CommittedMarketChanged" id="110">
+    <field name="venueId" id="1" type="uint32"/>
+    <field name="sequence" id="2" type="uint64"/>
+    <field name="walSequence" id="3" type="uint64"/>
+    <field name="marketId" id="4" type="uint16"/>
+    <field name="status" id="5" type="MarketStatus"/>
+  </sbe:message>
   <sbe:message name="Trade" id="201">
     <field name="streamEpoch" id="1" type="uint64"/>
     <field name="packetSequence" id="2" type="uint64"/>
@@ -230,6 +274,21 @@
     <field name="orderVenueId" id="6" type="uint32"/>
     <field name="orderSequence" id="7" type="uint64"/>
     <field name="cancelledQuantity" id="8" type="uint64"/>
+  </sbe:message>
+  <sbe:message name="MarketListed" id="204">
+    <field name="streamEpoch" id="1" type="uint64"/>
+    <field name="packetSequence" id="2" type="uint64"/>
+    <field name="walSequence" id="3" type="uint64"/>
+    <field name="eventIndex" id="4" type="uint32"/>
+    <field name="definition" id="5" type="MarketDefinition"/>
+  </sbe:message>
+  <sbe:message name="MarketStatusChanged" id="205">
+    <field name="streamEpoch" id="1" type="uint64"/>
+    <field name="packetSequence" id="2" type="uint64"/>
+    <field name="walSequence" id="3" type="uint64"/>
+    <field name="eventIndex" id="4" type="uint32"/>
+    <field name="marketId" id="5" type="uint16"/>
+    <field name="status" id="6" type="MarketStatus"/>
   </sbe:message>
   <sbe:message name="Reserved" id="301">
     <field name="streamEpoch" id="1" type="uint64"/>

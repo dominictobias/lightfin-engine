@@ -22,9 +22,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 mod codec;
 pub use codec::*;
 pub use lightfin_sbe as sbe;
-/// Commands, responses, and public market-data frames retain the original
-/// compact bound used by hot ingress and pending-response arenas.
-pub const MAX_COMMAND_DATAGRAM_LEN: usize = 128;
+/// Largest response buffer for the hot pending-response arena.
+pub const MAX_RESPONSE_FRAME_LEN: usize = 128;
+/// Largest buffer for a single command, including live market listing.
+pub const MAX_COMMAND_DATAGRAM_LEN: usize = MAX_DATAGRAM_LEN;
 /// Largest command, response, public event, or private account event. Every
 /// frame remains far below a normal Ethernet MTU.
 pub const MAX_DATAGRAM_LEN: usize = 192;
@@ -99,12 +100,52 @@ pub struct BalanceQuery {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MarketStatus {
+    Active = 1,
+    Paused = 2,
+    Retired = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarketDefinition {
+    pub market_id: u16,
+    /// UTF-8 names, zero padded to the fixed field width.
+    pub symbol: [u8; 24],
+    pub base_asset_id: u32,
+    pub base_asset: [u8; 16],
+    pub quote_asset_id: u32,
+    pub quote_asset: [u8; 16],
+    pub tick_size: u64,
+    pub lot_size: u64,
+    pub min_order_size: u64,
+    pub max_order_quantity: u64,
+    pub min_price: u64,
+    pub max_price: u64,
+    pub max_orders: u32,
+    pub max_price_levels: u32,
+}
+
+pub fn market_name(bytes: &[u8]) -> Result<&str, CodecError> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    if bytes[end..].iter().any(|&b| b != 0) {
+        return Err(CodecError::InvalidField);
+    }
+    std::str::from_utf8(&bytes[..end]).map_err(|_| CodecError::InvalidField)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
     Place(PlaceOrder),
     Cancel(CancelOrder),
     Deposit(Funding),
     Withdraw(Funding),
     Health,
+    ListMarket(MarketDefinition),
+    SetMarketStatus {
+        market_id: u16,
+        status: MarketStatus,
+    },
     /// Unsequenced, point-in-time read. It succeeds only when the returned
     /// engine state is fully durable.
     Balance(BalanceQuery),
@@ -141,6 +182,11 @@ pub enum RejectionCode {
     InvalidAmount = 16,
     BalanceOverflow = 17,
     OrderWorkLimit = 18,
+    MarketUnavailable = 19,
+    DuplicateMarket = 20,
+    InvalidMarketDefinition = 21,
+    InvalidMarketTransition = 22,
+    MarketHasOpenOrders = 23,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,9 +204,13 @@ pub enum Outcome {
     Funded {
         available_after: u128,
     },
+    MarketChanged {
+        market_id: u16,
+        status: MarketStatus,
+    },
     Rejected {
         reason: RejectionCode,
-        /// Carries the unknown market id for `UnknownMarket`; zero otherwise.
+        /// Carries the market id for market-specific rejections.
         detail: u16,
     },
 }
@@ -239,6 +289,11 @@ pub enum Response {
 /// present on this feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarketEvent {
+    MarketListed(MarketDefinition),
+    MarketStatusChanged {
+        market_id: u16,
+        status: MarketStatus,
+    },
     Trade {
         market_id: u16,
         aggressor_side: Side,
@@ -440,6 +495,11 @@ byte_enum!(Disposition, {
     4 => Disposition::Cancelled,
     5 => Disposition::PartiallyFilledCancelled,
 });
+byte_enum!(MarketStatus, {
+    1 => MarketStatus::Active,
+    2 => MarketStatus::Paused,
+    3 => MarketStatus::Retired,
+});
 byte_enum!(RejectionCode, {
     1 => RejectionCode::UnknownMarket,
     2 => RejectionCode::InvalidPrice,
@@ -459,6 +519,11 @@ byte_enum!(RejectionCode, {
     16 => RejectionCode::InvalidAmount,
     17 => RejectionCode::BalanceOverflow,
     18 => RejectionCode::OrderWorkLimit,
+    19 => RejectionCode::MarketUnavailable,
+    20 => RejectionCode::DuplicateMarket,
+    21 => RejectionCode::InvalidMarketDefinition,
+    22 => RejectionCode::InvalidMarketTransition,
+    23 => RejectionCode::MarketHasOpenOrders,
 });
 byte_enum!(ProtocolErrorCode, {
     1 => ProtocolErrorCode::Malformed,

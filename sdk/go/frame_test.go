@@ -41,6 +41,19 @@ func TestVenueVectors(t *testing.T) {
 			appendRequest(b, new(sbe.HealthRequest))
 		case *sbe.BalanceRequest:
 			appendRequest(b, new(sbe.BalanceRequest)).SetAccountId(123).SetAssetId(100)
+		case *sbe.ListMarket:
+			if err := b.ListMarket(MarketDefinition{
+				MarketID: 2, Symbol: "BTC-EUR", BaseAsset: "BTC", QuoteAsset: "EUR",
+				BaseAssetID: 1, QuoteAssetID: 3, TickSize: 1_000_000, LotSize: 10_000,
+				MinOrderSize: 10_000, MaxOrderQuantity: 3_000_000_000, MinPrice: 5_000_000,
+				MaxPrice: 60_000_000, MaxOrders: 64, MaxPriceLevels: 16,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		case *sbe.SetMarketStatus:
+			if err := b.SetMarketStatus(2, sbe.MarketStatus_Paused); err != nil {
+				t.Fatal(err)
+			}
 		case *sbe.CommittedFunded:
 			if v.AvailableAfter().Lo() != 9 || v.AvailableAfter().Hi() != 3 {
 				t.Fatal("128-bit balance")
@@ -48,6 +61,19 @@ func TestVenueVectors(t *testing.T) {
 		}
 		if b.Bytes() != nil && !bytes.Equal(b.Bytes(), f) {
 			t.Fatalf("%s encoder differs from published bytes", name)
+		}
+		if name == "ListMarket" || name == "SetMarketStatus" {
+			bound, err := Commands(9, 12, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			items, venue, first, err := requests(bound.Bytes())
+			if err != nil || venue != 9 || first != 12 || len(items) != 1 {
+				t.Fatalf("%s failed to rebind to 9:12: %d:%d %v", name, venue, first, err)
+			}
+			if !matches(items[0].kind, sbe.CommittedMarketChangedSbeTemplateID) {
+				t.Fatalf("%s rejected the lifecycle acknowledgement", name)
+			}
 		}
 		for i := 0; i < len(f); i++ {
 			if _, err := Decode(f[:i]); err == nil {
@@ -57,7 +83,7 @@ func TestVenueVectors(t *testing.T) {
 		packed = append(packed, f...)
 	}
 	all, err := DecodeBatch(packed)
-	if err != nil || len(all) != 23 {
+	if err != nil || len(all) != 28 {
 		t.Fatalf("decoded %d frames: %v", len(all), err)
 	}
 }

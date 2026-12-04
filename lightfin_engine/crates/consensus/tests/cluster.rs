@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use consensus::{DriverConfig, Peer, ReplicaDriver, WalStorage};
 use engine::{
     AccountId, Amount, AssetId, Command, CommandId, Commit, Engine, EngineConfig, Funding,
-    MarketId, OrderId, OrderType, PlaceOrder, Proposal, ReplicatedLog, SCALE, Side, TimeInForce,
-    VenueConfig, VenueId, WalTuning,
+    MarketChange, MarketId, MarketStatus, OrderId, OrderType, Outcome, PlaceOrder, Proposal,
+    Rejection, ReplicatedLog, SCALE, Side, TimeInForce, VenueConfig, VenueId, WalTuning,
 };
 use lightfin_protocol::{AccountEvent, LiquidityRole, MarketEvent};
 use lightfin_transport::{RecoveryCursor, replay_private_events, replay_public_events};
@@ -577,7 +577,7 @@ async fn restore_drill_reconciles_an_isolated_cluster_after_total_loss() {
     };
 
     let cross = limit(cmd(2, 2), 1, BUYER, Side::Buy, price(100), qty_millis(1500));
-    let fill = cluster.commit_on_leader(1, cross).await;
+    let fill = cluster.commit_on_leader(1, cross.clone()).await;
     let receipt = fill.confirm().await.unwrap();
     let expected = cluster.node(1).engine().reconciliation().unwrap();
     assert_eq!(expected.wal_sequence, checkpoint + 1);
@@ -806,6 +806,114 @@ async fn a_lagging_replica_is_caught_up_by_a_snapshot() {
 }
 
 #[tokio::test]
+async fn a_new_leader_enforces_and_replays_committed_market_controls() {
+    let root = tempfile::tempdir().unwrap();
+    let addresses: Vec<_> = [1u64, 2, 3].into_iter().zip(free_addresses(3)).collect();
+    let mut cluster = boot_cluster(root.path(), &addresses).await;
+    let market_id = MarketId(2);
+    let mut market = venue().markets.remove(0);
+    market.id = market_id;
+    market.symbol = "BTC-EUR".into();
+    market.quote_asset_id = AssetId(3);
+    market.quote_asset = "EUR".into();
+    let quote = market.quote_asset_id;
+    let list = cluster
+        .commit_on_leader(
+            1,
+            Command::Market {
+                cmd_id: cmd(7, 1),
+                change: MarketChange::List(market),
+            },
+        )
+        .await;
+    let cursor = Some(RecoveryCursor::after_record(list.sequence - 1));
+    let market_order = |id, account, side| {
+        let Command::Place(mut order) =
+            limit(id, id.sequence, account, side, price(100), qty_millis(1000))
+        else {
+            unreachable!()
+        };
+        order.market_id = market_id;
+        Command::Place(order)
+    };
+    cluster
+        .commit_on_leader(1, deposit(cmd(1, 1), SELLER, BTC, 1))
+        .await;
+    cluster
+        .commit_on_leader(1, deposit(cmd(1, 2), BUYER, quote, 100))
+        .await;
+    cluster
+        .commit_on_leader(1, market_order(cmd(2, 1), SELLER, Side::Sell))
+        .await;
+    let control = |sequence, market_id, status| Command::Market {
+        cmd_id: cmd(7, sequence),
+        change: MarketChange::SetStatus { market_id, status },
+    };
+    cluster
+        .commit_on_leader(1, control(2, MARKET, MarketStatus::Paused))
+        .await;
+    cluster
+        .commit_on_leader(1, control(3, MARKET, MarketStatus::Retired))
+        .await;
+    let pause = control(4, market_id, MarketStatus::Paused);
+    let receipt = cluster.commit_on_leader(1, pause.clone()).await;
+    let replay = |node: &Node| {
+        let mut events = Vec::new();
+        replay_public_events(&node.engine().committed_log(), cursor, |event| {
+            events.push(event)
+        })
+        .unwrap();
+        events
+    };
+    let before = replay(cluster.node(1));
+    assert!(
+        matches!(before.first().unwrap().event, MarketEvent::MarketListed(definition) if definition.market_id == market_id.0)
+    );
+    assert_eq!(
+        before.last().unwrap().event,
+        MarketEvent::MarketStatusChanged {
+            market_id: market_id.0,
+            status: lightfin_protocol::MarketStatus::Paused,
+        }
+    );
+
+    cluster.remove(1).await;
+    let leader = cluster.drive_until_leader().await;
+    assert_eq!(replay(cluster.node(leader)), before);
+    assert_eq!(
+        cluster
+            .node(leader)
+            .engine()
+            .market_snapshot(MARKET)
+            .unwrap()
+            .status,
+        MarketStatus::Retired
+    );
+    let mut duplicate = cluster
+        .node_mut(leader)
+        .engine_mut()
+        .submit(pause, 0)
+        .unwrap();
+    assert_eq!(duplicate.sequence, receipt.sequence);
+    assert!(duplicate.take_record().is_none());
+    assert_eq!(duplicate.outcome, receipt.outcome);
+    assert_eq!(
+        cluster
+            .commit_on_leader(leader, market_order(cmd(3, 1), BUYER, Side::Buy))
+            .await
+            .outcome,
+        Outcome::Rejected(Rejection::MarketUnavailable(market_id)),
+    );
+    cluster
+        .commit_on_leader(leader, control(5, market_id, MarketStatus::Active))
+        .await;
+    assert!(matches!(
+        cluster.commit_on_leader(leader, market_order(cmd(3, 2), BUYER, Side::Buy)).await.outcome,
+        Outcome::Placed { filled_quantity, .. } if filled_quantity == qty_millis(1000)
+    ));
+}
+
+#[tokio::test]
 async fn automatic_failover_preserves_committed_state_and_execution_ids() {
     let root = tempfile::tempdir().unwrap();
     let addresses: Vec<(u64, SocketAddr)> =
@@ -849,7 +957,7 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
     resting.confirm().await.unwrap();
 
     let sweep = limit(cmd(3, 1), 1, BUYER, Side::Buy, price(100), qty_millis(3000));
-    let commit = cluster.commit_on_leader(1, sweep).await;
+    let commit = cluster.commit_on_leader(1, sweep.clone()).await;
     let sweep_sequence = commit.sequence;
     let sweep_outcome = commit.confirm().await.unwrap();
     let replay = |node: &Node| {

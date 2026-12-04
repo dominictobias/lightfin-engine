@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	sbe "lightfin.example/sdk/lightfin_sbe"
+	"unicode/utf8"
 )
 
 const (
@@ -74,12 +75,18 @@ func Decode(b []byte) (Message, error) {
 		return view(new(sbe.HealthRequest), &h, b)
 	case sbe.BalanceRequestSbeTemplateID:
 		return view(new(sbe.BalanceRequest), &h, b)
+	case sbe.ListMarketSbeTemplateID:
+		return view(new(sbe.ListMarket), &h, b)
+	case sbe.SetMarketStatusSbeTemplateID:
+		return view(new(sbe.SetMarketStatus), &h, b)
 	case sbe.CommittedPlacedSbeTemplateID:
 		return view(new(sbe.CommittedPlaced), &h, b)
 	case sbe.CommittedCancelledSbeTemplateID:
 		return view(new(sbe.CommittedCancelled), &h, b)
 	case sbe.CommittedFundedSbeTemplateID:
 		return view(new(sbe.CommittedFunded), &h, b)
+	case sbe.CommittedMarketChangedSbeTemplateID:
+		return view(new(sbe.CommittedMarketChanged), &h, b)
 	case sbe.CommittedRejectedSbeTemplateID:
 		return view(new(sbe.CommittedRejected), &h, b)
 	case sbe.NotAppliedSbeTemplateID:
@@ -98,6 +105,10 @@ func Decode(b []byte) (Message, error) {
 		return view(new(sbe.OrderRested), &h, b)
 	case sbe.OrderCancelledSbeTemplateID:
 		return view(new(sbe.OrderCancelled), &h, b)
+	case sbe.MarketListedSbeTemplateID:
+		return view(new(sbe.MarketListed), &h, b)
+	case sbe.MarketStatusChangedSbeTemplateID:
+		return view(new(sbe.MarketStatusChanged), &h, b)
 	case sbe.ReservedSbeTemplateID:
 		return view(new(sbe.Reserved), &h, b)
 	case sbe.ReleasedSbeTemplateID:
@@ -150,6 +161,55 @@ type Order struct {
 	TimeInForce                   sbe.TimeInForce
 	PostOnly, SelfTradePrevention bool
 	Price, Quantity               uint64
+}
+
+// MarketDefinition describes a live listing. Prices and quantities are scaled by 1e8.
+type MarketDefinition struct {
+	MarketID                                          uint16
+	Symbol, BaseAsset, QuoteAsset                     string
+	BaseAssetID, QuoteAssetID                         uint32
+	TickSize, LotSize, MinOrderSize, MaxOrderQuantity uint64
+	MinPrice, MaxPrice                                uint64
+	MaxOrders, MaxPriceLevels                         uint32
+}
+
+// ListMarket appends a listing command. An invalid wire name leaves the batch unchanged.
+func (b *Batch) ListMarket(m MarketDefinition) error {
+	var shape sbe.MarketDefinition
+	if !validName(m.Symbol, shape.SymbolLength()) ||
+		!validName(m.BaseAsset, shape.BaseSymbolLength()) ||
+		!validName(m.QuoteAsset, shape.QuoteSymbolLength()) {
+		return fmt.Errorf("%w: invalid market or asset name", errFrame)
+	}
+	d := appendRequest(b, new(sbe.ListMarket)).Definition()
+	d.SetMarketId(m.MarketID).PutSymbol([]byte(m.Symbol)).SetBaseAssetId(m.BaseAssetID).
+		PutBaseSymbol([]byte(m.BaseAsset)).SetQuoteAssetId(m.QuoteAssetID).PutQuoteSymbol([]byte(m.QuoteAsset)).
+		SetTickSize(m.TickSize).SetLotSize(m.LotSize).SetMinOrderSize(m.MinOrderSize).
+		SetMaxOrderQuantity(m.MaxOrderQuantity).SetMinPrice(m.MinPrice).SetMaxPrice(m.MaxPrice).
+		SetMaxOrders(m.MaxOrders).SetMaxPriceLevels(m.MaxPriceLevels)
+	return nil
+}
+
+// SetMarketStatus requests pause, resume (active), or retirement.
+func (b *Batch) SetMarketStatus(marketID uint16, status sbe.MarketStatus) error {
+	if !validEnum(uint8(status), sbe.LookupMarketStatus) {
+		return fmt.Errorf("%w: invalid market status", errFrame)
+	}
+	appendRequest(b, new(sbe.SetMarketStatus)).SetMarketId(marketID).SetStatus(status)
+	return nil
+}
+
+func validName(name string, width int) bool {
+	return len(name) <= width && utf8.ValidString(name) && bytes.IndexByte([]byte(name), 0) == -1
+}
+
+func validMarketDefinition(d *sbe.MarketDefinition) bool {
+	for _, field := range [][]byte{d.Symbol(), d.BaseSymbol(), d.QuoteSymbol()} {
+		if !validName(string(bytes.TrimRight(field, "\x00")), len(field)) {
+			return false
+		}
+	}
+	return true
 }
 
 func flag(v bool) sbe.Boolean {
@@ -221,6 +281,16 @@ func validFields(m Message) bool {
 			validEnum(v.PostOnlyRaw(), sbe.LookupBoolean) &&
 			validEnum(v.SelfTradePreventionRaw(), sbe.LookupBoolean) &&
 			v.Padding() == 0
+	case *sbe.ListMarket:
+		return validMarketDefinition(v.Definition())
+	case *sbe.MarketListed:
+		return validMarketDefinition(v.Definition())
+	case *sbe.SetMarketStatus:
+		return validEnum(v.StatusRaw(), sbe.LookupMarketStatus)
+	case *sbe.CommittedMarketChanged:
+		return validEnum(v.StatusRaw(), sbe.LookupMarketStatus)
+	case *sbe.MarketStatusChanged:
+		return validEnum(v.StatusRaw(), sbe.LookupMarketStatus)
 	case *sbe.CommittedPlaced:
 		return validEnum(v.DispositionRaw(), sbe.LookupDisposition)
 	case *sbe.CommittedRejected:
@@ -285,6 +355,10 @@ func (b *Batch) AppendCommands(template []byte) error {
 		case *sbe.Deposit:
 			v.SetVenueId(b.venue).SetSequence(seq)
 		case *sbe.Withdraw:
+			v.SetVenueId(b.venue).SetSequence(seq)
+		case *sbe.ListMarket:
+			v.SetVenueId(b.venue).SetSequence(seq)
+		case *sbe.SetMarketStatus:
 			v.SetVenueId(b.venue).SetSequence(seq)
 		default:
 			return errors.New("expected a sequenced command template")

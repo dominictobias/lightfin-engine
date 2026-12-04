@@ -11,25 +11,30 @@ import (
 type RejectionCode uint8
 
 const (
-	RejectionCode_UnknownMarket       RejectionCode = RejectionCode(uint8(1))
-	RejectionCode_InvalidPrice        RejectionCode = RejectionCode(uint8(2))
-	RejectionCode_InvalidQuantity     RejectionCode = RejectionCode(uint8(3))
-	RejectionCode_BelowMinimumSize    RejectionCode = RejectionCode(uint8(4))
-	RejectionCode_AboveMaximumQty     RejectionCode = RejectionCode(uint8(5))
-	RejectionCode_OutsidePriceCollar  RejectionCode = RejectionCode(uint8(6))
-	RejectionCode_InsufficientFunds   RejectionCode = RejectionCode(uint8(7))
-	RejectionCode_DuplicateOrder      RejectionCode = RejectionCode(uint8(8))
-	RejectionCode_OrderNotFound       RejectionCode = RejectionCode(uint8(9))
-	RejectionCode_NotOrderOwner       RejectionCode = RejectionCode(uint8(10))
-	RejectionCode_OrderCapacity       RejectionCode = RejectionCode(uint8(11))
-	RejectionCode_PriceLevelCapacity  RejectionCode = RejectionCode(uint8(12))
-	RejectionCode_WouldTakeLiquidity  RejectionCode = RejectionCode(uint8(13))
-	RejectionCode_NotFillable         RejectionCode = RejectionCode(uint8(14))
-	RejectionCode_InvalidOrderOptions RejectionCode = RejectionCode(uint8(15))
-	RejectionCode_InvalidAmount       RejectionCode = RejectionCode(uint8(16))
-	RejectionCode_BalanceOverflow     RejectionCode = RejectionCode(uint8(17))
-	RejectionCode_OrderWorkLimit      RejectionCode = RejectionCode(uint8(18))
-	RejectionCode_NULL_VALUE          RejectionCode = RejectionCode(uint8(255))
+	RejectionCode_UnknownMarket           RejectionCode = RejectionCode(uint8(1))
+	RejectionCode_InvalidPrice            RejectionCode = RejectionCode(uint8(2))
+	RejectionCode_InvalidQuantity         RejectionCode = RejectionCode(uint8(3))
+	RejectionCode_BelowMinimumSize        RejectionCode = RejectionCode(uint8(4))
+	RejectionCode_AboveMaximumQty         RejectionCode = RejectionCode(uint8(5))
+	RejectionCode_OutsidePriceCollar      RejectionCode = RejectionCode(uint8(6))
+	RejectionCode_InsufficientFunds       RejectionCode = RejectionCode(uint8(7))
+	RejectionCode_DuplicateOrder          RejectionCode = RejectionCode(uint8(8))
+	RejectionCode_OrderNotFound           RejectionCode = RejectionCode(uint8(9))
+	RejectionCode_NotOrderOwner           RejectionCode = RejectionCode(uint8(10))
+	RejectionCode_OrderCapacity           RejectionCode = RejectionCode(uint8(11))
+	RejectionCode_PriceLevelCapacity      RejectionCode = RejectionCode(uint8(12))
+	RejectionCode_WouldTakeLiquidity      RejectionCode = RejectionCode(uint8(13))
+	RejectionCode_NotFillable             RejectionCode = RejectionCode(uint8(14))
+	RejectionCode_InvalidOrderOptions     RejectionCode = RejectionCode(uint8(15))
+	RejectionCode_InvalidAmount           RejectionCode = RejectionCode(uint8(16))
+	RejectionCode_BalanceOverflow         RejectionCode = RejectionCode(uint8(17))
+	RejectionCode_OrderWorkLimit          RejectionCode = RejectionCode(uint8(18))
+	RejectionCode_MarketUnavailable       RejectionCode = RejectionCode(uint8(19))
+	RejectionCode_DuplicateMarket         RejectionCode = RejectionCode(uint8(20))
+	RejectionCode_InvalidMarketDefinition RejectionCode = RejectionCode(uint8(21))
+	RejectionCode_InvalidMarketTransition RejectionCode = RejectionCode(uint8(22))
+	RejectionCode_MarketHasOpenOrders     RejectionCode = RejectionCode(uint8(23))
+	RejectionCode_NULL_VALUE              RejectionCode = RejectionCode(uint8(255))
 )
 
 var RejectionCodeLookupErr = errors.New("unknown value for enum RejectionCode [E103]")
@@ -72,6 +77,16 @@ func LookupRejectionCode(value uint8) (RejectionCode, error) {
 		return RejectionCode_BalanceOverflow, nil
 	case uint8(18):
 		return RejectionCode_OrderWorkLimit, nil
+	case uint8(19):
+		return RejectionCode_MarketUnavailable, nil
+	case uint8(20):
+		return RejectionCode_DuplicateMarket, nil
+	case uint8(21):
+		return RejectionCode_InvalidMarketDefinition, nil
+	case uint8(22):
+		return RejectionCode_InvalidMarketTransition, nil
+	case uint8(23):
+		return RejectionCode_MarketHasOpenOrders, nil
 	case uint8(255):
 		return RejectionCode_NULL_VALUE, nil
 	}
@@ -117,6 +132,16 @@ func (value RejectionCode) String() string {
 		return "BalanceOverflow"
 	case RejectionCode_OrderWorkLimit:
 		return "OrderWorkLimit"
+	case RejectionCode_MarketUnavailable:
+		return "MarketUnavailable"
+	case RejectionCode_DuplicateMarket:
+		return "DuplicateMarket"
+	case RejectionCode_InvalidMarketDefinition:
+		return "InvalidMarketDefinition"
+	case RejectionCode_InvalidMarketTransition:
+		return "InvalidMarketTransition"
+	case RejectionCode_MarketHasOpenOrders:
+		return "MarketHasOpenOrders"
 	case RejectionCode_NULL_VALUE:
 		return "NULL_VALUE"
 	}

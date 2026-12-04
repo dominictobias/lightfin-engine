@@ -27,14 +27,16 @@ shows cluster and venue projection status from a shared collector cache.
   recovery job needs one. Restore into an isolated cluster, show
   reconciliation results for balances, open holds, and gateway sequence
   watermarks, and require explicit operator approval before reopening ingress.
+- **Manage market lifecycle from the dashboard.** Show the committed market
+  catalog and let authorized operators list, pause, resume, and retire
+  markets through the operator API. Use a dedicated gateway with the
+  `market_administration` grant. Show committed outcomes and rejections,
+  explain the paused and empty book requirement for retirement, and audit
+  who submitted each action and its committed WAL sequence.
+  See the [market lifecycle protocol](lightfin_engine/docs/protocol.md#market-lifecycle).
 
 ## Shared trading features
 
-- **Add durable market controls and live instrument lifecycle.** Start with
-  sequenced pause/resume that blocks new matches while allowing cancels. Add
-  listing and retirement without reseeding the WAL or disturbing other
-  markets. Require the market administration grant for these commands.
-  Publish status changes and test that they survive leader failover.
 - **Add atomic amend/cancel-replace.** Recheck collateral and update the book
   in one durable transition, leaving the original live if the replacement
   fails. Preserve FIFO on same-price reductions in remaining quantity and

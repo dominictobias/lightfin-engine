@@ -45,6 +45,16 @@ pub enum Rejection {
     BalanceOverflow,
     #[error("the order exceeds the maker visit or WAL record size limit")]
     OrderWorkLimit,
+    #[error("market {0} is paused or retired")]
+    MarketUnavailable(MarketId),
+    #[error("market {0} already exists or its symbol is reserved")]
+    DuplicateMarket(MarketId),
+    #[error("invalid market definition for {0}")]
+    InvalidMarketDefinition(MarketId),
+    #[error("invalid market status transition for {0}")]
+    InvalidMarketTransition(MarketId),
+    #[error("market {0} still has open orders")]
+    MarketHasOpenOrders(MarketId),
 }
 
 /// Errors that are *not* durable outcomes: they mean the caller misused the

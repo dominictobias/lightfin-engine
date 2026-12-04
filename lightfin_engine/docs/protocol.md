@@ -45,7 +45,7 @@ the permission for that request. Source ports can change between retries.
 | `trading` | Place and cancel |
 | `funding` | Deposit and withdraw |
 | `balance_read` | Unsequenced balance queries from a listed source IP |
-| `market_administration` | Reserved for future market lifecycle commands |
+| `market_administration` | List markets and change market status |
 
 Use separate source IPs and stream IDs for gateways with different privileges.
 Processes sharing an IP share the grants for that address. Use a private
@@ -106,6 +106,27 @@ before the corresponding record becomes durable.
 Transport receipt, socket writability, and an absent response carry no
 business meaning.
 
+## Market lifecycle
+
+`ListMarket` (`7`) opens a spot market with its ID, symbol, assets, tick, lot,
+minimum order size, risk limits, and book capacities. Names are zero-padded
+UTF-8 with 24 bytes for the market symbol and 16 bytes for each asset. Live
+listings support up to 1,000,000 order slots and 100,000 price levels per
+market. A listing takes effect as `Active`.
+
+`SetMarketStatus` (`8`) targets an existing market. The allowed transitions
+are `Active` to `Paused`, `Paused` to `Active`, and `Paused` to `Retired`.
+Paused markets reject new orders and continue to accept cancellations of
+resting orders. Retirement requires an empty book. The ID and symbol stay
+reserved after retirement.
+
+Both requests use the gateway's sequenced command stream and return
+`CommittedMarketChanged` (`110`) with the market ID and resulting status
+after commit. Market-specific rejections carry the market ID in `detail`.
+A duplicate retry returns its original acknowledgement and WAL coordinate
+within the command retention window. Update all voters, senders, and feed
+consumers before using the new messages.
+
 ## Public market-data exhaust
 
 Public events use the same SBE framing followed by a stream epoch, packet
@@ -118,15 +139,19 @@ resume recovery from the last applied WAL cursor in the same WAL history.
 false gaps when a private funding command or rejection produces no public
 event. Events are emitted only after their source WAL record is durable.
 
-The feed contains trades, newly resting orders, and cancellations. It never
+The feed contains trades, newly resting orders, cancellations, `MarketListed`
+(`204`), and `MarketStatusChanged` (`205`). `MarketListed` carries the complete
+definition of the newly active market. Both lifecycle messages have event index
+zero and replay from the same committed record as live publication. The feed never
 contains account ids, balances, holds, or private rejection details. UDP
 multicast remains best effort; consumers recover through a separately served
 snapshot and WAL-derived replay stream.
 
 `Engine::market_snapshot(market_id)` supplies that bootstrap snapshot at an
-exact durable WAL sequence. It contains public order ids, prices, and
-remaining quantities, with bids and asks in price/time priority and no account
-or reservation data. Resume public replay with
+exact durable WAL sequence. It contains the market status, public order IDs,
+prices, and remaining quantities, with bids and asks in price/time priority.
+`Engine::market_catalog()` supplies the full set of market definitions and
+statuses at a committed WAL sequence. Resume public replay with
 `RecoveryCursor::after_record(sequence)`. The embedding venue chooses the
 reliable snapshot and replay transport, such as HTTP or gRPC.
 

@@ -102,7 +102,7 @@ outcome comes back without a second WAL record, then fills the surviving
 maker remainder under the new leader. This verifies the execution coordinates
 using the existing spot path.
 
-The [gateway protocol](protocol.md) documents current acknowledgement and
-replay behavior. [Market lifecycle controls](../../TODO.md#shared-trading-features)
-and atomic amendment are separate engine work. Product-specific guides can
-build on those features and the venue-cleared lifecycle once implemented.
+The [gateway protocol](protocol.md) documents acknowledgement, replay, and
+the [market lifecycle](protocol.md#market-lifecycle). Atomic amendment remains
+on the [roadmap](../../TODO.md#shared-trading-features). Product-specific guides
+can build on these features and the venue-cleared lifecycle once implemented.

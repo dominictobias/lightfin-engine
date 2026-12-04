@@ -11,7 +11,8 @@ fn published_venue_vectors_round_trip() {
             .collect();
         let mut out = [0; MAX_DATAGRAM_LEN];
         let size = match name {
-            "Place" | "Cancel" | "Deposit" | "Withdraw" | "HealthRequest" | "BalanceRequest" => {
+            "Place" | "Cancel" | "Deposit" | "Withdraw" | "HealthRequest" | "BalanceRequest"
+            | "ListMarket" | "SetMarketStatus" => {
                 let command = decode_request(&bytes).unwrap();
                 assert_eq!((command.venue_id, command.sequence), (7, 42));
                 if let Request::Deposit(funding) = command.message {
@@ -19,7 +20,7 @@ fn published_venue_vectors_round_trip() {
                 }
                 encode_request(&command, &mut out)
             }
-            "Trade" | "OrderRested" | "OrderCancelled" => {
+            "Trade" | "OrderRested" | "OrderCancelled" | "MarketListed" | "MarketStatusChanged" => {
                 encode_event(&decode_event(&bytes).unwrap(), &mut out)
             }
             "Reserved" | "Released" | "Fill" | "FundingEvent" => {

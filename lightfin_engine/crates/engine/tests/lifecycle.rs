@@ -6,8 +6,9 @@ mod common;
 use common::*;
 use engine::{
     AccountId, Amount, AssetId, Command, Disposition, Engine, EngineError,
-    MAX_MAKER_VISITS_PER_ORDER, MAX_PLACED_RECORD_BYTES, MarketId, MarketSnapshotOrder, Outcome,
-    ReadError, Record, Rejection, Side, TimeInForce, VenueConfig,
+    MAX_MAKER_VISITS_PER_ORDER, MAX_PLACED_RECORD_BYTES, MarketChange, MarketId,
+    MarketSnapshotOrder, MarketStatus, Outcome, ReadError, Record, Rejection, Side, TimeInForce,
+    VenueConfig,
 };
 
 /// Deposits enough for a 2 BTC @ 100 trade on both sides.
@@ -568,7 +569,7 @@ async fn retrying_a_command_replays_its_outcome_instead_of_matching_again() {
         .unwrap();
 
     let taker = limit(cmd(2, 1), order(2, 1), BUYER, Side::Buy, price(100), qty(2));
-    let first = engine.submit_committed(taker).await.unwrap();
+    let first = engine.submit_committed(taker.clone()).await.unwrap();
     let sequence_after_first = engine.applied_through();
 
     // The identical retry a venue would send after a timeout.
@@ -851,6 +852,154 @@ async fn a_public_market_snapshot_is_durable_and_price_time_ordered() {
 }
 
 #[tokio::test]
+async fn a_live_market_survives_replay_and_checkpoint_while_the_original_book_is_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = funded(dir.path()).await;
+    let original_order = limit(
+        cmd(1, 1),
+        order(1, 1),
+        SELLER,
+        Side::Sell,
+        price(100),
+        qty(2),
+    );
+    engine.submit_committed(original_order).await.unwrap();
+    let original = engine.market_snapshot(MARKET).unwrap();
+    engine.checkpoint().await.unwrap();
+    drop(engine);
+
+    let mut engine = open(dir.path());
+    assert_eq!(engine.market_snapshot(MARKET).unwrap(), original);
+    let market_id = MarketId(2);
+    let mut market = venue().markets.remove(0);
+    market.id = market_id;
+    market.symbol = "BTC-EUR".into();
+    market.quote_asset_id = AssetId(3);
+    market.quote_asset = "EUR".into();
+    let list = |sequence, market| Command::Market {
+        cmd_id: cmd(7, sequence),
+        change: MarketChange::List(market),
+    };
+    let control = |sequence, status| Command::Market {
+        cmd_id: cmd(7, sequence),
+        change: MarketChange::SetStatus { market_id, status },
+    };
+    let mut invalid = market.clone();
+    invalid.tick_size = 0;
+    assert_eq!(
+        engine.submit_committed(list(1, invalid)).await.unwrap(),
+        Outcome::Rejected(Rejection::InvalidMarketDefinition(market_id))
+    );
+    assert_eq!(
+        engine
+            .submit_committed(list(2, market.clone()))
+            .await
+            .unwrap(),
+        Outcome::MarketChanged {
+            market_id,
+            status: MarketStatus::Active
+        }
+    );
+    let mut duplicate_symbol = market.clone();
+    duplicate_symbol.id = MarketId(3);
+    assert_eq!(
+        engine
+            .submit_committed(list(3, duplicate_symbol))
+            .await
+            .unwrap(),
+        Outcome::Rejected(Rejection::DuplicateMarket(MarketId(3)))
+    );
+
+    let Command::Place(mut sell) = limit(
+        cmd(1, 2),
+        order(1, 2),
+        SELLER,
+        Side::Sell,
+        price(101),
+        qty(3),
+    ) else {
+        unreachable!()
+    };
+    sell.market_id = market_id;
+    engine.submit_committed(Command::Place(sell)).await.unwrap();
+    engine
+        .submit_committed(control(4, MarketStatus::Paused))
+        .await
+        .unwrap();
+    drop(engine);
+
+    let mut engine = open(dir.path());
+    assert_eq!(
+        engine.market_snapshot(market_id).unwrap().status,
+        MarketStatus::Paused
+    );
+    assert_eq!(engine.best_ask(market_id), Some((price(101), amt(3))));
+    engine.checkpoint().await.unwrap();
+    drop(engine);
+
+    let mut engine = open(dir.path());
+    assert_eq!(
+        engine.market_catalog().unwrap().1[1],
+        (market.clone(), MarketStatus::Paused)
+    );
+    assert_eq!(
+        engine
+            .submit_committed(control(5, MarketStatus::Retired))
+            .await
+            .unwrap(),
+        Outcome::Rejected(Rejection::MarketHasOpenOrders(market_id))
+    );
+    assert_eq!(
+        engine
+            .submit_committed(Command::Cancel(engine::CancelOrder {
+                cmd_id: cmd(1, 3),
+                order_id: sell.order_id,
+                account: SELLER,
+            }))
+            .await
+            .unwrap(),
+        Outcome::Cancelled {
+            order_id: sell.order_id,
+            released_amount: amt(3)
+        }
+    );
+    let retire = control(6, MarketStatus::Retired);
+    let outcome = Outcome::MarketChanged {
+        market_id,
+        status: MarketStatus::Retired,
+    };
+    assert_eq!(
+        engine.submit_committed(retire.clone()).await.unwrap(),
+        outcome
+    );
+    engine.checkpoint().await.unwrap();
+    drop(engine);
+
+    let mut engine = open(dir.path());
+    assert_eq!(
+        engine.market_catalog().unwrap().1[1],
+        (market.clone(), MarketStatus::Retired)
+    );
+    let sequence = engine.applied_through();
+    assert_eq!(engine.submit_committed(retire).await.unwrap(), outcome);
+    assert_eq!(engine.applied_through(), sequence);
+    assert_eq!(
+        engine
+            .submit_committed(control(7, MarketStatus::Active))
+            .await
+            .unwrap(),
+        Outcome::Rejected(Rejection::InvalidMarketTransition(market_id))
+    );
+    assert_eq!(
+        engine.submit_committed(list(8, market)).await.unwrap(),
+        Outcome::Rejected(Rejection::DuplicateMarket(market_id))
+    );
+    assert_eq!(engine.market_snapshot(MARKET).unwrap().asks, original.asks);
+    assert_eq!(engine.balance(SELLER, BTC).reserved, amt(2));
+    assert!(engine.state().ledger.funding_invariant_holds());
+}
+
+#[tokio::test]
 async fn a_log_bound_to_another_market_configuration_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
     {
@@ -1012,7 +1161,7 @@ async fn lifetime_funding_overflow_is_rejected_across_accounts_and_restart() {
     }
     let rejected = deposit(cmd(0, 3), BUYER, BTC, 1_u128);
     assert_eq!(
-        engine.submit_committed(rejected).await.unwrap(),
+        engine.submit_committed(rejected.clone()).await.unwrap(),
         Outcome::Rejected(Rejection::BalanceOverflow)
     );
     assert!(!engine.is_poisoned());
@@ -1054,7 +1203,10 @@ async fn a_multi_fill_with_an_overflowing_self_trade_rejects_the_entire_order() 
 
     let sweep = limit(cmd(1, 3), order(1, 3), BUYER, Side::Buy, ask, qty(3));
     let rejected = Outcome::Rejected(Rejection::BalanceOverflow);
-    assert_eq!(engine.submit_committed(sweep).await.unwrap(), rejected);
+    assert_eq!(
+        engine.submit_committed(sweep.clone()).await.unwrap(),
+        rejected
+    );
     assert!(!engine.is_poisoned());
     drop(engine);
 

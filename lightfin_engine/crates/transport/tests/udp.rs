@@ -11,9 +11,9 @@ use engine::{
 };
 use lightfin_protocol::{
     AccountEvent, BalanceQuery, EventFrame, Frame, Funding, FundingDirection, LiquidityRole,
-    MAX_PACKED_DATAGRAM_LEN, MarketEvent, OrderType, Outcome, PlaceOrder, ProtocolErrorCode,
-    Request, Response, Side, TimeInForce, decode_event, decode_private_event, decode_response,
-    encode_request, frames,
+    MAX_PACKED_DATAGRAM_LEN, MarketDefinition, MarketEvent, MarketStatus, OrderType, Outcome,
+    PlaceOrder, ProtocolErrorCode, Request, Response, Side, TimeInForce, decode_event,
+    decode_private_event, decode_response, encode_request, frames,
 };
 use lightfin_transport::{
     MarketDataPublisher, PrivateDataPublisher, RecoveryCursor, ReplayError, UdpServer,
@@ -872,6 +872,141 @@ fn gateway_source_and_permissions_are_checked_before_sequencing_and_redirects() 
         exchange(&mut reopened, &venue, funded).message,
         unauthorized
     );
+}
+
+#[test]
+fn only_market_administration_can_publish_lifecycle_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = engine_config(dir.path());
+    config.venue.gateways.push(GatewayConfig {
+        venue_id: VenueId(9),
+        source_ips: vec!["127.0.0.1".parse().unwrap()],
+        permissions: vec![GatewayPermission::MarketAdministration],
+    });
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let publisher = MarketDataPublisher::new(
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        receiver.local_addr().unwrap(),
+        91,
+    )
+    .unwrap();
+    let mut server = UdpServer::bind(
+        "127.0.0.1:0",
+        Engine::open(config).unwrap(),
+        UdpServerConfig::default(),
+    )
+    .unwrap()
+    .with_market_data(publisher);
+    let sender = venue();
+    let mut definition = MarketDefinition {
+        market_id: 2,
+        symbol: [0; 24],
+        base_asset_id: 1,
+        base_asset: [0; 16],
+        quote_asset_id: 3,
+        quote_asset: [0; 16],
+        tick_size: 1_000_000,
+        lot_size: 10_000,
+        min_order_size: 10_000,
+        max_order_quantity: 0,
+        min_price: 0,
+        max_price: 0,
+        max_orders: 64,
+        max_price_levels: 16,
+    };
+    definition.symbol[..7].copy_from_slice(b"BTC-EUR");
+    definition.base_asset[..3].copy_from_slice(b"BTC");
+    definition.quote_asset[..3].copy_from_slice(b"EUR");
+    let list = Request::ListMarket(definition);
+    let pause = Request::SetMarketStatus {
+        market_id: 2,
+        status: MarketStatus::Paused,
+    };
+    let unauthorized = Response::ProtocolError(ProtocolErrorCode::Unauthorized);
+    for message in [list, pause] {
+        let request = Frame {
+            venue_id: 7,
+            sequence: 1,
+            message,
+        };
+        assert_eq!(
+            exchange(&mut server, &sender, request).message,
+            unauthorized
+        );
+    }
+    assert_eq!(server.engine().state().next_sequence(VenueId(7)), 1);
+    let trade = Frame {
+        venue_id: 9,
+        ..resting_sell(1, 1)
+    };
+    assert_eq!(exchange(&mut server, &sender, trade).message, unauthorized);
+
+    let mut frames_seen = Vec::new();
+    for (number, (message, status, event)) in [
+        (
+            list,
+            MarketStatus::Active,
+            MarketEvent::MarketListed(definition),
+        ),
+        (
+            pause,
+            MarketStatus::Paused,
+            MarketEvent::MarketStatusChanged {
+                market_id: 2,
+                status: MarketStatus::Paused,
+            },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sequence = number as u64 + 1;
+        let request = Frame {
+            venue_id: 9,
+            sequence,
+            message,
+        };
+        let reply = exchange(&mut server, &sender, request);
+        let Response::Committed {
+            wal_sequence,
+            outcome,
+        } = reply.message
+        else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(
+            outcome,
+            Outcome::MarketChanged {
+                market_id: 2,
+                status
+            }
+        );
+        let mut bytes = [0; lightfin_protocol::MAX_DATAGRAM_LEN];
+        let (len, _) = receiver.recv_from(&mut bytes).unwrap();
+        assert_eq!(
+            decode_event(&bytes[..len]).unwrap(),
+            EventFrame {
+                stream_epoch: 91,
+                packet_sequence: sequence,
+                wal_sequence,
+                event_index: 0,
+                event,
+            }
+        );
+        // No second feed event or WAL record on a retry.
+        assert_eq!(exchange(&mut server, &sender, request), reply);
+        assert_eq!(server.engine().applied_through(), wal_sequence);
+        frames_seen.push((wal_sequence, 0, event));
+    }
+    let mut replayed = Vec::new();
+    replay_public_events(&server.engine().committed_log(), None, |event| {
+        replayed.push((event.wal_sequence, event.event_index, event.event));
+    })
+    .unwrap();
+    assert_eq!(replayed, frames_seen);
 }
 
 #[tokio::test]

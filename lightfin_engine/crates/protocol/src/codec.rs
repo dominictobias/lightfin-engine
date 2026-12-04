@@ -66,6 +66,55 @@ fn amount<'a, P: sbe::Reader<'a> + sbe::ActingVersion + Default>(
     u128::from(field.lo()) | (u128::from(field.hi()) << 64)
 }
 
+fn put_market<'a, P: sbe::Writer<'a> + Default>(
+    mut field: sbe::market_definition_codec::MarketDefinitionEncoder<P>,
+    v: MarketDefinition,
+) -> Result<(), CodecError> {
+    market_name(&v.symbol)?;
+    market_name(&v.base_asset)?;
+    market_name(&v.quote_asset)?;
+    field.market_id(v.market_id);
+    field.symbol(&v.symbol);
+    field.base_asset_id(v.base_asset_id);
+    field.base_symbol(&v.base_asset);
+    field.quote_asset_id(v.quote_asset_id);
+    field.quote_symbol(&v.quote_asset);
+    field.tick_size(v.tick_size);
+    field.lot_size(v.lot_size);
+    field.min_order_size(v.min_order_size);
+    field.max_order_quantity(v.max_order_quantity);
+    field.min_price(v.min_price);
+    field.max_price(v.max_price);
+    field.max_orders(v.max_orders);
+    field.max_price_levels(v.max_price_levels);
+    Ok(())
+}
+
+fn market<'a, P: sbe::Reader<'a> + sbe::ActingVersion + Default>(
+    field: sbe::market_definition_codec::MarketDefinitionDecoder<P>,
+) -> Result<MarketDefinition, CodecError> {
+    let definition = MarketDefinition {
+        market_id: field.market_id(),
+        symbol: field.symbol(),
+        base_asset_id: field.base_asset_id(),
+        base_asset: field.base_symbol(),
+        quote_asset_id: field.quote_asset_id(),
+        quote_asset: field.quote_symbol(),
+        tick_size: field.tick_size(),
+        lot_size: field.lot_size(),
+        min_order_size: field.min_order_size(),
+        max_order_quantity: field.max_order_quantity(),
+        min_price: field.min_price(),
+        max_price: field.max_price(),
+        max_orders: field.max_orders(),
+        max_price_levels: field.max_price_levels(),
+    };
+    market_name(&definition.symbol)?;
+    market_name(&definition.base_asset)?;
+    market_name(&definition.quote_asset)?;
+    Ok(definition)
+}
+
 fn boolean(value: sbe::boolean::Boolean) -> Result<bool, CodecError> {
     match value {
         sbe::boolean::Boolean::True => Ok(true),
@@ -123,6 +172,22 @@ pub fn encode_request(frame: &Frame<Request>, output: &mut [u8]) -> Result<usize
             e.asset_id(v.asset_id);
             put_amount(e.amount_encoder(), v.amount);
         }),
+        Request::ListMarket(v) => encode!(output, list_market_codec, ListMarketEncoder, |e| {
+            e.venue_id(frame.venue_id);
+            e.sequence(frame.sequence);
+            put_market(e.definition_encoder(), v)?;
+        }),
+        Request::SetMarketStatus { market_id, status } => encode!(
+            output,
+            set_market_status_codec,
+            SetMarketStatusEncoder,
+            |e| {
+                e.venue_id(frame.venue_id);
+                e.sequence(frame.sequence);
+                e.market_id(market_id);
+                e.status((status as u8).into());
+            }
+        ),
         Request::Health => encode!(output, health_request_codec, HealthRequestEncoder, |e| {
             e.venue_id(frame.venue_id);
             e.sequence(frame.sequence);
@@ -214,6 +279,25 @@ pub fn decode_request(input: &[u8]) -> Result<Frame<Request>, CodecError> {
                 }),
             })
         }
+        sbe::list_market_codec::SBE_TEMPLATE_ID => {
+            let d = decoder!(h, list_market_codec, ListMarketDecoder);
+            Ok(Frame {
+                venue_id: d.venue_id(),
+                sequence: d.sequence(),
+                message: Request::ListMarket(market(d.definition_decoder())?),
+            })
+        }
+        sbe::set_market_status_codec::SBE_TEMPLATE_ID => {
+            let d = decoder!(h, set_market_status_codec, SetMarketStatusDecoder);
+            Ok(Frame {
+                venue_id: d.venue_id(),
+                sequence: d.sequence(),
+                message: Request::SetMarketStatus {
+                    market_id: d.market_id(),
+                    status: MarketStatus::try_from(d.status() as u8)?,
+                },
+            })
+        }
         kind => Err(CodecError::UnsupportedMessage(kind)),
     }
 }
@@ -289,6 +373,21 @@ pub fn encode_response(frame: &Frame<Response>, output: &mut [u8]) -> Result<usi
                 e.wal_sequence(wal_sequence);
                 e.reason((reason as u8).into());
                 e.detail(detail);
+            }
+        ),
+        Response::Committed {
+            wal_sequence,
+            outcome: Outcome::MarketChanged { market_id, status },
+        } => encode!(
+            output,
+            committed_market_changed_codec,
+            CommittedMarketChangedEncoder,
+            |e| {
+                e.venue_id(frame.venue_id);
+                e.sequence(frame.sequence);
+                e.wal_sequence(wal_sequence);
+                e.market_id(market_id);
+                e.status((status as u8).into());
             }
         ),
         Response::NotApplied { expected_sequence } => {
@@ -481,12 +580,52 @@ pub fn decode_response(input: &[u8]) -> Result<Frame<Response>, CodecError> {
                 message: Response::ProtocolError(ProtocolErrorCode::try_from(d.code() as u8)?),
             })
         }
+        sbe::committed_market_changed_codec::SBE_TEMPLATE_ID => {
+            let d = decoder!(
+                h,
+                committed_market_changed_codec,
+                CommittedMarketChangedDecoder
+            );
+            Ok(Frame {
+                venue_id: d.venue_id(),
+                sequence: d.sequence(),
+                message: Response::Committed {
+                    wal_sequence: d.wal_sequence(),
+                    outcome: Outcome::MarketChanged {
+                        market_id: d.market_id(),
+                        status: MarketStatus::try_from(d.status() as u8)?,
+                    },
+                },
+            })
+        }
         kind => Err(CodecError::UnsupportedMessage(kind)),
     }
 }
 
 pub fn encode_event(frame: &EventFrame, output: &mut [u8]) -> Result<usize, CodecError> {
     match frame.event {
+        MarketEvent::MarketListed(definition) => {
+            encode!(output, market_listed_codec, MarketListedEncoder, |e| {
+                e.stream_epoch(frame.stream_epoch);
+                e.packet_sequence(frame.packet_sequence);
+                e.wal_sequence(frame.wal_sequence);
+                e.event_index(frame.event_index);
+                put_market(e.definition_encoder(), definition)?;
+            })
+        }
+        MarketEvent::MarketStatusChanged { market_id, status } => encode!(
+            output,
+            market_status_changed_codec,
+            MarketStatusChangedEncoder,
+            |e| {
+                e.stream_epoch(frame.stream_epoch);
+                e.packet_sequence(frame.packet_sequence);
+                e.wal_sequence(frame.wal_sequence);
+                e.event_index(frame.event_index);
+                e.market_id(market_id);
+                e.status((status as u8).into());
+            }
+        ),
         MarketEvent::Trade {
             market_id,
             aggressor_side,
@@ -603,6 +742,29 @@ pub fn decode_event(input: &[u8]) -> Result<EventFrame, CodecError> {
                     order_venue_id: d.order_venue_id(),
                     order_sequence: d.order_sequence(),
                     cancelled_quantity: d.cancelled_quantity(),
+                },
+            })
+        }
+        sbe::market_listed_codec::SBE_TEMPLATE_ID => {
+            let d = decoder!(h, market_listed_codec, MarketListedDecoder);
+            Ok(EventFrame {
+                stream_epoch: d.stream_epoch(),
+                packet_sequence: d.packet_sequence(),
+                wal_sequence: d.wal_sequence(),
+                event_index: d.event_index(),
+                event: MarketEvent::MarketListed(market(d.definition_decoder())?),
+            })
+        }
+        sbe::market_status_changed_codec::SBE_TEMPLATE_ID => {
+            let d = decoder!(h, market_status_changed_codec, MarketStatusChangedDecoder);
+            Ok(EventFrame {
+                stream_epoch: d.stream_epoch(),
+                packet_sequence: d.packet_sequence(),
+                wal_sequence: d.wal_sequence(),
+                event_index: d.event_index(),
+                event: MarketEvent::MarketStatusChanged {
+                    market_id: d.market_id(),
+                    status: MarketStatus::try_from(d.status() as u8)?,
                 },
             })
         }

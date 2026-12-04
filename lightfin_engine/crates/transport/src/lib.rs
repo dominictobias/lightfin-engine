@@ -11,8 +11,8 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 
 use engine::{
     AccountId, AssetId, CancelOrder, Command, CommandId, CommittedBalance, Disposition, Engine,
-    EngineError, Funding, MarketId, OrderId, OrderType, Outcome, PlaceOrder, ReadError, Rejection,
-    Side, TimeInForce, VenueId,
+    EngineError, Funding, Market, MarketChange, MarketId, MarketStatus, OrderId, OrderType,
+    Outcome, PlaceOrder, ReadError, Rejection, Side, TimeInForce, VenueId,
 };
 use lightfin_protocol as wire;
 use thiserror::Error;
@@ -99,7 +99,7 @@ struct PendingResponse {
     wal_sequence: u64,
     destination: SocketAddr,
     len: usize,
-    bytes: [u8; wire::MAX_COMMAND_DATAGRAM_LEN],
+    bytes: [u8; wire::MAX_RESPONSE_FRAME_LEN],
     record: Option<engine::record::Record>,
 }
 
@@ -140,7 +140,7 @@ pub struct UdpServer {
     receive: udp::RecvBatch,
     acks: udp::SendBatch,
     packed: Box<[PackedDatagram]>,
-    send_buffer: [u8; wire::MAX_COMMAND_DATAGRAM_LEN],
+    send_buffer: [u8; wire::MAX_RESPONSE_FRAME_LEN],
     counters: TransportCounters,
     market_data: Option<MarketDataPublisher>,
     private_data: Option<PrivateDataPublisher>,
@@ -217,7 +217,7 @@ impl UdpServer {
                 udp::BATCH
             ]
             .into_boxed_slice(),
-            send_buffer: [0; wire::MAX_COMMAND_DATAGRAM_LEN],
+            send_buffer: [0; wire::MAX_RESPONSE_FRAME_LEN],
             counters: TransportCounters::default(),
             market_data: None,
             private_data: None,
@@ -692,7 +692,7 @@ impl UdpServer {
             wal_sequence,
             destination,
             len: 0,
-            bytes: [0; wire::MAX_COMMAND_DATAGRAM_LEN],
+            bytes: [0; wire::MAX_RESPONSE_FRAME_LEN],
             record,
         };
         pending.len = wire::encode_response(&frame, &mut pending.bytes)
@@ -943,6 +943,43 @@ fn to_engine_command(
                 Command::Withdraw(funding)
             })
         }
+        wire::Request::ListMarket(v) => {
+            let name = |bytes: &[u8]| {
+                wire::market_name(bytes)
+                    .map(str::to_owned)
+                    .map_err(|_| wire::ProtocolErrorCode::InvalidField)
+            };
+            Ok(Command::Market {
+                cmd_id,
+                change: MarketChange::List(Market {
+                    id: MarketId(v.market_id),
+                    symbol: name(&v.symbol[..])?,
+                    base_asset_id: AssetId(v.base_asset_id),
+                    base_asset: name(&v.base_asset[..])?,
+                    quote_asset_id: AssetId(v.quote_asset_id),
+                    quote_asset: name(&v.quote_asset[..])?,
+                    tick_size: v.tick_size,
+                    lot_size: v.lot_size,
+                    min_order_size: v.min_order_size,
+                    max_order_quantity: v.max_order_quantity,
+                    min_price: v.min_price,
+                    max_price: v.max_price,
+                    max_orders: v.max_orders,
+                    max_price_levels: v.max_price_levels,
+                }),
+            })
+        }
+        wire::Request::SetMarketStatus { market_id, status } => Ok(Command::Market {
+            cmd_id,
+            change: MarketChange::SetStatus {
+                market_id: MarketId(market_id),
+                status: match status {
+                    wire::MarketStatus::Active => MarketStatus::Active,
+                    wire::MarketStatus::Paused => MarketStatus::Paused,
+                    wire::MarketStatus::Retired => MarketStatus::Retired,
+                },
+            },
+        }),
         wire::Request::Health | wire::Request::Balance(_) => {
             Err(wire::ProtocolErrorCode::InvalidField)
         }
@@ -964,6 +1001,14 @@ fn balance_frame(
             available: balance.balance.available,
             reserved: balance.balance.reserved,
         }),
+    }
+}
+
+fn wire_market_status(status: MarketStatus) -> wire::MarketStatus {
+    match status {
+        MarketStatus::Active => wire::MarketStatus::Active,
+        MarketStatus::Paused => wire::MarketStatus::Paused,
+        MarketStatus::Retired => wire::MarketStatus::Retired,
     }
 }
 
@@ -1008,10 +1053,19 @@ fn committed_response(
                     released_amount,
                 },
                 Outcome::Funded { available_after } => wire::Outcome::Funded { available_after },
+                Outcome::MarketChanged { market_id, status } => wire::Outcome::MarketChanged {
+                    market_id: market_id.0,
+                    status: wire_market_status(status),
+                },
                 Outcome::Rejected(rejection) => wire::Outcome::Rejected {
                     reason: rejection_code(rejection),
                     detail: match rejection {
-                        Rejection::UnknownMarket(market) => market.0,
+                        Rejection::UnknownMarket(market)
+                        | Rejection::MarketUnavailable(market)
+                        | Rejection::DuplicateMarket(market)
+                        | Rejection::InvalidMarketDefinition(market)
+                        | Rejection::InvalidMarketTransition(market)
+                        | Rejection::MarketHasOpenOrders(market) => market.0,
                         _ => 0,
                     },
                 },
@@ -1040,5 +1094,10 @@ fn rejection_code(rejection: Rejection) -> wire::RejectionCode {
         Rejection::InvalidAmount => wire::RejectionCode::InvalidAmount,
         Rejection::BalanceOverflow => wire::RejectionCode::BalanceOverflow,
         Rejection::OrderWorkLimit => wire::RejectionCode::OrderWorkLimit,
+        Rejection::MarketUnavailable(_) => wire::RejectionCode::MarketUnavailable,
+        Rejection::DuplicateMarket(_) => wire::RejectionCode::DuplicateMarket,
+        Rejection::InvalidMarketDefinition(_) => wire::RejectionCode::InvalidMarketDefinition,
+        Rejection::InvalidMarketTransition(_) => wire::RejectionCode::InvalidMarketTransition,
+        Rejection::MarketHasOpenOrders(_) => wire::RejectionCode::MarketHasOpenOrders,
     }
 }

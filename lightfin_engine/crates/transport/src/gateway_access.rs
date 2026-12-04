@@ -36,6 +36,9 @@ impl GatewayAccess {
         let permission = match frame.message {
             Request::Place(_) | Request::Cancel(_) => GatewayPermission::Trading,
             Request::Deposit(_) | Request::Withdraw(_) => GatewayPermission::Funding,
+            Request::ListMarket(_) | Request::SetMarketStatus { .. } => {
+                GatewayPermission::MarketAdministration
+            }
             Request::Balance(_) => return self.balance_readers.contains(&source),
             Request::Health => return true,
         };

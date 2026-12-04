@@ -59,7 +59,6 @@ pub enum GatewayPermission {
     Trading,
     Funding,
     BalanceRead,
-    /// Reserved for sequenced market controls.
     MarketAdministration,
 }
 
@@ -88,9 +87,9 @@ pub struct Market {
     /// Engine-enforced price collar ceiling. Zero means unbounded.
     #[serde(default, deserialize_with = "deserialize_scaled")]
     pub max_price: u64,
-    /// Fixed resting-order slab capacity allocated for this market at startup.
+    /// Fixed resting-order slab capacity allocated when the book opens.
     pub max_orders: u32,
-    /// Fixed distinct-price slab capacity allocated for this market at startup.
+    /// Fixed distinct-price slab capacity allocated when the book opens.
     pub max_price_levels: u32,
 }
 
@@ -165,77 +164,83 @@ impl VenueConfig {
             }
             seen_ids.push(market.id);
 
-            if market.base_asset_id == market.quote_asset_id {
-                return Err(ConfigError::InvalidMarket(format!(
-                    "{} has the same base and quote asset id ({})",
-                    market.symbol, market.base_asset_id
-                )));
-            }
-            if market.tick_size == 0 || market.lot_size == 0 || market.min_order_size == 0 {
-                return Err(ConfigError::InvalidMarket(format!(
-                    "{} has a zero tick, lot, or minimum",
-                    market.symbol
-                )));
-            }
-            // Every fill is a lot multiple executed at a tick multiple, so this
-            // makes every quote amount (price * quantity / SCALE) exact and
-            // non-zero. Without it, settlement truncation strands dust in
-            // maker reservations and a sub-unit maker remainder can wedge its
-            // price level (every crossing taker computes a zero-value fill).
-            let quote_unit = u128::from(market.tick_size) * u128::from(market.lot_size);
-            if quote_unit % u128::from(SCALE) != 0 {
-                return Err(ConfigError::InvalidMarket(format!(
-                    "{}: tick_size * lot_size ({quote_unit}) must be a multiple of the fixed-point \
-                     scale {}, so every fill settles to an exact, non-zero quote amount",
-                    market.symbol, SCALE
-                )));
-            }
-            if !market.min_order_size.is_multiple_of(market.lot_size) {
-                return Err(ConfigError::InvalidMarket(format!(
-                    "{}: min_order_size ({}) must be a lot_size multiple",
-                    market.symbol, market.min_order_size
-                )));
-            }
-            if market.max_orders == 0
-                || market.max_orders == u32::MAX
-                || market.max_price_levels == 0
-                || market.max_price_levels == u32::MAX
-                || market.max_price_levels > market.max_orders
-            {
-                return Err(ConfigError::InvalidMarket(format!(
-                    "{} has invalid matching capacities: max_orders={}, max_price_levels={}",
-                    market.symbol, market.max_orders, market.max_price_levels
-                )));
-            }
-            if market.max_order_quantity != 0
-                && (market.max_order_quantity < market.min_order_size
-                    || !market.max_order_quantity.is_multiple_of(market.lot_size))
-            {
-                return Err(ConfigError::InvalidMarket(format!(
-                    "{}: max_order_quantity ({}) must be a lot_size multiple no smaller than \
-                     min_order_size ({})",
-                    market.symbol, market.max_order_quantity, market.min_order_size
-                )));
-            }
-            if market.min_price != 0 && !market.min_price.is_multiple_of(market.tick_size) {
-                return Err(ConfigError::InvalidMarket(format!(
-                    "{}: min_price ({}) must be a tick_size multiple",
-                    market.symbol, market.min_price
-                )));
-            }
-            if market.max_price != 0 && !market.max_price.is_multiple_of(market.tick_size) {
-                return Err(ConfigError::InvalidMarket(format!(
-                    "{}: max_price ({}) must be a tick_size multiple",
-                    market.symbol, market.max_price
-                )));
-            }
-            if market.min_price != 0 && market.max_price != 0 && market.min_price > market.max_price
-            {
-                return Err(ConfigError::InvalidMarket(format!(
-                    "{}: min_price ({}) exceeds max_price ({})",
-                    market.symbol, market.min_price, market.max_price
-                )));
-            }
+            market.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl Market {
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if self.base_asset_id == self.quote_asset_id {
+            return Err(ConfigError::InvalidMarket(format!(
+                "{} has the same base and quote asset id ({})",
+                self.symbol, self.base_asset_id
+            )));
+        }
+        if self.tick_size == 0 || self.lot_size == 0 || self.min_order_size == 0 {
+            return Err(ConfigError::InvalidMarket(format!(
+                "{} has a zero tick, lot, or minimum",
+                self.symbol
+            )));
+        }
+        // Every fill is a lot multiple executed at a tick multiple, so this
+        // makes every quote amount (price * quantity / SCALE) exact and
+        // non-zero. Without it, settlement truncation strands dust in
+        // maker reservations and a sub-unit maker remainder can wedge its
+        // price level (every crossing taker computes a zero-value fill).
+        let quote_unit = u128::from(self.tick_size) * u128::from(self.lot_size);
+        if quote_unit % u128::from(SCALE) != 0 {
+            return Err(ConfigError::InvalidMarket(format!(
+                "{}: tick_size * lot_size ({quote_unit}) must be a multiple of the fixed-point \
+                 scale {}, so every fill settles to an exact, non-zero quote amount",
+                self.symbol, SCALE
+            )));
+        }
+        if !self.min_order_size.is_multiple_of(self.lot_size) {
+            return Err(ConfigError::InvalidMarket(format!(
+                "{}: min_order_size ({}) must be a lot_size multiple",
+                self.symbol, self.min_order_size
+            )));
+        }
+        if self.max_orders == 0
+            || self.max_orders == u32::MAX
+            || self.max_price_levels == 0
+            || self.max_price_levels == u32::MAX
+            || self.max_price_levels > self.max_orders
+        {
+            return Err(ConfigError::InvalidMarket(format!(
+                "{} has invalid matching capacities: max_orders={}, max_price_levels={}",
+                self.symbol, self.max_orders, self.max_price_levels
+            )));
+        }
+        if self.max_order_quantity != 0
+            && (self.max_order_quantity < self.min_order_size
+                || !self.max_order_quantity.is_multiple_of(self.lot_size))
+        {
+            return Err(ConfigError::InvalidMarket(format!(
+                "{}: max_order_quantity ({}) must be a lot_size multiple no smaller than \
+                 min_order_size ({})",
+                self.symbol, self.max_order_quantity, self.min_order_size
+            )));
+        }
+        if self.min_price != 0 && !self.min_price.is_multiple_of(self.tick_size) {
+            return Err(ConfigError::InvalidMarket(format!(
+                "{}: min_price ({}) must be a tick_size multiple",
+                self.symbol, self.min_price
+            )));
+        }
+        if self.max_price != 0 && !self.max_price.is_multiple_of(self.tick_size) {
+            return Err(ConfigError::InvalidMarket(format!(
+                "{}: max_price ({}) must be a tick_size multiple",
+                self.symbol, self.max_price
+            )));
+        }
+        if self.min_price != 0 && self.max_price != 0 && self.min_price > self.max_price {
+            return Err(ConfigError::InvalidMarket(format!(
+                "{}: min_price ({}) exceeds max_price ({})",
+                self.symbol, self.min_price, self.max_price
+            )));
         }
         Ok(())
     }
@@ -287,7 +292,11 @@ where
             Ok(value)
         }
     }
-    deserializer.deserialize_any(ScaledVisitor)
+    if deserializer.is_human_readable() {
+        deserializer.deserialize_any(ScaledVisitor)
+    } else {
+        u64::deserialize(deserializer)
+    }
 }
 
 #[cfg(test)]

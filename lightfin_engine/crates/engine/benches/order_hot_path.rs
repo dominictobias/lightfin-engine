@@ -104,7 +104,7 @@ fn fund(engine: &mut Engine) {
 /// falls behind.
 fn submit(engine: &mut Engine, command: Command) {
     loop {
-        match engine.submit(command, 0) {
+        match engine.submit(command.clone(), 0) {
             Ok(_) => return,
             Err(engine::EngineError::Wal(wal::WalError::QueueFull { .. })) => {
                 std::thread::yield_now()

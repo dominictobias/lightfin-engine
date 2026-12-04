@@ -2,7 +2,7 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 
 use engine::matching::OrderSide;
-use engine::record::Record;
+use engine::{Market, MarketChange, Record};
 use lightfin_protocol::{self as wire, EventFrame, MarketEvent};
 use thiserror::Error;
 
@@ -28,6 +28,8 @@ pub enum PublishError {
     TooManyEvents,
     #[error("market-data packet sequence exhausted")]
     SequenceExhausted,
+    #[error("invalid market definition in durable record: {0}")]
+    MarketDefinition(#[from] wire::CodecError),
 }
 
 /// Best-effort sequenced UDP publisher. `destination` may be a multicast or
@@ -38,7 +40,7 @@ pub struct MarketDataPublisher {
     destination: SocketAddr,
     stream_epoch: u64,
     next_packet_sequence: u64,
-    batch: FeedBatch<{ wire::MAX_COMMAND_DATAGRAM_LEN }>,
+    batch: FeedBatch<{ wire::MAX_DATAGRAM_LEN }>,
     counters: MarketDataCounters,
 }
 
@@ -213,12 +215,50 @@ pub fn visit_public_events(
             );
             count = 1;
         }
+        Record::MarketChanged { change, .. } => {
+            let event = match change {
+                MarketChange::List(market) => MarketEvent::MarketListed(market_definition(market)?),
+                MarketChange::SetStatus { market_id, status } => MarketEvent::MarketStatusChanged {
+                    market_id: market_id.0,
+                    status: super::wire_market_status(*status),
+                },
+            };
+            visitor(0, event);
+            count = 1;
+        }
         Record::Binding { .. }
         | Record::Deposited(_)
         | Record::Withdrawn(_)
         | Record::Rejected { .. } => {}
     }
     Ok(count)
+}
+
+fn market_definition(market: &Market) -> Result<wire::MarketDefinition, wire::CodecError> {
+    fn padded<const N: usize>(name: &str) -> Result<[u8; N], wire::CodecError> {
+        let mut bytes = [0; N];
+        bytes
+            .get_mut(..name.len())
+            .ok_or(wire::CodecError::InvalidField)?
+            .copy_from_slice(name.as_bytes());
+        Ok(bytes)
+    }
+    Ok(wire::MarketDefinition {
+        market_id: market.id.0,
+        symbol: padded(&market.symbol)?,
+        base_asset_id: market.base_asset_id.0,
+        base_asset: padded(&market.base_asset)?,
+        quote_asset_id: market.quote_asset_id.0,
+        quote_asset: padded(&market.quote_asset)?,
+        tick_size: market.tick_size,
+        lot_size: market.lot_size,
+        min_order_size: market.min_order_size,
+        max_order_quantity: market.max_order_quantity,
+        min_price: market.min_price,
+        max_price: market.max_price,
+        max_orders: market.max_orders,
+        max_price_levels: market.max_price_levels,
+    })
 }
 
 fn side(side: OrderSide) -> wire::Side {
