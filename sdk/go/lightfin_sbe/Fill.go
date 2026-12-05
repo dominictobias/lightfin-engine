@@ -27,8 +27,8 @@ const (
 	FillSbeBlockLength     uint16 = uint16(132)
 	FillSbeTemplateID      uint16 = uint16(303)
 	FillSbeSchemaID        uint16 = uint16(77)
-	FillSbeSchemaVersion   uint16 = uint16(1)
-	FillSbeSemanticVersion string = "1.0"
+	FillSbeSchemaVersion   uint16 = uint16(2)
+	FillSbeSemanticVersion string = "2.0"
 )
 
 func (m *Fill) SbeBlockLength() uint16 {
@@ -48,11 +48,11 @@ func (m *Fill) SbeSchemaId() uint16 {
 }
 
 func (m *Fill) SbeSchemaVersion() uint16 {
-	return uint16(1)
+	return uint16(2)
 }
 
 func (m *Fill) SbeSemanticVersion() string {
-	return "1.0"
+	return "2.0"
 }
 
 func (m *Fill) SbeSemanticType() string {

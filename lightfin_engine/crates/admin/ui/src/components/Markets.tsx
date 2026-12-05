@@ -3,10 +3,12 @@ import { type FormEvent, useCallback, useEffect, useState } from 'react'
 import { Badge } from './Badge'
 import { StatusTable } from './StatusTable'
 
+type ClearingMode = 'spot' | 'venue_cleared'
 type MarketStatus = 'active' | 'paused' | 'retired'
 type Definition = {
   market_id: number
   symbol: string
+  clearing: ClearingMode
   base_asset_id: number
   base_asset: string
   quote_asset_id: number
@@ -68,10 +70,32 @@ const button =
 const fields = [
   { label: 'Market ID', name: 'market_id', kind: 'integer', max: 65_535 },
   { label: 'Symbol', name: 'symbol', kind: 'text', max: 24 },
-  { label: 'Base asset ID', name: 'base_asset_id', kind: 'integer' },
-  { label: 'Base asset', name: 'base_asset', kind: 'text', max: 16 },
-  { label: 'Quote asset ID', name: 'quote_asset_id', kind: 'integer' },
-  { label: 'Quote asset', name: 'quote_asset', kind: 'text', max: 16 },
+  {
+    label: 'Base asset ID',
+    name: 'base_asset_id',
+    spot: true,
+    kind: 'integer',
+  },
+  {
+    label: 'Base asset',
+    name: 'base_asset',
+    spot: true,
+    kind: 'text',
+    max: 16,
+  },
+  {
+    label: 'Quote asset ID',
+    name: 'quote_asset_id',
+    spot: true,
+    kind: 'integer',
+  },
+  {
+    label: 'Quote asset',
+    name: 'quote_asset',
+    spot: true,
+    kind: 'text',
+    max: 16,
+  },
   { label: 'Tick size', name: 'tick_size', kind: 'decimal' },
   { label: 'Lot size', name: 'lot_size', kind: 'decimal' },
   { label: 'Minimum order size', name: 'min_order_size', kind: 'decimal' },
@@ -95,7 +119,7 @@ const fields = [
 function listing(form: HTMLFormElement): Definition {
   const data = new FormData(form)
   const values = fields.map(field => {
-    const value = String(data.get(field.name)).trim()
+    const value = String(data.get(field.name) ?? '').trim()
     if (field.kind === 'integer') return [field.name, Number(value)]
     if (field.kind === 'text') return [field.name, value]
     if (!/^\d+(\.\d{1,8})?$/.test(value))
@@ -108,7 +132,10 @@ function listing(form: HTMLFormElement): Definition {
       throw new Error(`${field.label} exceeds the supported range.`)
     return [field.name, units.toString()]
   })
-  return Object.fromEntries(values) as Definition
+  return {
+    ...Object.fromEntries(values),
+    clearing: data.get('clearing'),
+  } as Definition
 }
 
 function decimal(units: string) {
@@ -123,6 +150,7 @@ export function Markets() {
   const [submission, setSubmission] = useState<Submission>()
   const [sending, setSending] = useState(false)
   const [message, setMessage] = useState('')
+  const [clearing, setClearing] = useState<ClearingMode>('spot')
   const refresh = useCallback(async () => {
     try {
       const response = await fetch('/api/markets', {
@@ -234,7 +262,7 @@ export function Markets() {
           headingId="markets-title"
           columns={[
             'Market',
-            'Assets',
+            'Clearing',
             'Status',
             'Definition',
             ...(view.can_manage ? ['Actions'] : []),
@@ -247,7 +275,9 @@ export function Markets() {
                 <span className="text-muted">#{market.market_id}</span>
               </th>
               <td>
-                {market.base_asset} / {market.quote_asset}
+                {market.clearing === 'venue_cleared'
+                  ? 'Venue-cleared'
+                  : `Spot · ${market.base_asset} / ${market.quote_asset}`}
               </td>
               <td>
                 <Badge
@@ -269,7 +299,12 @@ export function Markets() {
                   <dl className="mt-2 grid gap-1 text-sm">
                     {fields
                       .slice(2)
-                      .filter(field => field.kind !== 'text')
+                      .filter(
+                        field =>
+                          field.kind !== 'text' &&
+                          (market.clearing !== 'venue_cleared' ||
+                            !('spot' in field)),
+                      )
                       .map(field => (
                         <div
                           key={field.name}
@@ -357,33 +392,51 @@ export function Markets() {
               className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
               onSubmit={list}
             >
-              {fields.map(field => (
-                <label
-                  key={field.name}
-                  className="grid gap-1 text-sm text-muted"
+              <label className="grid gap-1 text-sm text-muted">
+                Clearing
+                <select
+                  name="clearing"
+                  value={clearing}
+                  onChange={event =>
+                    setClearing(event.target.value as ClearingMode)
+                  }
+                  className="w-full rounded-md border border-line bg-canvas px-2.5 py-1.5 text-ink"
                 >
-                  {field.label}
-                  <input
-                    required
-                    type={field.kind === 'integer' ? 'number' : 'text'}
-                    inputMode={field.kind === 'decimal' ? 'decimal' : undefined}
-                    name={field.name}
-                    min={field.kind === 'integer' ? 0 : undefined}
-                    max={
-                      field.kind === 'integer'
-                        ? 'max' in field
-                          ? field.max
-                          : 4_294_967_295
-                        : undefined
-                    }
-                    maxLength={field.kind === 'text' ? field.max : undefined}
-                    defaultValue={
-                      'initial' in field ? field.initial : undefined
-                    }
-                    className="w-full rounded-md border border-line bg-canvas px-2.5 py-1.5 text-ink"
-                  />
-                </label>
-              ))}
+                  <option value="spot">Spot</option>
+                  <option value="venue_cleared">Venue-cleared</option>
+                </select>
+              </label>
+              {fields
+                .filter(field => clearing === 'spot' || !('spot' in field))
+                .map(field => (
+                  <label
+                    key={field.name}
+                    className="grid gap-1 text-sm text-muted"
+                  >
+                    {field.label}
+                    <input
+                      required
+                      type={field.kind === 'integer' ? 'number' : 'text'}
+                      inputMode={
+                        field.kind === 'decimal' ? 'decimal' : undefined
+                      }
+                      name={field.name}
+                      min={field.kind === 'integer' ? 0 : undefined}
+                      max={
+                        field.kind === 'integer'
+                          ? 'max' in field
+                            ? field.max
+                            : 4_294_967_295
+                          : undefined
+                      }
+                      maxLength={field.kind === 'text' ? field.max : undefined}
+                      defaultValue={
+                        'initial' in field ? field.initial : undefined
+                      }
+                      className="w-full rounded-md border border-line bg-canvas px-2.5 py-1.5 text-ink"
+                    />
+                  </label>
+                ))}
               <button
                 type="submit"
                 className={button + ' self-end'}

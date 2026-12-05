@@ -26,8 +26,8 @@ const (
 	ReleasedSbeBlockLength     uint16 = uint16(80)
 	ReleasedSbeTemplateID      uint16 = uint16(302)
 	ReleasedSbeSchemaID        uint16 = uint16(77)
-	ReleasedSbeSchemaVersion   uint16 = uint16(1)
-	ReleasedSbeSemanticVersion string = "1.0"
+	ReleasedSbeSchemaVersion   uint16 = uint16(2)
+	ReleasedSbeSemanticVersion string = "2.0"
 )
 
 func (m *Released) SbeBlockLength() uint16 {
@@ -47,11 +47,11 @@ func (m *Released) SbeSchemaId() uint16 {
 }
 
 func (m *Released) SbeSchemaVersion() uint16 {
-	return uint16(1)
+	return uint16(2)
 }
 
 func (m *Released) SbeSemanticVersion() string {
-	return "1.0"
+	return "2.0"
 }
 
 func (m *Released) SbeSemanticType() string {

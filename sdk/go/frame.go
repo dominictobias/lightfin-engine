@@ -117,6 +117,16 @@ func Decode(b []byte) (Message, error) {
 		return view(new(sbe.Fill), &h, b)
 	case sbe.FundingEventSbeTemplateID:
 		return view(new(sbe.FundingEvent), &h, b)
+	case sbe.CommandRejectedSbeTemplateID:
+		return view(new(sbe.CommandRejected), &h, b)
+	case sbe.VenueOrderCancelledSbeTemplateID:
+		return view(new(sbe.VenueOrderCancelled), &h, b)
+	case sbe.VenueOrderPlacedSbeTemplateID:
+		return view(new(sbe.VenueOrderPlaced), &h, b)
+	case sbe.VenueExecutionSbeTemplateID:
+		return view(new(sbe.VenueExecution), &h, b)
+	case sbe.CommittedVenueCancelledSbeTemplateID:
+		return view(new(sbe.CommittedVenueCancelled), &h, b)
 	}
 	return nil, fmt.Errorf("%w: unknown template %d", errFrame, h.TemplateId())
 }
@@ -166,6 +176,7 @@ type Order struct {
 // MarketDefinition describes a live listing. Prices and quantities are scaled by 1e8.
 type MarketDefinition struct {
 	MarketID                                          uint16
+	Clearing                                          sbe.ClearingMode
 	Symbol, BaseAsset, QuoteAsset                     string
 	BaseAssetID, QuoteAssetID                         uint32
 	TickSize, LotSize, MinOrderSize, MaxOrderQuantity uint64
@@ -176,6 +187,12 @@ type MarketDefinition struct {
 // ListMarket appends a listing command. An invalid wire name leaves the batch unchanged.
 func (b *Batch) ListMarket(m MarketDefinition) error {
 	var shape sbe.MarketDefinition
+	if m.Clearing == 0 {
+		m.Clearing = sbe.ClearingMode_Spot
+	}
+	if !validEnum(uint8(m.Clearing), sbe.LookupClearingMode) {
+		return fmt.Errorf("%w: invalid clearing mode", errFrame)
+	}
 	if !validName(m.Symbol, shape.SymbolLength()) ||
 		!validName(m.BaseAsset, shape.BaseSymbolLength()) ||
 		!validName(m.QuoteAsset, shape.QuoteSymbolLength()) {
@@ -186,7 +203,7 @@ func (b *Batch) ListMarket(m MarketDefinition) error {
 		PutBaseSymbol([]byte(m.BaseAsset)).SetQuoteAssetId(m.QuoteAssetID).PutQuoteSymbol([]byte(m.QuoteAsset)).
 		SetTickSize(m.TickSize).SetLotSize(m.LotSize).SetMinOrderSize(m.MinOrderSize).
 		SetMaxOrderQuantity(m.MaxOrderQuantity).SetMinPrice(m.MinPrice).SetMaxPrice(m.MaxPrice).
-		SetMaxOrders(m.MaxOrders).SetMaxPriceLevels(m.MaxPriceLevels)
+		SetMaxOrders(m.MaxOrders).SetMaxPriceLevels(m.MaxPriceLevels).SetClearing(m.Clearing)
 	return nil
 }
 
@@ -204,6 +221,9 @@ func validName(name string, width int) bool {
 }
 
 func validMarketDefinition(d *sbe.MarketDefinition) bool {
+	if !validEnum(d.ClearingRaw(), sbe.LookupClearingMode) {
+		return false
+	}
 	for _, field := range [][]byte{d.Symbol(), d.BaseSymbol(), d.QuoteSymbol()} {
 		if !validName(string(bytes.TrimRight(field, "\x00")), len(field)) {
 			return false
@@ -314,6 +334,18 @@ func validFields(m Message) bool {
 	case *sbe.Fill:
 		return validEnum(v.SideRaw(), sbe.LookupSide) &&
 			validEnum(v.LiquidityRaw(), sbe.LookupLiquidityRole) &&
+			v.EventIndex() < v.EventCount()
+	case *sbe.VenueExecution:
+		return validEnum(v.AggressorSideRaw(), sbe.LookupSide) &&
+			v.EventIndex() < v.EventCount()
+	case *sbe.VenueOrderPlaced:
+		return validEnum(v.SideRaw(), sbe.LookupSide) &&
+			validEnum(v.DispositionRaw(), sbe.LookupDisposition) &&
+			v.EventIndex() < v.EventCount()
+	case *sbe.VenueOrderCancelled:
+		return v.EventIndex() < v.EventCount()
+	case *sbe.CommandRejected:
+		return validEnum(v.ReasonRaw(), sbe.LookupRejectionCode) &&
 			v.EventIndex() < v.EventCount()
 	case *sbe.FundingEvent:
 		return validEnum(v.DirectionRaw(), sbe.LookupFundingDirection) &&

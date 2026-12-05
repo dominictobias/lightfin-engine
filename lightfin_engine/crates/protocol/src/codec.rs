@@ -74,6 +74,7 @@ fn put_market<'a, P: sbe::Writer<'a> + Default>(
     market_name(&v.base_asset)?;
     market_name(&v.quote_asset)?;
     field.market_id(v.market_id);
+    field.clearing((v.clearing as u8).into());
     field.symbol(&v.symbol);
     field.base_asset_id(v.base_asset_id);
     field.base_symbol(&v.base_asset);
@@ -95,6 +96,7 @@ fn market<'a, P: sbe::Reader<'a> + sbe::ActingVersion + Default>(
 ) -> Result<MarketDefinition, CodecError> {
     let definition = MarketDefinition {
         market_id: field.market_id(),
+        clearing: ClearingMode::try_from(field.clearing() as u8)?,
         symbol: field.symbol(),
         base_asset_id: field.base_asset_id(),
         base_asset: field.base_symbol(),
@@ -348,6 +350,25 @@ pub fn encode_response(frame: &Frame<Response>, output: &mut [u8]) -> Result<usi
         ),
         Response::Committed {
             wal_sequence,
+            outcome:
+                Outcome::VenueCancelled {
+                    order_sequence,
+                    cancelled_quantity,
+                },
+        } => encode!(
+            output,
+            committed_venue_cancelled_codec,
+            CommittedVenueCancelledEncoder,
+            |e| {
+                e.venue_id(frame.venue_id);
+                e.sequence(frame.sequence);
+                e.wal_sequence(wal_sequence);
+                e.order_sequence(order_sequence);
+                e.cancelled_quantity(cancelled_quantity);
+            }
+        ),
+        Response::Committed {
+            wal_sequence,
             outcome: Outcome::Funded { available_after },
         } => encode!(
             output,
@@ -485,6 +506,24 @@ pub fn decode_response(input: &[u8]) -> Result<Frame<Response>, CodecError> {
                     outcome: Outcome::Cancelled {
                         order_sequence: d.order_sequence(),
                         released_amount: amount(d.released_amount_decoder()),
+                    },
+                },
+            })
+        }
+        sbe::committed_venue_cancelled_codec::SBE_TEMPLATE_ID => {
+            let d = decoder!(
+                h,
+                committed_venue_cancelled_codec,
+                CommittedVenueCancelledDecoder
+            );
+            Ok(Frame {
+                venue_id: d.venue_id(),
+                sequence: d.sequence(),
+                message: Response::Committed {
+                    wal_sequence: d.wal_sequence(),
+                    outcome: Outcome::VenueCancelled {
+                        order_sequence: d.order_sequence(),
+                        cancelled_quantity: d.cancelled_quantity(),
                     },
                 },
             })
@@ -855,6 +894,123 @@ pub fn encode_private_event(
             e.quantity(quantity);
             e.executed_at_millis(executed_at_millis);
         }),
+        AccountEvent::VenueExecution {
+            fill_index,
+            market_id,
+            maker_venue_id,
+            maker_order_sequence,
+            maker_account_id,
+            taker_venue_id,
+            taker_order_sequence,
+            taker_account_id,
+            aggressor_side,
+            price,
+            quantity,
+            maker_remaining_quantity,
+            executed_at_millis,
+        } => encode!(output, venue_execution_codec, VenueExecutionEncoder, |e| {
+            e.stream_epoch(frame.stream_epoch);
+            e.packet_sequence(frame.packet_sequence);
+            e.wal_sequence(frame.wal_sequence);
+            e.event_index(frame.event_index);
+            e.event_count(frame.event_count);
+            e.fill_index(fill_index);
+            e.market_id(market_id);
+            e.maker_venue_id(maker_venue_id);
+            e.maker_order_sequence(maker_order_sequence);
+            e.maker_account_id(maker_account_id);
+            e.taker_venue_id(taker_venue_id);
+            e.taker_order_sequence(taker_order_sequence);
+            e.taker_account_id(taker_account_id);
+            e.aggressor_side((aggressor_side as u8).into());
+            e.price(price);
+            e.quantity(quantity);
+            e.maker_remaining_quantity(maker_remaining_quantity);
+            e.executed_at_millis(executed_at_millis);
+        }),
+        AccountEvent::VenueOrderPlaced {
+            venue_id,
+            command_sequence,
+            order_sequence,
+            account_id,
+            market_id,
+            side,
+            price,
+            filled_quantity,
+            resting_quantity,
+            disposition,
+            order_venue_id,
+        } => encode!(
+            output,
+            venue_order_placed_codec,
+            VenueOrderPlacedEncoder,
+            |e| {
+                e.stream_epoch(frame.stream_epoch);
+                e.packet_sequence(frame.packet_sequence);
+                e.wal_sequence(frame.wal_sequence);
+                e.event_index(frame.event_index);
+                e.event_count(frame.event_count);
+                e.venue_id(venue_id);
+                e.command_sequence(command_sequence);
+                e.order_sequence(order_sequence);
+                e.account_id(account_id);
+                e.market_id(market_id);
+                e.side((side as u8).into());
+                e.price(price);
+                e.filled_quantity(filled_quantity);
+                e.resting_quantity(resting_quantity);
+                e.disposition((disposition as u8).into());
+                e.order_venue_id(order_venue_id);
+            }
+        ),
+        AccountEvent::VenueOrderCancelled {
+            venue_id,
+            command_sequence,
+            order_sequence,
+            account_id,
+            market_id,
+            cancelled_quantity,
+            order_venue_id,
+        } => encode!(
+            output,
+            venue_order_cancelled_codec,
+            VenueOrderCancelledEncoder,
+            |e| {
+                e.stream_epoch(frame.stream_epoch);
+                e.packet_sequence(frame.packet_sequence);
+                e.wal_sequence(frame.wal_sequence);
+                e.event_index(frame.event_index);
+                e.event_count(frame.event_count);
+                e.venue_id(venue_id);
+                e.command_sequence(command_sequence);
+                e.order_sequence(order_sequence);
+                e.account_id(account_id);
+                e.market_id(market_id);
+                e.cancelled_quantity(cancelled_quantity);
+                e.order_venue_id(order_venue_id);
+            }
+        ),
+        AccountEvent::CommandRejected {
+            venue_id,
+            command_sequence,
+            reason,
+            detail,
+        } => encode!(
+            output,
+            command_rejected_codec,
+            CommandRejectedEncoder,
+            |e| {
+                e.stream_epoch(frame.stream_epoch);
+                e.packet_sequence(frame.packet_sequence);
+                e.wal_sequence(frame.wal_sequence);
+                e.event_index(frame.event_index);
+                e.event_count(frame.event_count);
+                e.venue_id(venue_id);
+                e.command_sequence(command_sequence);
+                e.reason((reason as u8).into());
+                e.detail(detail);
+            }
+        ),
         AccountEvent::Funding {
             account_id,
             asset_id,
@@ -964,6 +1120,101 @@ pub fn decode_private_event(input: &[u8]) -> Result<PrivateEventFrame, CodecErro
                     asset_id: d.asset_id(),
                     direction: FundingDirection::try_from(d.direction() as u8)?,
                     amount: amount(d.amount_decoder()),
+                },
+            })
+        }
+        sbe::venue_execution_codec::SBE_TEMPLATE_ID => {
+            let d = decoder!(h, venue_execution_codec, VenueExecutionDecoder);
+            if d.event_index() >= d.event_count() {
+                return Err(CodecError::InvalidField);
+            }
+            Ok(PrivateEventFrame {
+                stream_epoch: d.stream_epoch(),
+                packet_sequence: d.packet_sequence(),
+                wal_sequence: d.wal_sequence(),
+                event_index: d.event_index(),
+                event_count: d.event_count(),
+                event: AccountEvent::VenueExecution {
+                    fill_index: d.fill_index(),
+                    market_id: d.market_id(),
+                    maker_venue_id: d.maker_venue_id(),
+                    maker_order_sequence: d.maker_order_sequence(),
+                    maker_account_id: d.maker_account_id(),
+                    taker_venue_id: d.taker_venue_id(),
+                    taker_order_sequence: d.taker_order_sequence(),
+                    taker_account_id: d.taker_account_id(),
+                    aggressor_side: Side::try_from(d.aggressor_side() as u8)?,
+                    price: d.price(),
+                    quantity: d.quantity(),
+                    maker_remaining_quantity: d.maker_remaining_quantity(),
+                    executed_at_millis: d.executed_at_millis(),
+                },
+            })
+        }
+        sbe::venue_order_placed_codec::SBE_TEMPLATE_ID => {
+            let d = decoder!(h, venue_order_placed_codec, VenueOrderPlacedDecoder);
+            if d.event_index() >= d.event_count() {
+                return Err(CodecError::InvalidField);
+            }
+            Ok(PrivateEventFrame {
+                stream_epoch: d.stream_epoch(),
+                packet_sequence: d.packet_sequence(),
+                wal_sequence: d.wal_sequence(),
+                event_index: d.event_index(),
+                event_count: d.event_count(),
+                event: AccountEvent::VenueOrderPlaced {
+                    venue_id: d.venue_id(),
+                    command_sequence: d.command_sequence(),
+                    order_sequence: d.order_sequence(),
+                    account_id: d.account_id(),
+                    market_id: d.market_id(),
+                    side: Side::try_from(d.side() as u8)?,
+                    price: d.price(),
+                    filled_quantity: d.filled_quantity(),
+                    resting_quantity: d.resting_quantity(),
+                    disposition: Disposition::try_from(d.disposition() as u8)?,
+                    order_venue_id: d.order_venue_id(),
+                },
+            })
+        }
+        sbe::venue_order_cancelled_codec::SBE_TEMPLATE_ID => {
+            let d = decoder!(h, venue_order_cancelled_codec, VenueOrderCancelledDecoder);
+            if d.event_index() >= d.event_count() {
+                return Err(CodecError::InvalidField);
+            }
+            Ok(PrivateEventFrame {
+                stream_epoch: d.stream_epoch(),
+                packet_sequence: d.packet_sequence(),
+                wal_sequence: d.wal_sequence(),
+                event_index: d.event_index(),
+                event_count: d.event_count(),
+                event: AccountEvent::VenueOrderCancelled {
+                    venue_id: d.venue_id(),
+                    command_sequence: d.command_sequence(),
+                    order_sequence: d.order_sequence(),
+                    account_id: d.account_id(),
+                    market_id: d.market_id(),
+                    cancelled_quantity: d.cancelled_quantity(),
+                    order_venue_id: d.order_venue_id(),
+                },
+            })
+        }
+        sbe::command_rejected_codec::SBE_TEMPLATE_ID => {
+            let d = decoder!(h, command_rejected_codec, CommandRejectedDecoder);
+            if d.event_index() >= d.event_count() {
+                return Err(CodecError::InvalidField);
+            }
+            Ok(PrivateEventFrame {
+                stream_epoch: d.stream_epoch(),
+                packet_sequence: d.packet_sequence(),
+                wal_sequence: d.wal_sequence(),
+                event_index: d.event_index(),
+                event_count: d.event_count(),
+                event: AccountEvent::CommandRejected {
+                    venue_id: d.venue_id(),
+                    command_sequence: d.command_sequence(),
+                    reason: RejectionCode::try_from(d.reason() as u8)?,
+                    detail: d.detail(),
                 },
             })
         }

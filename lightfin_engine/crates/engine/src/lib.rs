@@ -70,19 +70,21 @@ pub use accounting::{
     ReservationId, SCALE, VenueId,
 };
 pub use config::{
-    ConfigError, GatewayConfig, GatewayPermission, Market, VenueConfig, parse_scaled,
+    ClearingMode, ConfigError, GatewayConfig, GatewayPermission, Market, VenueConfig, parse_scaled,
 };
 pub use error::{EngineError, ReadError, Rejection};
 pub use matching::OrderSide as Side;
 pub use record::{Disposition, MarketChange, MarketStatus, OrderType, Record, TimeInForce};
 pub use state::{EngineState, Lookup, OpenOrder, Outcome};
 
-use record::{CancelledRecord, FundingRecord, PlacedRecord, RecordedFill};
+use record::{
+    CancelledRecord, FundingRecord, PlacedRecord, RecordedFill, SpotCancellation, SpotPlacement,
+};
 use state::{Books, MarketMeta, quote_amount, reservation_amount, reservation_asset};
 
 /// Schema identity mixed into the venue fingerprint. Bump it whenever the
 /// meaning of durable state changes in a way old logs must not be read under.
-const STATE_SCHEMA: &str = "lightfin.single-instance.state.v4";
+const STATE_SCHEMA: &str = "lightfin.single-instance.state.v5";
 
 /// Maximum crossing makers a placement may inspect, including a maker that
 /// halts matching through self-trade prevention.
@@ -471,6 +473,11 @@ pub struct AccountBalance {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountOpenOrder {
     pub order: OpenOrder,
+    pub hold: Option<OpenOrderHold>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenOrderHold {
     pub reserved_asset: AssetId,
     pub reserved_amount: Amount,
 }
@@ -763,15 +770,20 @@ impl Engine {
             .open_orders()
             .filter(|order| order.account == account)
             .map(|order| {
-                let reservation = self
-                    .state
-                    .ledger
-                    .reservation(&order.reservation_id)
-                    .expect("every open order has a reservation");
+                let hold = order.reservation_id.map(|id| {
+                    let reservation = self
+                        .state
+                        .ledger
+                        .reservation(&id)
+                        .expect("every spot open order has a reservation");
+                    OpenOrderHold {
+                        reserved_asset: reservation.asset,
+                        reserved_amount: reservation.remaining,
+                    }
+                });
                 AccountOpenOrder {
                     order: *order,
-                    reserved_asset: reservation.asset,
-                    reserved_amount: reservation.remaining,
+                    hold,
                 }
             })
             .collect();
@@ -1101,19 +1113,24 @@ impl Engine {
         if open.account != cancel.account {
             return Err(Rejection::NotOrderOwner);
         }
-        let reservation = self
-            .state
-            .ledger
-            .reservation(&open.reservation_id)
-            .ok_or(Rejection::OrderNotFound)?;
+        let settlement = open.reservation_id.map(|id| {
+            let reservation = self
+                .state
+                .ledger
+                .reservation(&id)
+                .expect("every spot open order has a reservation");
+            SpotCancellation {
+                reservation_id: id,
+                reserved_asset: reservation.asset,
+                released_amount: reservation.remaining,
+            }
+        });
         Ok(Record::Cancelled(CancelledRecord {
             cmd_id: cancel.cmd_id,
             order_id: open.order_id,
             account: open.account,
             market_id: open.market_id,
-            reservation_id: open.reservation_id,
-            reserved_asset: reservation.asset,
-            released_amount: reservation.remaining,
+            settlement,
             cancelled_quantity: open.quantity,
         }))
     }
@@ -1139,15 +1156,24 @@ impl Engine {
             return Err(Rejection::DuplicateOrder);
         }
 
-        let reserved_amount = reservation_amount(place.side, place.price, place.quantity);
-        if reserved_amount == 0 {
-            return Err(Rejection::InvalidQuantity);
-        }
-        let reserved_asset = reservation_asset(place.side, meta);
-        let balance = self.state.ledger.balance(&place.account, &reserved_asset);
-        if balance.available < reserved_amount {
-            return Err(Rejection::InsufficientFunds);
-        }
+        let mut settlement = if market.definition.clearing == ClearingMode::Spot {
+            let reserved_amount = reservation_amount(place.side, place.price, place.quantity);
+            let reserved_asset = reservation_asset(place.side, meta);
+            let balance = self.state.ledger.balance(&place.account, &reserved_asset);
+            if balance.available < reserved_amount {
+                return Err(Rejection::InsufficientFunds);
+            }
+            Some(SpotPlacement {
+                reservation_id: self.state.peek_next_reservation(),
+                base_asset: meta.base_asset,
+                quote_asset: meta.quote_asset,
+                reserved_asset,
+                reserved_amount,
+                taker_release: None,
+            })
+        } else {
+            None
+        };
 
         let incoming = IncomingOrder {
             order_id: place.order_id,
@@ -1188,10 +1214,12 @@ impl Engine {
             // Bounded by the order's own reservation: every fill executes at
             // a price no worse than the reserved (limit/protection) price, so
             // this sum cannot exceed `reserved_amount`.
-            captured += match place.side {
-                OrderSide::Sell => Amount::from(fill.quantity),
-                OrderSide::Buy => quote_amount(fill.price, fill.quantity),
-            };
+            if settlement.is_some() {
+                captured += match place.side {
+                    OrderSide::Sell => Amount::from(fill.quantity),
+                    OrderSide::Buy => quote_amount(fill.price, fill.quantity),
+                };
+            }
             fills.push(RecordedFill {
                 maker_order_id: fill.maker_order_id,
                 maker_account: maker.account,
@@ -1201,23 +1229,16 @@ impl Engine {
             });
         }
 
-        // Whatever the hold covered but the trade did not consume goes
-        // straight back: limit-buy price improvement, plus any remainder that
-        // was cancelled rather than rested.
-        let retained = if report.resting_quantity == 0 {
-            0
-        } else {
-            reservation_amount(place.side, place.price, report.resting_quantity)
-        };
-        // Exact by construction (see `captured` above; quote amounts are
-        // exact on the tick/lot grid, so the parts sum to at most the whole).
-        // Wrapping past zero here would journal a garbage release, so treat
-        // it like matching treats plan/execute divergence: a logic bug that
-        // must stop the process, not corrupt durable state.
-        let release = reserved_amount
-            .checked_sub(captured)
-            .and_then(|left| left.checked_sub(retained))
-            .expect("a plan cannot consume more than its reservation");
+        if let Some(spot) = &mut settlement {
+            // Return price improvement and the hold on any cancelled remainder.
+            let retained = reservation_amount(place.side, place.price, report.resting_quantity);
+            let release = spot
+                .reserved_amount
+                .checked_sub(captured)
+                .and_then(|left| left.checked_sub(retained))
+                .expect("a plan cannot consume more than its reservation");
+            spot.taker_release = (release != 0).then_some(release);
+        }
 
         let placed = PlacedRecord {
             cmd_id: place.cmd_id,
@@ -1231,14 +1252,9 @@ impl Engine {
             self_trade_prevention: place.self_trade_prevention,
             price: place.price,
             quantity: place.quantity,
-            reservation_id: self.state.peek_next_reservation(),
-            base_asset: meta.base_asset,
-            quote_asset: meta.quote_asset,
-            reserved_asset,
-            reserved_amount,
+            settlement,
             fills,
             resting_quantity: report.resting_quantity,
-            taker_release: (release != 0).then_some(release),
             disposition: match report.status {
                 matching::ExecutionStatus::Filled => Disposition::Filled,
                 matching::ExecutionStatus::Resting => Disposition::Resting,
@@ -1252,7 +1268,9 @@ impl Engine {
             },
             executed_at_millis: now_millis,
         };
-        self.state.preflight_settlement(&placed, meta)?;
+        if settlement.is_some() {
+            self.state.preflight_settlement(&placed, meta)?;
+        }
         Ok(Record::Placed(placed))
     }
 
@@ -1371,6 +1389,7 @@ fn fingerprint(venue: &VenueConfig) -> [u8; 32] {
     markets.sort_unstable_by_key(|market| market.id);
     for market in markets {
         hasher.update(&market.id.0.to_le_bytes());
+        hasher.update(&[market.clearing as u8]);
         hasher.update(market.symbol.as_bytes());
         hasher.update(&market.base_asset_id.0.to_le_bytes());
         hasher.update(&market.quote_asset_id.0.to_le_bytes());

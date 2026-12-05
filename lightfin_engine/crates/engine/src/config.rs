@@ -62,14 +62,29 @@ pub enum GatewayPermission {
     MarketAdministration,
 }
 
-/// A single tradable pair and the parameters that describe it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum ClearingMode {
+    #[default]
+    Spot = 1,
+    VenueCleared = 2,
+}
+
+/// A tradable instrument and its matching parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Market {
     pub id: MarketId,
     pub symbol: String,
+    #[serde(default)]
+    pub clearing: ClearingMode,
+    #[serde(default)]
     pub base_asset_id: AssetId,
+    #[serde(default)]
     pub base_asset: String,
+    #[serde(default)]
     pub quote_asset_id: AssetId,
+    #[serde(default)]
     pub quote_asset: String,
     #[serde(deserialize_with = "deserialize_scaled")]
     pub tick_size: u64,
@@ -172,10 +187,29 @@ impl VenueConfig {
 
 impl Market {
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
-        if self.base_asset_id == self.quote_asset_id {
+        if self.clearing == ClearingMode::Spot
+            && (self.base_asset.trim().is_empty() || self.quote_asset.trim().is_empty())
+        {
+            return Err(ConfigError::InvalidMarket(format!(
+                "{} requires base and quote asset names",
+                self.symbol
+            )));
+        }
+        if self.clearing == ClearingMode::Spot && self.base_asset_id == self.quote_asset_id {
             return Err(ConfigError::InvalidMarket(format!(
                 "{} has the same base and quote asset id ({})",
                 self.symbol, self.base_asset_id
+            )));
+        }
+        if self.clearing == ClearingMode::VenueCleared
+            && (self.base_asset_id != AssetId(0)
+                || self.quote_asset_id != AssetId(0)
+                || !self.base_asset.is_empty()
+                || !self.quote_asset.is_empty())
+        {
+            return Err(ConfigError::InvalidMarket(format!(
+                "{} has spot settlement assets in a venue-cleared market",
+                self.symbol
             )));
         }
         if self.tick_size == 0 || self.lot_size == 0 || self.min_order_size == 0 {
@@ -190,7 +224,7 @@ impl Market {
         // maker reservations and a sub-unit maker remainder can wedge its
         // price level (every crossing taker computes a zero-value fill).
         let quote_unit = u128::from(self.tick_size) * u128::from(self.lot_size);
-        if quote_unit % u128::from(SCALE) != 0 {
+        if self.clearing == ClearingMode::Spot && quote_unit % u128::from(SCALE) != 0 {
             return Err(ConfigError::InvalidMarket(format!(
                 "{}: tick_size * lot_size ({quote_unit}) must be a multiple of the fixed-point \
                  scale {}, so every fill settles to an exact, non-zero quote amount",
@@ -401,6 +435,28 @@ permissions = ["trading"]
             VenueConfig::parse(&text),
             Err(ConfigError::InvalidMarket(_))
         ));
+    }
+
+    #[test]
+    fn venue_cleared_market_accepts_contract_quantities_without_spot_assets() {
+        let config = VenueConfig::parse(
+            r#"
+venue_id = "venue-cleared"
+[[market]]
+id = 1
+symbol = "BTC-PERP"
+clearing = "venue_cleared"
+tick_size = "0.01"
+lot_size = "0.000001"
+min_order_size = "0.000001"
+max_orders = 64
+max_price_levels = 16
+"#,
+        )
+        .unwrap();
+        let market = config.market(MarketId(1)).unwrap();
+        assert_eq!(market.clearing, ClearingMode::VenueCleared);
+        assert_eq!((market.tick_size, market.lot_size), (1_000_000, 100));
     }
 
     #[test]

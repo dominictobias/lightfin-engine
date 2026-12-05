@@ -2,7 +2,7 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 
 use engine::matching::OrderSide;
-use engine::{Market, MarketChange, Record};
+use engine::{ClearingMode, Market, MarketChange, Record};
 use lightfin_protocol::{self as wire, EventFrame, MarketEvent};
 use thiserror::Error;
 
@@ -245,6 +245,10 @@ fn market_definition(market: &Market) -> Result<wire::MarketDefinition, wire::Co
     }
     Ok(wire::MarketDefinition {
         market_id: market.id.0,
+        clearing: match market.clearing {
+            ClearingMode::Spot => wire::ClearingMode::Spot,
+            ClearingMode::VenueCleared => wire::ClearingMode::VenueCleared,
+        },
         symbol: padded(&market.symbol)?,
         base_asset_id: market.base_asset_id.0,
         base_asset: padded(&market.base_asset)?,

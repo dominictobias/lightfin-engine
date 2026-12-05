@@ -23,7 +23,14 @@ fn published_venue_vectors_round_trip() {
             "Trade" | "OrderRested" | "OrderCancelled" | "MarketListed" | "MarketStatusChanged" => {
                 encode_event(&decode_event(&bytes).unwrap(), &mut out)
             }
-            "Reserved" | "Released" | "Fill" | "FundingEvent" => {
+            "Reserved"
+            | "Released"
+            | "Fill"
+            | "FundingEvent"
+            | "VenueExecution"
+            | "VenueOrderPlaced"
+            | "VenueOrderCancelled"
+            | "CommandRejected" => {
                 encode_private_event(&decode_private_event(&bytes).unwrap(), &mut out)
             }
             _ => encode_response(&decode_response(&bytes).unwrap(), &mut out),

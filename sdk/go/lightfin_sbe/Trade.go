@@ -25,8 +25,8 @@ const (
 	TradeSbeBlockLength     uint16 = uint16(87)
 	TradeSbeTemplateID      uint16 = uint16(201)
 	TradeSbeSchemaID        uint16 = uint16(77)
-	TradeSbeSchemaVersion   uint16 = uint16(1)
-	TradeSbeSemanticVersion string = "1.0"
+	TradeSbeSchemaVersion   uint16 = uint16(2)
+	TradeSbeSemanticVersion string = "2.0"
 )
 
 func (m *Trade) SbeBlockLength() uint16 {
@@ -46,11 +46,11 @@ func (m *Trade) SbeSchemaId() uint16 {
 }
 
 func (m *Trade) SbeSchemaVersion() uint16 {
-	return uint16(1)
+	return uint16(2)
 }
 
 func (m *Trade) SbeSemanticVersion() string {
-	return "1.0"
+	return "2.0"
 }
 
 func (m *Trade) SbeSemanticType() string {

@@ -25,8 +25,8 @@ const (
 	HealthResponseSbeBlockLength     uint16 = uint16(87)
 	HealthResponseSbeTemplateID      uint16 = uint16(107)
 	HealthResponseSbeSchemaID        uint16 = uint16(77)
-	HealthResponseSbeSchemaVersion   uint16 = uint16(1)
-	HealthResponseSbeSemanticVersion string = "1.0"
+	HealthResponseSbeSchemaVersion   uint16 = uint16(2)
+	HealthResponseSbeSemanticVersion string = "2.0"
 )
 
 func (m *HealthResponse) SbeBlockLength() uint16 {
@@ -46,11 +46,11 @@ func (m *HealthResponse) SbeSchemaId() uint16 {
 }
 
 func (m *HealthResponse) SbeSchemaVersion() uint16 {
-	return uint16(1)
+	return uint16(2)
 }
 
 func (m *HealthResponse) SbeSemanticVersion() string {
-	return "1.0"
+	return "2.0"
 }
 
 func (m *HealthResponse) SbeSemanticType() string {

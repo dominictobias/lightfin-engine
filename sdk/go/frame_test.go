@@ -17,7 +17,8 @@ func TestVenueVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	var packed []byte
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	for _, line := range lines {
 		name, code, _ := strings.Cut(line, " ")
 		f, err := hex.DecodeString(code)
 		if err != nil {
@@ -54,6 +55,14 @@ func TestVenueVectors(t *testing.T) {
 			if err := b.SetMarketStatus(2, sbe.MarketStatus_Paused); err != nil {
 				t.Fatal(err)
 			}
+		case *sbe.CommittedVenueCancelled:
+			if !matches(sbe.CancelSbeTemplateID, v.SbeTemplateId()) || v.CancelledQuantity() != 19 {
+				t.Fatal("venue-cleared cancellation reply")
+			}
+		case *sbe.VenueExecution:
+			if v.FillIndex() != 0 || v.MakerAccountId() != 123 || v.TakerAccountId() != 321 || v.MakerRemainingQuantity() != 15 {
+				t.Fatal("venue-cleared execution")
+			}
 		case *sbe.CommittedFunded:
 			if v.AvailableAfter().Lo() != 9 || v.AvailableAfter().Hi() != 3 {
 				t.Fatal("128-bit balance")
@@ -83,7 +92,7 @@ func TestVenueVectors(t *testing.T) {
 		packed = append(packed, f...)
 	}
 	all, err := DecodeBatch(packed)
-	if err != nil || len(all) != 28 {
+	if err != nil || len(all) != len(lines) {
 		t.Fatalf("decoded %d frames: %v", len(all), err)
 	}
 }

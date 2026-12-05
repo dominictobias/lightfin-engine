@@ -10,9 +10,9 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 
 use engine::{
-    AccountId, AssetId, CancelOrder, Command, CommandId, CommittedBalance, Disposition, Engine,
-    EngineError, Funding, Market, MarketChange, MarketId, MarketStatus, OrderId, OrderType,
-    Outcome, PlaceOrder, ReadError, Rejection, Side, TimeInForce, VenueId,
+    AccountId, AssetId, CancelOrder, ClearingMode, Command, CommandId, CommittedBalance,
+    Disposition, Engine, EngineError, Funding, Market, MarketChange, MarketId, MarketStatus,
+    OrderId, OrderType, Outcome, PlaceOrder, ReadError, Rejection, Side, TimeInForce, VenueId,
 };
 use lightfin_protocol as wire;
 use thiserror::Error;
@@ -954,6 +954,10 @@ fn to_engine_command(
                 change: MarketChange::List(Market {
                     id: MarketId(v.market_id),
                     symbol: name(&v.symbol[..])?,
+                    clearing: match v.clearing {
+                        wire::ClearingMode::Spot => ClearingMode::Spot,
+                        wire::ClearingMode::VenueCleared => ClearingMode::VenueCleared,
+                    },
                     base_asset_id: AssetId(v.base_asset_id),
                     base_asset: name(&v.base_asset[..])?,
                     quote_asset_id: AssetId(v.quote_asset_id),
@@ -1033,17 +1037,7 @@ fn committed_response(
                     order_sequence: order_id.sequence,
                     filled_quantity,
                     resting_quantity,
-                    disposition: match disposition {
-                        Disposition::Filled => wire::Disposition::Filled,
-                        Disposition::Resting => wire::Disposition::Resting,
-                        Disposition::PartiallyFilledResting => {
-                            wire::Disposition::PartiallyFilledResting
-                        }
-                        Disposition::Cancelled => wire::Disposition::Cancelled,
-                        Disposition::PartiallyFilledCancelled => {
-                            wire::Disposition::PartiallyFilledCancelled
-                        }
-                    },
+                    disposition: wire_disposition(disposition),
                 },
                 Outcome::Cancelled {
                     order_id,
@@ -1052,26 +1046,48 @@ fn committed_response(
                     order_sequence: order_id.sequence,
                     released_amount,
                 },
+                Outcome::VenueCancelled {
+                    order_id,
+                    cancelled_quantity,
+                } => wire::Outcome::VenueCancelled {
+                    order_sequence: order_id.sequence,
+                    cancelled_quantity,
+                },
                 Outcome::Funded { available_after } => wire::Outcome::Funded { available_after },
                 Outcome::MarketChanged { market_id, status } => wire::Outcome::MarketChanged {
                     market_id: market_id.0,
                     status: wire_market_status(status),
                 },
-                Outcome::Rejected(rejection) => wire::Outcome::Rejected {
-                    reason: rejection_code(rejection),
-                    detail: match rejection {
-                        Rejection::UnknownMarket(market)
-                        | Rejection::MarketUnavailable(market)
-                        | Rejection::DuplicateMarket(market)
-                        | Rejection::InvalidMarketDefinition(market)
-                        | Rejection::InvalidMarketTransition(market)
-                        | Rejection::MarketHasOpenOrders(market) => market.0,
-                        _ => 0,
-                    },
-                },
+                Outcome::Rejected(rejection) => {
+                    let (reason, detail) = wire_rejection(rejection);
+                    wire::Outcome::Rejected { reason, detail }
+                }
             },
         },
     }
+}
+
+fn wire_disposition(disposition: Disposition) -> wire::Disposition {
+    match disposition {
+        Disposition::Filled => wire::Disposition::Filled,
+        Disposition::Resting => wire::Disposition::Resting,
+        Disposition::PartiallyFilledResting => wire::Disposition::PartiallyFilledResting,
+        Disposition::Cancelled => wire::Disposition::Cancelled,
+        Disposition::PartiallyFilledCancelled => wire::Disposition::PartiallyFilledCancelled,
+    }
+}
+
+fn wire_rejection(rejection: Rejection) -> (wire::RejectionCode, u16) {
+    let detail = match rejection {
+        Rejection::UnknownMarket(market)
+        | Rejection::MarketUnavailable(market)
+        | Rejection::DuplicateMarket(market)
+        | Rejection::InvalidMarketDefinition(market)
+        | Rejection::InvalidMarketTransition(market)
+        | Rejection::MarketHasOpenOrders(market) => market.0,
+        _ => 0,
+    };
+    (rejection_code(rejection), detail)
 }
 
 fn rejection_code(rejection: Rejection) -> wire::RejectionCode {

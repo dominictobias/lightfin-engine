@@ -278,7 +278,7 @@ func matches(request, reply uint16) bool {
 	case sbe.ListMarketSbeTemplateID, sbe.SetMarketStatusSbeTemplateID:
 		return reply == sbe.CommittedMarketChangedSbeTemplateID || reply == sbe.CommittedRejectedSbeTemplateID
 	case sbe.CancelSbeTemplateID:
-		return reply == sbe.CommittedCancelledSbeTemplateID || reply == sbe.CommittedRejectedSbeTemplateID
+		return reply == sbe.CommittedCancelledSbeTemplateID || reply == sbe.CommittedVenueCancelledSbeTemplateID || reply == sbe.CommittedRejectedSbeTemplateID
 	default:
 		return reply == sbe.CommittedFundedSbeTemplateID || reply == sbe.CommittedRejectedSbeTemplateID
 	}

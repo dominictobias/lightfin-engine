@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
-    package="lightfin_sbe" id="77" version="1" semanticVersion="1.0"
+    package="lightfin_sbe" id="77" version="2" semanticVersion="2.0"
     description="Lightfin trusted venue commands, durable outcomes and feeds" byteOrder="littleEndian">
   <types>
     <composite name="messageHeader">
@@ -13,6 +13,10 @@
       <type name="lo" primitiveType="uint64" maxValue="18446744073709551615"/>
       <type name="hi" primitiveType="uint64" maxValue="18446744073709551615"/>
     </composite>
+    <enum name="ClearingMode" encodingType="uint8">
+      <validValue name="Spot">1</validValue>
+      <validValue name="VenueCleared">2</validValue>
+    </enum>
     <composite name="MarketDefinition">
       <type name="marketId" primitiveType="uint16"/>
       <type name="symbol" primitiveType="uint8" length="24"/>
@@ -28,6 +32,7 @@
       <type name="maxPrice" primitiveType="uint64"/>
       <type name="maxOrders" primitiveType="uint32"/>
       <type name="maxPriceLevels" primitiveType="uint32"/>
+      <ref name="clearing" type="ClearingMode"/>
     </composite>
     <enum name="MarketStatus" encodingType="uint8">
       <validValue name="Active">1</validValue>
@@ -237,6 +242,14 @@
     <field name="marketId" id="4" type="uint16"/>
     <field name="status" id="5" type="MarketStatus"/>
   </sbe:message>
+  <sbe:message name="CommittedVenueCancelled" id="111">
+    <field name="venueId" id="1" type="uint32"/>
+    <field name="sequence" id="2" type="uint64"/>
+    <field name="walSequence" id="3" type="uint64"/>
+    <field name="orderSequence" id="4" type="uint64"/>
+    <field name="cancelledQuantity" id="5" type="uint64"/>
+  </sbe:message>
+
   <sbe:message name="Trade" id="201">
     <field name="streamEpoch" id="1" type="uint64"/>
     <field name="packetSequence" id="2" type="uint64"/>
@@ -348,5 +361,68 @@
     <field name="assetId" id="7" type="uint32"/>
     <field name="direction" id="8" type="FundingDirection"/>
     <field name="amount" id="9" type="Amount"/>
+  </sbe:message>
+  <sbe:message name="VenueExecution" id="305">
+    <field name="streamEpoch" id="1" type="uint64"/>
+    <field name="packetSequence" id="2" type="uint64"/>
+    <field name="walSequence" id="3" type="uint64"/>
+    <field name="eventIndex" id="4" type="uint32"/>
+    <field name="eventCount" id="5" type="uint32"/>
+    <field name="fillIndex" id="6" type="uint32"/>
+    <field name="marketId" id="7" type="uint16"/>
+    <field name="makerVenueId" id="8" type="uint32"/>
+    <field name="makerOrderSequence" id="9" type="uint64"/>
+    <field name="makerAccountId" id="10" type="uint64"/>
+    <field name="takerVenueId" id="11" type="uint32"/>
+    <field name="takerOrderSequence" id="12" type="uint64"/>
+    <field name="takerAccountId" id="13" type="uint64"/>
+    <field name="aggressorSide" id="14" type="Side"/>
+    <field name="price" id="15" type="uint64"/>
+    <field name="quantity" id="16" type="uint64"/>
+    <field name="makerRemainingQuantity" id="17" type="uint64"/>
+    <field name="executedAtMillis" id="18" type="uint64"/>
+  </sbe:message>
+  <sbe:message name="VenueOrderPlaced" id="306">
+    <field name="streamEpoch" id="1" type="uint64"/>
+    <field name="packetSequence" id="2" type="uint64"/>
+    <field name="walSequence" id="3" type="uint64"/>
+    <field name="eventIndex" id="4" type="uint32"/>
+    <field name="eventCount" id="5" type="uint32"/>
+    <field name="venueId" id="6" type="uint32"/>
+    <field name="commandSequence" id="7" type="uint64"/>
+    <field name="orderSequence" id="8" type="uint64"/>
+    <field name="accountId" id="9" type="uint64"/>
+    <field name="marketId" id="10" type="uint16"/>
+    <field name="side" id="11" type="Side"/>
+    <field name="price" id="12" type="uint64"/>
+    <field name="filledQuantity" id="13" type="uint64"/>
+    <field name="restingQuantity" id="14" type="uint64"/>
+    <field name="disposition" id="15" type="Disposition"/>
+    <field name="orderVenueId" id="16" type="uint32"/>
+  </sbe:message>
+  <sbe:message name="VenueOrderCancelled" id="307">
+    <field name="streamEpoch" id="1" type="uint64"/>
+    <field name="packetSequence" id="2" type="uint64"/>
+    <field name="walSequence" id="3" type="uint64"/>
+    <field name="eventIndex" id="4" type="uint32"/>
+    <field name="eventCount" id="5" type="uint32"/>
+    <field name="venueId" id="6" type="uint32"/>
+    <field name="commandSequence" id="7" type="uint64"/>
+    <field name="orderSequence" id="8" type="uint64"/>
+    <field name="accountId" id="9" type="uint64"/>
+    <field name="marketId" id="10" type="uint16"/>
+    <field name="cancelledQuantity" id="11" type="uint64"/>
+    <field name="orderVenueId" id="12" type="uint32"/>
+  </sbe:message>
+  <sbe:message name="CommandRejected" id="308">
+    <field name="streamEpoch" id="1" type="uint64"/>
+    <field name="packetSequence" id="2" type="uint64"/>
+    <field name="walSequence" id="3" type="uint64"/>
+    <field name="eventIndex" id="4" type="uint32"/>
+    <field name="eventCount" id="5" type="uint32"/>
+    <field name="venueId" id="6" type="uint32"/>
+    <field name="commandSequence" id="7" type="uint64"/>
+    <field name="reason" id="8" type="RejectionCode"/>
+    <field name="detail" id="9" type="uint16"/>
   </sbe:message>
 </sbe:messageSchema>

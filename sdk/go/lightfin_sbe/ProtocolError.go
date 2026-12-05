@@ -25,8 +25,8 @@ const (
 	ProtocolErrorSbeBlockLength     uint16 = uint16(13)
 	ProtocolErrorSbeTemplateID      uint16 = uint16(109)
 	ProtocolErrorSbeSchemaID        uint16 = uint16(77)
-	ProtocolErrorSbeSchemaVersion   uint16 = uint16(1)
-	ProtocolErrorSbeSemanticVersion string = "1.0"
+	ProtocolErrorSbeSchemaVersion   uint16 = uint16(2)
+	ProtocolErrorSbeSemanticVersion string = "2.0"
 )
 
 func (m *ProtocolError) SbeBlockLength() uint16 {
@@ -46,11 +46,11 @@ func (m *ProtocolError) SbeSchemaId() uint16 {
 }
 
 func (m *ProtocolError) SbeSchemaVersion() uint16 {
-	return uint16(1)
+	return uint16(2)
 }
 
 func (m *ProtocolError) SbeSemanticVersion() string {
-	return "1.0"
+	return "2.0"
 }
 
 func (m *ProtocolError) SbeSemanticType() string {

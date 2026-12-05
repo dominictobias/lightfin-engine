@@ -167,6 +167,8 @@ func applyBalanceEvent(bucket *bolt.Bucket, event privateEvent) error {
 			delta.Neg(delta)
 		}
 		return adjust(e.AccountId(), e.AssetId(), delta, nil)
+	case *sbe.VenueExecution, *sbe.VenueOrderPlaced, *sbe.VenueOrderCancelled, *sbe.CommandRejected:
+		return nil
 	default:
 		return fmt.Errorf("unexpected balance event %T", event)
 	}

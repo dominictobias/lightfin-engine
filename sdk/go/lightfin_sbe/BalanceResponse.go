@@ -27,8 +27,8 @@ const (
 	BalanceResponseSbeBlockLength     uint16 = uint16(64)
 	BalanceResponseSbeTemplateID      uint16 = uint16(108)
 	BalanceResponseSbeSchemaID        uint16 = uint16(77)
-	BalanceResponseSbeSchemaVersion   uint16 = uint16(1)
-	BalanceResponseSbeSemanticVersion string = "1.0"
+	BalanceResponseSbeSchemaVersion   uint16 = uint16(2)
+	BalanceResponseSbeSemanticVersion string = "2.0"
 )
 
 func (m *BalanceResponse) SbeBlockLength() uint16 {
@@ -48,11 +48,11 @@ func (m *BalanceResponse) SbeSchemaId() uint16 {
 }
 
 func (m *BalanceResponse) SbeSchemaVersion() uint16 {
-	return uint16(1)
+	return uint16(2)
 }
 
 func (m *BalanceResponse) SbeSemanticVersion() string {
-	return "1.0"
+	return "2.0"
 }
 
 func (m *BalanceResponse) SbeSemanticType() string {

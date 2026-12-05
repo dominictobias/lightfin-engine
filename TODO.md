@@ -51,12 +51,9 @@ executions. The venue owns pre-trade risk, positions, collateral, marks,
 funding, liquidation, exercise and settlement.
 
 The [venue-cleared matching contract](lightfin_engine/docs/venue-cleared-matching.md)
-describes the engine changes and venue exposure lifecycle. A three-node
-failover test verifies the existing committed fill identities.
+describes the implemented matching and venue exposure lifecycle. Three-node
+failover tests verify committed fill identities for both clearing modes.
 
-- **Implement venue-cleared matching.** Reuse the deterministic book
-  transitions and publish replayable executions and order outcomes for
-  instruments cleared by the venue.
 - **Write integration guides once the contract is ready.** Cover linear and
   inverse perps, European cash-settled options and American physically
   settled options. For each, map the instrument fields, commands to send,

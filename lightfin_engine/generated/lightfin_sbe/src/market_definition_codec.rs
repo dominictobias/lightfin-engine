@@ -3,7 +3,7 @@ use crate::*;
 pub use decoder::MarketDefinitionDecoder;
 pub use encoder::MarketDefinitionEncoder;
 
-pub const ENCODED_LENGTH: usize = 122;
+pub const ENCODED_LENGTH: usize = 123;
 
 pub mod encoder {
     use super::*;
@@ -415,6 +415,14 @@ pub mod encoder {
             self
         }
 
+        /// REQUIRED enum
+        #[inline]
+        pub fn clearing(&mut self, value: clearing_mode::ClearingMode) -> &mut Self {
+            let offset = self.offset + 122;
+            self.get_buf_mut().put_u8_at(offset, value as u8);
+            self
+        }
+
         /// Set all optional fields to their null values.
         #[inline]
         pub fn nullify_optional_fields(&mut self) -> &mut Self {
@@ -549,6 +557,12 @@ pub mod decoder {
         #[inline]
         pub fn max_price_levels(&self) -> u32 {
             self.get_buf().get_u32_at(self.offset + 118)
+        }
+
+        /// REQUIRED enum
+        #[inline]
+        pub fn clearing(&self) -> clearing_mode::ClearingMode {
+            self.get_buf().get_u8_at(self.offset + 122).into()
         }
     }
 } // end decoder mod

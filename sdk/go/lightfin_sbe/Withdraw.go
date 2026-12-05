@@ -26,8 +26,8 @@ const (
 	WithdrawSbeBlockLength     uint16 = uint16(40)
 	WithdrawSbeTemplateID      uint16 = uint16(4)
 	WithdrawSbeSchemaID        uint16 = uint16(77)
-	WithdrawSbeSchemaVersion   uint16 = uint16(1)
-	WithdrawSbeSemanticVersion string = "1.0"
+	WithdrawSbeSchemaVersion   uint16 = uint16(2)
+	WithdrawSbeSemanticVersion string = "2.0"
 )
 
 func (m *Withdraw) SbeBlockLength() uint16 {
@@ -47,11 +47,11 @@ func (m *Withdraw) SbeSchemaId() uint16 {
 }
 
 func (m *Withdraw) SbeSchemaVersion() uint16 {
-	return uint16(1)
+	return uint16(2)
 }
 
 func (m *Withdraw) SbeSemanticVersion() string {
-	return "1.0"
+	return "2.0"
 }
 
 func (m *Withdraw) SbeSemanticType() string {

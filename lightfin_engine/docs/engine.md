@@ -9,13 +9,12 @@ One command produces exactly one durable record. The engine:
 
 1. **Deduplicates.** A `(venue, sequence)` command id already in the retained
    window replays its recorded outcome without matching again.
-2. **Validates and plans.** Tick/lot/collar/minimum checks, then a hold sized
-   at the order's worst-case cost, then `OrderBook::preview_fills` - which
-   computes the exact maker traversal a later apply will use, without
-   mutating anything.
-3. **Journals.** One record carrying the hold, every fill with each maker's
-   exact remainder, the collateral released, the resting remainder, and the
-   disposition.
+2. **Validates and plans.** Check tick, lot, collar and minimum size.
+   Size a hold at the order's worst-case cost for spot. Then
+   `OrderBook::preview_fills` computes the exact maker traversal.
+3. **Journals.** One record carries every fill and each maker's exact
+   remainder, the resting remainder, the disposition, and any spot
+   ledger effects.
 4. **Applies.** `EngineState::apply` mutates books, balances, and the command
    log together.
 5. **Acknowledges** - only after the record is durable per the configured
@@ -179,8 +178,14 @@ or send pending durable output; the next `poll` preserves normal WAL order.
 ## Durable state identity
 
 The WAL directory is bound to a BLAKE3 fingerprint of a schema tag, the
-`venue_id`, and the bootstrap market definitions (id, symbol, asset IDs,
-tick, lot, minimum, limits, capacities). Startup compares before serving.
+`venue_id`, and the bootstrap market definitions (id, symbol, clearing mode,
+asset IDs, tick, lot, minimum, limits, capacities). Startup compares before
+serving.
+
+Venue clearing uses WAL record version 4 and engine snapshot version 5.
+Upgrade via a drain and reseed using the steps below. Preserve the old
+binary with archived state and finish pending gateway commands before
+switching the gateway to SBE schema 2.
 
 Use [sequenced market commands](protocol.md#market-lifecycle) to list, pause,
 resume, or retire markets on an existing WAL. Keep the bootstrap market
@@ -216,9 +221,9 @@ Both are checked in tests after every operation and at every crash boundary:
 - **Value conservation.** For every asset, `gross_deposited -
   gross_withdrawn` equals total holdings (`available + reserved` summed over
   accounts). Settlement only moves value between accounts.
-- **Hold backing.** The number of open holds equals the number of open
-  orders, and each order's hold is exactly what its remaining quantity owes
-  (base for a sell, `price * quantity / SCALE` for a buy).
+- **Spot hold backing.** Each spot order holds exactly what its resting
+  quantity owes (base for a sell, `price * quantity / SCALE` for a buy).
+  Venue-cleared orders rely on the venue's own exposure records.
 
 ## Not implemented
 

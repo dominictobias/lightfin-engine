@@ -25,8 +25,8 @@ const (
 	CommittedRejectedSbeBlockLength     uint16 = uint16(23)
 	CommittedRejectedSbeTemplateID      uint16 = uint16(104)
 	CommittedRejectedSbeSchemaID        uint16 = uint16(77)
-	CommittedRejectedSbeSchemaVersion   uint16 = uint16(1)
-	CommittedRejectedSbeSemanticVersion string = "1.0"
+	CommittedRejectedSbeSchemaVersion   uint16 = uint16(2)
+	CommittedRejectedSbeSemanticVersion string = "2.0"
 )
 
 func (m *CommittedRejected) SbeBlockLength() uint16 {
@@ -46,11 +46,11 @@ func (m *CommittedRejected) SbeSchemaId() uint16 {
 }
 
 func (m *CommittedRejected) SbeSchemaVersion() uint16 {
-	return uint16(1)
+	return uint16(2)
 }
 
 func (m *CommittedRejected) SbeSemanticVersion() string {
-	return "1.0"
+	return "2.0"
 }
 
 func (m *CommittedRejected) SbeSemanticType() string {

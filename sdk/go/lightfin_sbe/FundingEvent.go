@@ -26,8 +26,8 @@ const (
 	FundingEventSbeBlockLength     uint16 = uint16(61)
 	FundingEventSbeTemplateID      uint16 = uint16(304)
 	FundingEventSbeSchemaID        uint16 = uint16(77)
-	FundingEventSbeSchemaVersion   uint16 = uint16(1)
-	FundingEventSbeSemanticVersion string = "1.0"
+	FundingEventSbeSchemaVersion   uint16 = uint16(2)
+	FundingEventSbeSemanticVersion string = "2.0"
 )
 
 func (m *FundingEvent) SbeBlockLength() uint16 {
@@ -47,11 +47,11 @@ func (m *FundingEvent) SbeSchemaId() uint16 {
 }
 
 func (m *FundingEvent) SbeSchemaVersion() uint16 {
-	return uint16(1)
+	return uint16(2)
 }
 
 func (m *FundingEvent) SbeSemanticVersion() string {
-	return "1.0"
+	return "2.0"
 }
 
 func (m *FundingEvent) SbeSemanticType() string {

@@ -25,8 +25,8 @@ const (
 	PlaceSbeBlockLength     uint16 = uint16(52)
 	PlaceSbeTemplateID      uint16 = uint16(1)
 	PlaceSbeSchemaID        uint16 = uint16(77)
-	PlaceSbeSchemaVersion   uint16 = uint16(1)
-	PlaceSbeSemanticVersion string = "1.0"
+	PlaceSbeSchemaVersion   uint16 = uint16(2)
+	PlaceSbeSemanticVersion string = "2.0"
 )
 
 func (m *Place) SbeBlockLength() uint16 {
@@ -46,11 +46,11 @@ func (m *Place) SbeSchemaId() uint16 {
 }
 
 func (m *Place) SbeSchemaVersion() uint16 {
-	return uint16(1)
+	return uint16(2)
 }
 
 func (m *Place) SbeSemanticVersion() string {
-	return "1.0"
+	return "2.0"
 }
 
 func (m *Place) SbeSemanticType() string {

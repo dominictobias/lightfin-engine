@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use consensus::{DriverConfig, Peer, ReplicaDriver, WalStorage};
 use engine::{
-    AccountId, Amount, AssetId, Command, CommandId, Commit, Engine, EngineConfig, Funding,
-    MarketChange, MarketId, MarketStatus, OrderId, OrderType, Outcome, PlaceOrder, Proposal,
-    Rejection, ReplicatedLog, SCALE, Side, TimeInForce, VenueConfig, VenueId, WalTuning,
+    AccountId, Amount, AssetId, ClearingMode, Command, CommandId, Commit, Engine, EngineConfig,
+    Funding, MarketChange, MarketId, MarketStatus, OrderId, OrderType, Outcome, PlaceOrder,
+    Proposal, Rejection, ReplicatedLog, SCALE, Side, TimeInForce, VenueConfig, VenueId, WalTuning,
 };
 use lightfin_protocol::{AccountEvent, LiquidityRole, MarketEvent};
 use lightfin_transport::{RecoveryCursor, replay_private_events, replay_public_events};
@@ -915,21 +915,71 @@ async fn a_new_leader_enforces_and_replays_committed_market_controls() {
 
 #[tokio::test]
 async fn automatic_failover_preserves_committed_state_and_execution_ids() {
+    failover_preserves_execution_ids(ClearingMode::Spot).await;
+}
+
+#[tokio::test]
+async fn venue_cleared_execution_ids_survive_failover() {
+    failover_preserves_execution_ids(ClearingMode::VenueCleared).await;
+}
+
+async fn failover_preserves_execution_ids(clearing: ClearingMode) {
     let root = tempfile::tempdir().unwrap();
     let addresses: Vec<(u64, SocketAddr)> =
         [1u64, 2, 3].into_iter().zip(free_addresses(3)).collect();
     let mut cluster = boot_cluster(root.path(), &addresses).await;
 
-    cluster
-        .commit_on_leader(1, deposit(cmd(1, 1), SELLER, BTC, 10))
-        .await;
-    cluster
-        .commit_on_leader(1, deposit(cmd(1, 2), BUYER, USD, 10_000))
-        .await;
+    let market_id = match clearing {
+        ClearingMode::Spot => {
+            cluster
+                .commit_on_leader(1, deposit(cmd(1, 1), SELLER, BTC, 10))
+                .await;
+            cluster
+                .commit_on_leader(1, deposit(cmd(1, 2), BUYER, USD, 10_000))
+                .await;
+            MARKET
+        }
+        ClearingMode::VenueCleared => {
+            let mut market = venue().markets.remove(0);
+            market.id = MarketId(2);
+            market.symbol = "BTC-PERP".into();
+            market.clearing = clearing;
+            market.base_asset_id = AssetId(0);
+            market.base_asset.clear();
+            market.quote_asset_id = AssetId(0);
+            market.quote_asset.clear();
+            let market_id = market.id;
+            let receipt = cluster
+                .commit_on_leader(
+                    1,
+                    Command::Market {
+                        cmd_id: cmd(1, 1),
+                        change: MarketChange::List(market),
+                    },
+                )
+                .await;
+            assert_eq!(
+                receipt.confirm().await.unwrap(),
+                Outcome::MarketChanged {
+                    market_id,
+                    status: MarketStatus::Active
+                }
+            );
+            market_id
+        }
+    };
+    let order = |cmd_id, sequence, account, side, price, quantity| {
+        let Command::Place(mut place) = limit(cmd_id, sequence, account, side, price, quantity)
+        else {
+            unreachable!()
+        };
+        place.market_id = market_id;
+        Command::Place(place)
+    };
     let resting = cluster
         .commit_on_leader(
             1,
-            limit(
+            order(
                 cmd(2, 1),
                 1,
                 SELLER,
@@ -943,7 +993,7 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
     let resting = cluster
         .commit_on_leader(
             1,
-            limit(
+            order(
                 cmd(2, 2),
                 2,
                 SELLER,
@@ -956,7 +1006,7 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
     let after = Some(RecoveryCursor::after_record(resting.sequence));
     resting.confirm().await.unwrap();
 
-    let sweep = limit(cmd(3, 1), 1, BUYER, Side::Buy, price(100), qty_millis(3000));
+    let sweep = order(cmd(3, 1), 1, BUYER, Side::Buy, price(100), qty_millis(3000));
     let commit = cluster.commit_on_leader(1, sweep.clone()).await;
     let sweep_sequence = commit.sequence;
     let sweep_outcome = commit.confirm().await.unwrap();
@@ -971,7 +1021,10 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
     let before = replay(cluster.node(1));
     let (public, private) = &before;
     assert_eq!(public.len(), 2);
-    assert_eq!(private.len(), 5);
+    assert_eq!(
+        private.len(),
+        if clearing == ClearingMode::Spot { 5 } else { 3 }
+    );
     for (index, (trade, (maker_order, quantity, remaining))) in public
         .iter()
         .zip([(1, 2000, 0), (2, 1000, 1000)])
@@ -997,30 +1050,49 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
     for (index, event) in private.iter().enumerate() {
         assert_eq!(event.wal_sequence, sweep_sequence);
         assert_eq!(event.event_index as usize, index);
-        assert_eq!(event.event_count, 5);
+        assert_eq!(event.event_count as usize, private.len());
     }
-    for (reports, maker_order) in private[1..].chunks_exact(2).zip([1, 2]) {
+    if clearing == ClearingMode::Spot {
+        for (reports, maker_order) in private[1..].chunks_exact(2).zip([1, 2]) {
+            assert!(matches!(
+                reports[0].event,
+                AccountEvent::Fill {
+                    liquidity: LiquidityRole::Maker,
+                    order_venue_id: 2,
+                    order_sequence,
+                    counterparty_venue_id: 3,
+                    counterparty_order_sequence: 1,
+                    ..
+                } if order_sequence == maker_order
+            ));
+            assert!(matches!(
+                reports[1].event,
+                AccountEvent::Fill {
+                    liquidity: LiquidityRole::Taker,
+                    order_venue_id: 3,
+                    order_sequence: 1,
+                    counterparty_venue_id: 2,
+                    counterparty_order_sequence,
+                    ..
+                } if counterparty_order_sequence == maker_order
+            ));
+        }
+    } else {
+        for (idx, event) in private[..2].iter().enumerate() {
+            assert!(matches!(event.event, AccountEvent::VenueExecution {
+                maker_venue_id: 2, maker_order_sequence, taker_venue_id: 3,
+                taker_order_sequence: 1, fill_index, ..
+            } if maker_order_sequence == idx as u64 + 1 && fill_index == public[idx].event_index));
+        }
         assert!(matches!(
-            reports[0].event,
-            AccountEvent::Fill {
-                liquidity: LiquidityRole::Maker,
-                order_venue_id: 2,
-                order_sequence,
-                counterparty_venue_id: 3,
-                counterparty_order_sequence: 1,
-                ..
-            } if order_sequence == maker_order
-        ));
-        assert!(matches!(
-            reports[1].event,
-            AccountEvent::Fill {
-                liquidity: LiquidityRole::Taker,
-                order_venue_id: 3,
+            private[2].event,
+            AccountEvent::VenueOrderPlaced {
+                venue_id: 3,
+                command_sequence: 1,
                 order_sequence: 1,
-                counterparty_venue_id: 2,
-                counterparty_order_sequence,
+                resting_quantity: 0,
                 ..
-            } if counterparty_order_sequence == maker_order
+            }
         ));
     }
     let old_term = cluster.node(1).driver.term();
@@ -1036,7 +1108,7 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
 
     // The partially filled maker and both committed trades survive the election.
     assert_eq!(
-        cluster.node(leader).engine().best_ask(MARKET),
+        cluster.node(leader).engine().best_ask(market_id),
         Some((price(100), u128::from(qty_millis(1000))))
     );
     assert_eq!(replay(cluster.node(leader)), before);
@@ -1058,7 +1130,7 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
     let fill = cluster
         .commit_on_leader(
             leader,
-            limit(cmd(3, 2), 2, BUYER, Side::Buy, price(100), qty_millis(1000)),
+            order(cmd(3, 2), 2, BUYER, Side::Buy, price(100), qty_millis(1000)),
         )
         .await;
     let outcome = fill.confirm().await.unwrap();
@@ -1079,7 +1151,11 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
             .engine()
             .balance(BUYER, BTC)
             .available,
-        amt(4)
+        if clearing == ClearingMode::Spot {
+            amt(4)
+        } else {
+            0
+        }
     );
     assert_eq!(
         cluster
@@ -1087,7 +1163,11 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
             .engine()
             .balance(SELLER, USD)
             .available,
-        amt(400)
+        if clearing == ClearingMode::Spot {
+            amt(400)
+        } else {
+            0
+        }
     );
 }
 

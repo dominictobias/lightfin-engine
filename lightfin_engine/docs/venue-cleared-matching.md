@@ -1,51 +1,28 @@
 # Matching for venue-cleared instruments
 
-Lightfin can reuse its price-time matcher for venue-cleared orders. The book
-works with order and account IDs, side, price, quantity, and execution
-instructions. The coupling to spot is in the engine paths that plan, journal
-and apply each command, and in the account events those records produce.
-This design covers the changes needed to support venue clearing. The current
-engine implements spot settlement.
+Lightfin sequences and matches venue-cleared orders in the same price-time
+book used for spot. The venue owns pre-trade authorization, positions,
+collateral, contract economics, and settlement.
 
-## Engine changes
+## Configure a market
 
-1. **Select clearing per market.** Start with a configured spot or venue-cleared
-   mode in the durable market definition and include it in the configuration
-   fingerprint. All replicas must agree on the mode used to interpret a
-   record. Apply tick, lot, price protection, and work limits in both modes.
-   Base and quote asset requirements and exact quote notional validation
-   (`tick_size * lot_size` divisible by the fixed-point scale) belong to spot
-   markets. Use the market's fixed-point quantity as contract quantity for
-   venue-cleared markets. The venue owns the contract multiplier and instrument
-   economics.
-2. **Reuse the deterministic match plan.** Today `Engine::plan_place` checks
-   spot funds before previewing the book and preflights both legs of settlement
-   before journaling. Keep the same matcher, maker visit and WAL limits,
-   ordered fills, recorded remainders, and disposition. For venue-cleared
-   placements, accept risk authorization from the trusted gateway and omit
-   the spot hold and settlement preflight. Keep gateway authorization and
-   account ownership checks in the command path, with no remote risk call
-   from the matching thread.
-3. **Journal book effects independently of spot ledger effects.** Keep the
-   order owner, maker/taker identities, prices, quantities, remainders, and
-   execution time in the record. Make spot holds, captures, credits, and
-   releases conditional on a recorded spot settlement payload. Carry the
-   same distinction into open orders and snapshots. Today cancellation
-   requires a ledger reservation, and `EngineState::apply_placed` settles
-   both sides as it consumes each maker. Venue-cleared apply and cancel can
-   use the same book mutations and ownership checks, with no ledger entries.
-   Recovery applies the recorded effects and uses recorded priority to
-   restore the book.
-4. **Publish replayable lifecycle and execution events.** Keep the public
-   trade and book events. Add private execution data with both order and
-   account IDs, aggressor side, market, price, quantity, execution time,
-   and a shared fill identity. Include command outcomes and order remainders
-   in the private recovery contract so the venue can resolve pending places,
-   cancels, and later amendments even after acknowledgements expire.
-   The current spot `Fill`, cancel acknowledgement, and account snapshot
-   carry settlement fields. Give venue-cleared fills, outcomes, and
-   open-order snapshots representations that require only matching data.
-   Derive live and replayed events from the same committed record.
+Set `clearing = "venue_cleared"` in the bootstrap market definition or
+select venue clearing in a live `ListMarket` request. For bootstrap TOML,
+omit the spot asset fields. For SBE listings, use zero asset IDs and
+zero-filled asset symbols. Market catalog updates carry the clearing mode.
+
+Prices and contract quantities use the same 1e8 scale as spot. Tick size,
+lot size, price protection, quantity and work limits, time in force and
+self-trade prevention apply to both modes. Spot markets also require an
+exact quote amount at each tick and lot. The venue defines the contract
+multiplier and price conventions.
+
+Submit `Place` and `Cancel` from a trusted gateway with the `trading`
+grant. Submitting a venue-cleared order represents the gateway's risk
+authorization. Lightfin verifies gateway identity and order ownership,
+then journals the book transition and command outcome. Spot records also
+carry the ledger effects. Account snapshots provide the committed open
+order, its remaining quantity and priority, and a hold for spot orders.
 
 ## Venue exposure and command lifecycle
 
@@ -72,16 +49,19 @@ margin, funding, exercise, and settlement records remain authoritative.
 
 ## Execution identity and reconciliation
 
-Within one authoritative WAL history, a public trade is identified by
-`(wal_sequence, event_index)`. The public `Trade` event index is the
-zero-based ordinal of its fill in the placement record. Several trades can
-share a WAL sequence, and the maker and taker IDs alone need not identify a
-trade across future amendments. Under the current spot private encoding,
-the maker and taker reports for fill ordinal `i` have private event indexes
-`2*i + 1` and `2*i + 2` respectively. The feeds have distinct event index
-spaces. A venue-cleared execution should carry the fill ordinal explicitly
-so both parties can be reconciled to the public trade without relying on
-spot event layout.
+Within one authoritative WAL history, an execution is identified by
+`(wal_sequence, fill_index)`. Each private `VenueExecution` carries the
+maker and taker order and account IDs, market, aggressor side, price,
+quantity, maker remainder, and execution time. The zero-based
+`fill_index` equals the public `Trade.event_index`. The private stream
+emits one execution per fill, in order, followed by `VenueOrderPlaced`
+with the command identity, disposition, and filled and resting quantities.
+
+`VenueOrderCancelled` identifies the command and cancelled quantity.
+`CommandRejected` records the reason and the command identity. Resolve
+a rejected place or cancel against the persisted outgoing command.
+Spot fill reports retain their existing maker/taker index layout
+`2*i + 1` and `2*i + 2` for fill ordinal `i`.
 
 Namespace persisted keys by WAL history when consuming multiple engines or
 reseeding a cluster. A Raft leadership change preserves that history. Stream
@@ -94,15 +74,11 @@ executions or a reconciled venue checkpoint to account for the intervening
 fills before resuming. An open-order snapshot alone cannot reconstruct those
 fills.
 
-The [three-node Raft test](../crates/consensus/tests/cluster.rs) commits a sweep
-against two makers, removes the leader, and checks that the replacement
-leader replays identical public trades and private effects at the same
-coordinates. It retries the original sweep and verifies that the original
-outcome comes back without a second WAL record, then fills the surviving
-maker remainder under the new leader. This verifies the execution coordinates
-using the existing spot path.
+The [three-node Raft tests](../crates/consensus/tests/cluster.rs) verify
+that a new leader replays identical spot and venue-cleared executions at
+the original coordinates and returns the original receipt when the
+gateway retries the sweep.
 
-The [gateway protocol](protocol.md) documents acknowledgement, replay, and
-the [market lifecycle](protocol.md#market-lifecycle). Atomic amendment remains
-on the [roadmap](../../TODO.md#shared-trading-features). Product-specific guides
-can build on these features and the venue-cleared lifecycle once implemented.
+The [gateway protocol](protocol.md) documents acknowledgements, replay,
+and market lifecycle. Product-specific integration guides and atomic
+amendment are tracked in the [roadmap](../../TODO.md).

@@ -107,9 +107,18 @@ pub enum MarketStatus {
     Retired = 3,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ClearingMode {
+    #[default]
+    Spot = 1,
+    VenueCleared = 2,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarketDefinition {
     pub market_id: u16,
+    pub clearing: ClearingMode,
     /// UTF-8 names, zero padded to the fixed field width.
     pub symbol: [u8; 24],
     pub base_asset_id: u32,
@@ -200,6 +209,10 @@ pub enum Outcome {
     Cancelled {
         order_sequence: u64,
         released_amount: u128,
+    },
+    VenueCancelled {
+        order_sequence: u64,
+        cancelled_quantity: u64,
     },
     Funded {
         available_after: u128,
@@ -387,6 +400,49 @@ pub enum AccountEvent {
         quantity: u64,
         executed_at_millis: u64,
     },
+    VenueExecution {
+        fill_index: u32,
+        market_id: u16,
+        maker_venue_id: u32,
+        maker_order_sequence: u64,
+        maker_account_id: u64,
+        taker_venue_id: u32,
+        taker_order_sequence: u64,
+        taker_account_id: u64,
+        aggressor_side: Side,
+        price: u64,
+        quantity: u64,
+        maker_remaining_quantity: u64,
+        executed_at_millis: u64,
+    },
+    VenueOrderPlaced {
+        venue_id: u32,
+        command_sequence: u64,
+        order_sequence: u64,
+        account_id: u64,
+        market_id: u16,
+        side: Side,
+        price: u64,
+        filled_quantity: u64,
+        resting_quantity: u64,
+        disposition: Disposition,
+        order_venue_id: u32,
+    },
+    VenueOrderCancelled {
+        venue_id: u32,
+        command_sequence: u64,
+        order_sequence: u64,
+        account_id: u64,
+        market_id: u16,
+        cancelled_quantity: u64,
+        order_venue_id: u32,
+    },
+    CommandRejected {
+        venue_id: u32,
+        command_sequence: u64,
+        reason: RejectionCode,
+        detail: u16,
+    },
     Funding {
         account_id: u64,
         asset_id: u32,
@@ -494,6 +550,10 @@ byte_enum!(Disposition, {
     3 => Disposition::PartiallyFilledResting,
     4 => Disposition::Cancelled,
     5 => Disposition::PartiallyFilledCancelled,
+});
+byte_enum!(ClearingMode, {
+    1 => ClearingMode::Spot,
+    2 => ClearingMode::VenueCleared,
 });
 byte_enum!(MarketStatus, {
     1 => MarketStatus::Active,
@@ -789,10 +849,10 @@ mod tests {
         assert_eq!(decode_request(&corrupt), Err(CodecError::WrongSchema(76)));
 
         let mut corrupt = bytes[..len].to_vec();
-        corrupt[10..12].copy_from_slice(&2_u16.to_le_bytes());
+        corrupt[10..12].copy_from_slice(&1_u16.to_le_bytes());
         assert_eq!(
             decode_request(&corrupt),
-            Err(CodecError::UnsupportedVersion(2))
+            Err(CodecError::UnsupportedVersion(1))
         );
 
         let mut corrupt = bytes[..len].to_vec();

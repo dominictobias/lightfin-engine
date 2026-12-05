@@ -35,6 +35,15 @@ original sequence and use `Exchange`, or pass the encoded templates through
 decode as `*sbe.CommittedMarketChanged`. Public feed consumers receive
 `*sbe.MarketListed` and `*sbe.MarketStatusChanged`. [Market lifecycle](../../lightfin_engine/docs/protocol.md#market-lifecycle)
 
+Set `MarketDefinition.Clearing` to `sbe.ClearingMode_VenueCleared` to list a
+venue-cleared market. Leave the asset IDs and symbols zero-valued. Place and
+cancel use the usual commands, with `*sbe.CommittedVenueCancelled` for a
+successful venue-cleared cancel. The private feed exposes
+`*sbe.VenueExecution`, `*sbe.VenueOrderPlaced`,
+`*sbe.VenueOrderCancelled` and `*sbe.CommandRejected`.
+Use the venue outbox's original command identity to resolve outcomes during
+replay. [Venue clearing contract](../../lightfin_engine/docs/venue-cleared-matching.md)
+
 `ListenMarket` and `ListenPrivate` return typed events backed by their receive bytes. A gap or epoch change means the consumer needs its recovery path before applying further live events. Apply a private WAL record only after receiving all of its events. [Protocol contract](../../lightfin_engine/docs/protocol.md) · [Go snapshot-to-live recovery example](../../venue_go_example/README.md#recover-a-private-balance-projection)
 
 ## Native ABI and other languages

@@ -16,9 +16,9 @@ type MarketDefinition struct {
 }
 
 const (
-	MarketDefinitionEncodedLength    uint64 = 122
+	MarketDefinitionEncodedLength    uint64 = 123
 	MarketDefinitionSbeSchemaID      uint16 = uint16(77)
-	MarketDefinitionSbeSchemaVersion uint16 = uint16(1)
+	MarketDefinitionSbeSchemaVersion uint16 = uint16(2)
 )
 
 func (m *MarketDefinition) Wrap(
@@ -30,13 +30,13 @@ func (m *MarketDefinition) Wrap(
 	m.bufferLength = bufferLength
 	m.offset = offset
 	m.actingVersion = actingVersion
-	if !SbeNoBoundsCheck && ((m.offset + 122) > m.bufferLength) {
+	if !SbeNoBoundsCheck && ((m.offset + 123) > m.bufferLength) {
 		panic("buffer too short for flyweight [E107]")
 	}
 }
 
 func (m *MarketDefinition) EncodedLength() uint64 {
-	return 122
+	return 123
 }
 
 func (m *MarketDefinition) Offset() uint64 {
@@ -60,7 +60,7 @@ func (m *MarketDefinition) SbeSchemaId() uint16 {
 }
 
 func (m *MarketDefinition) SbeSchemaVersion() uint16 {
-	return uint16(1)
+	return uint16(2)
 }
 
 func (m *MarketDefinition) MarketIdMetaAttribute(metaAttribute string) string {
@@ -853,6 +853,49 @@ func (m *MarketDefinition) SetMaxPriceLevels(value uint32) *MarketDefinition {
 	return m
 }
 
+func (m *MarketDefinition) ClearingMetaAttribute(metaAttribute string) string {
+	switch metaAttribute {
+	case "PRESENCE":
+		return "required"
+	default:
+		return ""
+	}
+}
+
+func (m *MarketDefinition) ClearingId() int {
+	return -1
+}
+
+func (m *MarketDefinition) ClearingSinceVersion() uint64 {
+	return 0
+}
+
+func (m *MarketDefinition) ClearingInActingVersion() bool {
+	return true
+}
+
+func (m *MarketDefinition) ClearingEncodingOffset() uint {
+	return 122
+}
+
+func (m *MarketDefinition) ClearingEncodingLength() int {
+	return 1
+}
+
+func (m *MarketDefinition) ClearingRaw() uint8 {
+	return Uint8LittleEndian(m.buffer[(m.offset + 122):])
+}
+
+func (m *MarketDefinition) Clearing() ClearingMode {
+	return ClearingMode(Uint8LittleEndian(m.buffer[(m.offset + 122):]))
+}
+
+func (m *MarketDefinition) SetClearing(value ClearingMode) *MarketDefinition {
+	val := uint8(value)
+	PutUint8LittleEndian(m.buffer[(m.offset+122):], val)
+	return m
+}
+
 func (writer *MarketDefinition) String() string {
 	builder := strings.Builder{}
 	builder.WriteString("{")
@@ -931,6 +974,10 @@ func (writer *MarketDefinition) String() string {
 	builder.WriteString(", ")
 	builder.WriteString(`"maxPriceLevels": `)
 	builder.WriteString(fmt.Sprintf(`"%v"`, writer.MaxPriceLevels()))
+
+	builder.WriteString(", ")
+	builder.WriteString(`"clearing": `)
+	builder.WriteString(fmt.Sprintf(`"%v"`, writer.Clearing()))
 
 	builder.WriteString("}")
 

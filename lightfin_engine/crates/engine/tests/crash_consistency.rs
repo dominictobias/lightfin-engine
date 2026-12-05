@@ -55,7 +55,7 @@ fn assert_every_hold_is_backed(engine: &Engine) {
     for open in state.open_orders() {
         let reservation = state
             .ledger
-            .reservation(&open.reservation_id)
+            .reservation(&open.reservation_id.expect("spot reservation"))
             .unwrap_or_else(|| panic!("open order {} has no hold", open.order_id));
         let expected = match open.side {
             Side::Sell => u128::from(open.quantity),

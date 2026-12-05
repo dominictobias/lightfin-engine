@@ -12,7 +12,7 @@ use crate::accounting::{
     AccountId, Amount, AssetId, CommandId, Ledger, MarketId, OrderId, Price, Quantity,
     ReservationId, SCALE, VenueId,
 };
-use crate::config::{Market, VenueConfig};
+use crate::config::{ClearingMode, Market, VenueConfig};
 use crate::matching::{MatchingConfig, OrderBook, OrderSide};
 use ahash::{AHashMap, AHashSet};
 use serde::{Deserialize, Serialize};
@@ -41,7 +41,7 @@ const ASSET_SYMBOL_BYTES: usize = 16;
 // Limit the book allocation a single live listing can request on every voter.
 const MAX_LISTED_ORDERS: u32 = 1_000_000;
 const MAX_LISTED_LEVELS: u32 = 100_000;
-const MARKET_SNAPSHOT_HEADER: &[u8] = b"lightfin-markets\x01";
+const SNAPSHOT_HEADER: &[u8] = b"lightfin-state\x05";
 
 pub struct Books {
     markets: AHashMap<MarketId, MarketBook>,
@@ -100,8 +100,9 @@ impl Books {
                 };
                 if definition.validate().is_err()
                     || !valid_name(&definition.symbol, MARKET_SYMBOL_BYTES)
-                    || !valid_name(&definition.base_asset, ASSET_SYMBOL_BYTES)
-                    || !valid_name(&definition.quote_asset, ASSET_SYMBOL_BYTES)
+                    || (definition.clearing == ClearingMode::Spot
+                        && (!valid_name(&definition.base_asset, ASSET_SYMBOL_BYTES)
+                            || !valid_name(&definition.quote_asset, ASSET_SYMBOL_BYTES)))
                     || definition.max_orders > MAX_LISTED_ORDERS
                     || definition.max_price_levels > MAX_LISTED_LEVELS
                 {
@@ -142,7 +143,7 @@ struct MarketOverride {
     status: MarketStatus,
 }
 
-/// An order this engine has accepted, reserved funds for, and left resting.
+/// An accepted resting order, with a reservation for spot markets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenOrder {
     pub order_id: OrderId,
@@ -152,7 +153,7 @@ pub struct OpenOrder {
     pub price: Price,
     /// Quantity still resting.
     pub quantity: Quantity,
-    pub reservation_id: ReservationId,
+    pub reservation_id: Option<ReservationId>,
     /// The WAL sequence at which this order gained book priority. Recovery
     /// rebuilds books in this order so FIFO priority never depends on
     /// hash-map iteration order.
@@ -171,6 +172,10 @@ pub enum Outcome {
     Cancelled {
         order_id: OrderId,
         released_amount: Amount,
+    },
+    VenueCancelled {
+        order_id: OrderId,
+        cancelled_quantity: Quantity,
     },
     Funded {
         available_after: Amount,
@@ -302,7 +307,6 @@ pub struct EngineState {
     /// Highest WAL sequence this state has applied.
     pub applied_through: u64,
     // Stored in the versioned market snapshot payload.
-    #[serde(skip)]
     market_overrides: AHashMap<MarketId, MarketOverride>,
 }
 
@@ -320,26 +324,14 @@ impl EngineState {
     }
 
     pub(crate) fn encode_snapshot(&self) -> Result<Vec<u8>, postcard::Error> {
-        if self.market_overrides.is_empty() {
-            return postcard::to_allocvec(self);
-        }
-        postcard::to_extend(
-            &(self, &self.market_overrides),
-            MARKET_SNAPSHOT_HEADER.to_vec(),
-        )
+        postcard::to_extend(self, SNAPSHOT_HEADER.to_vec())
     }
 
     pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        if let Some(payload) = bytes.strip_prefix(MARKET_SNAPSHOT_HEADER) {
-            let ((mut state, overrides), remaining): ((Self, _), _) =
-                postcard::take_from_bytes(payload)?;
-            if !remaining.is_empty() {
-                return Err(postcard::Error::DeserializeBadEncoding);
-            }
-            state.market_overrides = overrides;
-            return Ok(state);
-        }
-        let (state, remaining) = postcard::take_from_bytes(bytes)?;
+        let payload = bytes
+            .strip_prefix(SNAPSHOT_HEADER)
+            .ok_or(postcard::Error::DeserializeBadEncoding)?;
+        let (state, remaining) = postcard::take_from_bytes(payload)?;
         if !remaining.is_empty() {
             return Err(postcard::Error::DeserializeBadEncoding);
         }
@@ -407,8 +399,18 @@ impl EngineState {
         let mut ordered: Vec<&OpenOrder> = self.open_orders.values().collect();
         ordered.sort_unstable_by_key(|order| (order.priority_sequence, order.order_id));
         for order in ordered {
-            let book = books.get_mut(order.market_id).ok_or_else(|| {
+            let market = books.markets.get_mut(&order.market_id).ok_or_else(|| {
                 format!("open order refers to unknown market {}", order.market_id)
+            })?;
+            if order.reservation_id.is_some() != (market.definition.clearing == ClearingMode::Spot)
+            {
+                return Err(format!(
+                    "open order {} has an invalid clearing mode",
+                    order.order_id
+                ));
+            }
+            let book = market.book.as_mut().ok_or_else(|| {
+                format!("open order refers to retired market {}", order.market_id)
             })?;
             book.insert_resting(
                 order.order_id,
@@ -446,22 +448,11 @@ impl EngineState {
                     .ok_or_else(|| format!("cancel of unknown order {}", cancelled.order_id))?;
                 if open.account != cancelled.account
                     || open.market_id != cancelled.market_id
-                    || open.reservation_id != cancelled.reservation_id
+                    || open.quantity != cancelled.cancelled_quantity
+                    || open.reservation_id != cancelled.settlement.map(|spot| spot.reservation_id)
                 {
                     return Err(format!(
                         "cancel record does not match open order {}",
-                        cancelled.order_id
-                    ));
-                }
-                let reservation = self
-                    .ledger
-                    .reservation(&open.reservation_id)
-                    .ok_or_else(|| format!("cancel of unreserved order {}", cancelled.order_id))?;
-                if reservation.account != cancelled.account
-                    || reservation.asset != cancelled.reserved_asset
-                {
-                    return Err(format!(
-                        "cancel reservation does not match record for {}",
                         cancelled.order_id
                     ));
                 }
@@ -470,24 +461,36 @@ impl EngineState {
                     .ok_or_else(|| format!("unknown market {}", cancelled.market_id))?;
                 book.cancel(cancelled.order_id)
                     .map_err(|error| format!("cancel {}: {error:?}", cancelled.order_id))?;
-                let released = self
-                    .ledger
-                    .release(open.reservation_id)
-                    .map_err(|error| format!("release {}: {error}", open.reservation_id))?;
-                if released != cancelled.released_amount {
-                    return Err(format!(
-                        "cancel of {} released {released}, record says {}",
-                        cancelled.order_id, cancelled.released_amount
-                    ));
-                }
-                self.commands.record(
-                    cancelled.cmd_id,
+                let outcome = if let Some(spot) = cancelled.settlement {
+                    let reservation =
+                        self.ledger
+                            .reservation(&spot.reservation_id)
+                            .ok_or_else(|| {
+                                format!("cancel of unreserved order {}", cancelled.order_id)
+                            })?;
+                    if reservation.account != cancelled.account
+                        || reservation.asset != spot.reserved_asset
+                        || reservation.remaining != spot.released_amount
+                    {
+                        return Err(format!(
+                            "cancel reservation does not match record for {}",
+                            cancelled.order_id
+                        ));
+                    }
+                    self.ledger
+                        .release(spot.reservation_id)
+                        .map_err(|error| format!("release {}: {error}", spot.reservation_id))?;
                     Outcome::Cancelled {
                         order_id: cancelled.order_id,
-                        released_amount: cancelled.released_amount,
-                    },
-                    sequence,
-                );
+                        released_amount: spot.released_amount,
+                    }
+                } else {
+                    Outcome::VenueCancelled {
+                        order_id: cancelled.order_id,
+                        cancelled_quantity: cancelled.cancelled_quantity,
+                    }
+                };
+                self.commands.record(cancelled.cmd_id, outcome, sequence);
             }
             Record::Deposited(funding) => {
                 let available_after = self
@@ -634,69 +637,83 @@ impl EngineState {
             return Err(format!("placement in inactive market {}", placed.market_id));
         }
         let meta = MarketMeta::from(&market.definition);
-        if placed.base_asset != meta.base_asset || placed.quote_asset != meta.quote_asset {
+        let settlement = placed.settlement;
+        if settlement.is_some() != (market.definition.clearing == ClearingMode::Spot) {
             return Err(format!(
-                "recorded assets for market {} do not match venue configuration",
+                "invalid clearing mode in placement for {}",
                 placed.market_id
             ));
         }
-
-        if placed.reservation_id != ReservationId(self.next_reservation) {
-            return Err(format!(
-                "reservation {} is out of stream order; expected {}",
-                placed.reservation_id, self.next_reservation
-            ));
+        if let Some(spot) = settlement {
+            if spot.base_asset != meta.base_asset
+                || spot.quote_asset != meta.quote_asset
+                || spot.reserved_asset != reservation_asset(placed.side, meta)
+            {
+                return Err(format!(
+                    "recorded assets for market {} do not match venue configuration",
+                    placed.market_id
+                ));
+            }
+            if spot.reservation_id != ReservationId(self.next_reservation) {
+                return Err(format!(
+                    "reservation {} is out of stream order; expected {}",
+                    spot.reservation_id, self.next_reservation
+                ));
+            }
+            self.next_reservation += 1;
+            self.ledger
+                .reserve(
+                    spot.reservation_id,
+                    placed.account,
+                    spot.reserved_asset,
+                    spot.reserved_amount,
+                )
+                .map_err(|error| format!("reserve for {}: {error}", placed.order_id))?;
         }
-        self.next_reservation += 1;
-
-        self.ledger
-            .reserve(
-                placed.reservation_id,
-                placed.account,
-                placed.reserved_asset,
-                placed.reserved_amount,
-            )
-            .map_err(|error| format!("reserve for {}: {error}", placed.order_id))?;
+        let book = books
+            .get_mut(placed.market_id)
+            .expect("active market has a book");
 
         for fill in &placed.fills {
             let maker = *self
                 .open_orders
                 .get(&fill.maker_order_id)
                 .ok_or_else(|| format!("fill references unknown maker {}", fill.maker_order_id))?;
-            if maker.account != fill.maker_account {
-                return Err(format!(
-                    "maker {} belongs to {}, record says {}",
-                    fill.maker_order_id, maker.account, fill.maker_account
-                ));
+            if maker.account != fill.maker_account
+                || maker.market_id != placed.market_id
+                || maker.side == placed.side
+                || maker.price != fill.price
+            {
+                return Err(format!("fill does not match maker {}", fill.maker_order_id));
             }
-            let quote = quote_amount(fill.price, fill.quantity);
+            if let Some(spot) = settlement {
+                let maker_reservation = maker.reservation_id.ok_or_else(|| {
+                    format!(
+                        "spot fill references unreserved maker {}",
+                        fill.maker_order_id
+                    )
+                })?;
+                let quote = quote_amount(fill.price, fill.quantity);
+                settle_side(
+                    &mut self.ledger,
+                    maker.side,
+                    maker_reservation,
+                    meta,
+                    fill.quantity,
+                    quote,
+                )
+                .map_err(|error| format!("maker {} settlement: {error}", fill.maker_order_id))?;
+                settle_side(
+                    &mut self.ledger,
+                    placed.side,
+                    spot.reservation_id,
+                    meta,
+                    fill.quantity,
+                    quote,
+                )
+                .map_err(|error| format!("taker {} settlement: {error}", placed.order_id))?;
+            }
 
-            // Each side captures what it gives up from its own hold and is
-            // credited what it receives, as one atomic ledger operation. Both
-            // sides land inside this same durable transition, so value is
-            // never in flight between two records.
-            settle_side(
-                &mut self.ledger,
-                maker.side,
-                maker.reservation_id,
-                meta,
-                fill.quantity,
-                quote,
-            )
-            .map_err(|error| format!("maker {} settlement: {error}", fill.maker_order_id))?;
-            settle_side(
-                &mut self.ledger,
-                placed.side,
-                placed.reservation_id,
-                meta,
-                fill.quantity,
-                quote,
-            )
-            .map_err(|error| format!("taker {} settlement: {error}", placed.order_id))?;
-
-            let book = books
-                .get_mut(maker.market_id)
-                .ok_or_else(|| format!("unknown market {}", maker.market_id))?;
             let remaining = book
                 .consume(fill.maker_order_id, fill.quantity)
                 .map_err(|error| format!("consume {}: {error:?}", fill.maker_order_id))?;
@@ -719,16 +736,23 @@ impl EngineState {
             }
         }
 
-        if let Some(release) = placed.taker_release {
-            self.ledger
-                .release_amount(placed.reservation_id, release)
-                .map_err(|error| format!("taker release for {}: {error}", placed.order_id))?;
+        if let Some(spot) = settlement {
+            if let Some(release) = spot.taker_release {
+                self.ledger
+                    .release_amount(spot.reservation_id, release)
+                    .map_err(|error| format!("taker release for {}: {error}", placed.order_id))?;
+            }
+            if placed.resting_quantity == 0
+                && self.ledger.reservation(&spot.reservation_id).is_some()
+            {
+                return Err(format!(
+                    "order {} left no resting quantity but still holds reservation {}",
+                    placed.order_id, spot.reservation_id
+                ));
+            }
         }
 
         if placed.resting_quantity != 0 {
-            let book = books
-                .get_mut(placed.market_id)
-                .ok_or_else(|| format!("unknown market {}", placed.market_id))?;
             book.insert_resting(
                 placed.order_id,
                 placed.account,
@@ -745,15 +769,10 @@ impl EngineState {
                     side: placed.side,
                     price: placed.price,
                     quantity: placed.resting_quantity,
-                    reservation_id: placed.reservation_id,
+                    reservation_id: settlement.map(|spot| spot.reservation_id),
                     priority_sequence: sequence,
                 },
             );
-        } else if self.ledger.reservation(&placed.reservation_id).is_some() {
-            return Err(format!(
-                "order {} left no resting quantity but still holds reservation {}",
-                placed.order_id, placed.reservation_id
-            ));
         }
 
         let filled: Quantity = placed.fills.iter().map(|fill| fill.quantity).sum();

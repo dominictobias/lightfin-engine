@@ -68,6 +68,7 @@ fn write(path: &Path, sample: Sample) -> anyhow::Result<()> {
             json!({
                 "market_id": market.id,
                 "symbol": market.symbol,
+                "clearing": market.clearing,
                 "base_asset_id": market.base_asset_id,
                 "base_asset": market.base_asset,
                 "quote_asset_id": market.quote_asset_id,

@@ -7,7 +7,7 @@ pub use crate::SBE_SCHEMA_ID;
 pub use crate::SBE_SCHEMA_VERSION;
 pub use crate::SBE_SEMANTIC_VERSION;
 
-pub const SBE_BLOCK_LENGTH: u16 = 150;
+pub const SBE_BLOCK_LENGTH: u16 = 151;
 pub const SBE_TEMPLATE_ID: u16 = 204;
 
 pub mod encoder {

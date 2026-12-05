@@ -23,7 +23,8 @@ use crate::error::{EngineError, Rejection};
 /// v2: amounts widened to u128 and the `NotionalOverflow` rejection removed.
 /// v3: records carry the account and asset identities required to derive the
 /// private account feed without consulting mutable engine state.
-pub const RECORD_VERSION: u16 = 3;
+/// v4: book transitions carry optional spot settlement.
+pub const RECORD_VERSION: u16 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -86,40 +87,44 @@ pub struct PlacedRecord {
     /// Limit price, or protection price for a market order.
     pub price: Price,
     pub quantity: Quantity,
-    /// The hold taken before matching, and the asset it was taken in.
-    pub reservation_id: ReservationId,
-    pub base_asset: AssetId,
-    pub quote_asset: AssetId,
-    pub reserved_asset: AssetId,
-    pub reserved_amount: Amount,
     pub fills: Vec<RecordedFill>,
     /// Quantity left resting in the book, if any.
     pub resting_quantity: Quantity,
-    /// Collateral handed straight back: limit-buy price improvement plus any
-    /// cancelled remainder. `None` when the reservation was consumed exactly.
-    pub taker_release: Option<Amount>,
+    pub settlement: Option<SpotPlacement>,
     pub disposition: Disposition,
     /// Wall-clock at acceptance, journalled so replay reproduces the exact
     /// execution timestamps a venue was told - never re-read from the clock.
     pub executed_at_millis: u64,
 }
 
-/// A cancellation, which both removes the order and returns its hold.
-///
-/// Removing the order and releasing its hold are the same transition, so a
-/// cancellation cannot leave an unbacked order resting.
+/// Ledger effects of a spot placement. Venue-cleared orders have no hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotPlacement {
+    pub reservation_id: ReservationId,
+    pub base_asset: AssetId,
+    pub quote_asset: AssetId,
+    pub reserved_asset: AssetId,
+    pub reserved_amount: Amount,
+    /// Price improvement and unused collateral for any cancelled remainder.
+    pub taker_release: Option<Amount>,
+}
+
+/// A cancellation and, for spot orders, the hold returned with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelledRecord {
     pub cmd_id: CommandId,
     pub order_id: OrderId,
     pub account: AccountId,
     pub market_id: MarketId,
+    pub cancelled_quantity: Quantity,
+    pub settlement: Option<SpotCancellation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotCancellation {
     pub reservation_id: ReservationId,
     pub reserved_asset: AssetId,
-    /// The hold returned to `available`. Always the reservation's full
-    /// remainder, recorded so replay can assert it.
     pub released_amount: Amount,
-    pub cancelled_quantity: Quantity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,11 +238,6 @@ mod tests {
             self_trade_prevention: true,
             price: 100,
             quantity: 5,
-            reservation_id: ReservationId(6),
-            base_asset: AssetId(8),
-            quote_asset: AssetId(7),
-            reserved_asset: AssetId(7),
-            reserved_amount: 500,
             fills: vec![RecordedFill {
                 maker_order_id: OrderId::from_u64(8),
                 maker_account: AccountId(9),
@@ -246,7 +246,14 @@ mod tests {
                 maker_remaining_quantity: 1,
             }],
             resting_quantity: 3,
-            taker_release: Some(2),
+            settlement: Some(SpotPlacement {
+                reservation_id: ReservationId(6),
+                base_asset: AssetId(8),
+                quote_asset: AssetId(7),
+                reserved_asset: AssetId(7),
+                reserved_amount: 500,
+                taker_release: Some(2),
+            }),
             disposition: Disposition::PartiallyFilledResting,
             executed_at_millis: 1_700_000_000_000,
         })
@@ -271,9 +278,11 @@ mod tests {
                 order_id: OrderId::from_u64(2),
                 account: AccountId(3),
                 market_id: MarketId(4),
-                reservation_id: ReservationId(6),
-                reserved_asset: AssetId(7),
-                released_amount: 300,
+                settlement: Some(SpotCancellation {
+                    reservation_id: ReservationId(6),
+                    reserved_asset: AssetId(7),
+                    released_amount: 300,
+                }),
                 cancelled_quantity: 3,
             }),
             Record::Deposited(FundingRecord {

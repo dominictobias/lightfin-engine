@@ -619,6 +619,10 @@ fn apply_private_event(balances: &mut HashMap<(u64, u32), (u128, u128)>, event: 
                 FundingDirection::Withdrawal => *available -= amount,
             }
         }
+        AccountEvent::VenueExecution { .. }
+        | AccountEvent::VenueOrderPlaced { .. }
+        | AccountEvent::VenueOrderCancelled { .. }
+        | AccountEvent::CommandRejected { .. } => {}
     }
 }
 
@@ -903,6 +907,7 @@ fn only_market_administration_can_publish_lifecycle_changes() {
     let sender = venue();
     let mut definition = MarketDefinition {
         market_id: 2,
+        clearing: lightfin_protocol::ClearingMode::Spot,
         symbol: [0; 24],
         base_asset_id: 1,
         base_asset: [0; 16],
@@ -1317,11 +1322,9 @@ fn private_events_are_durable_replayable_and_support_balance_bootstrap() {
     let open_snapshot = server.engine().account_snapshot(AccountId(44)).unwrap();
     assert_eq!(open_snapshot.open_orders.len(), 1);
     assert_eq!(open_snapshot.open_orders[0].order.order_id.sequence, 11);
-    assert_eq!(open_snapshot.open_orders[0].reserved_asset, AssetId(1));
-    assert_eq!(
-        open_snapshot.open_orders[0].reserved_amount,
-        u128::from(engine::SCALE)
-    );
+    let hold = open_snapshot.open_orders[0].hold.unwrap();
+    assert_eq!(hold.reserved_asset, AssetId(1));
+    assert_eq!(hold.reserved_amount, u128::from(engine::SCALE));
     assert!(matches!(
         exchange(
             &mut server,
@@ -1438,6 +1441,317 @@ fn private_events_are_durable_replayable_and_support_balance_bootstrap() {
     )
     .unwrap();
     assert_eq!(after_snapshot.len(), 3);
+}
+
+#[tokio::test]
+async fn venue_cleared_execution_and_outcomes_survive_replay_and_restart() {
+    use lightfin_protocol::{ClearingMode, Disposition, RejectionCode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = engine_config(dir.path());
+    config.command_window = 2;
+    config.venue.gateways.push(GatewayConfig {
+        venue_id: VenueId(9),
+        source_ips: vec!["127.0.0.1".parse().unwrap()],
+        permissions: vec![GatewayPermission::MarketAdministration],
+    });
+    let private = UdpSocket::bind("127.0.0.1:0").unwrap();
+    private
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let publisher = PrivateDataPublisher::new(
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        private.local_addr().unwrap(),
+        77,
+    )
+    .unwrap();
+    let open = || {
+        UdpServer::bind(
+            "127.0.0.1:0",
+            Engine::open(config.clone()).unwrap(),
+            UdpServerConfig::default(),
+        )
+        .unwrap()
+    };
+    let mut server = open().with_private_data(publisher);
+    let venue = venue();
+    let mut symbol = [0; 24];
+    symbol[..8].copy_from_slice(b"BTC-PERP");
+    let market = MarketDefinition {
+        market_id: 2,
+        clearing: ClearingMode::VenueCleared,
+        symbol,
+        base_asset_id: 0,
+        base_asset: [0; 16],
+        quote_asset_id: 0,
+        quote_asset: [0; 16],
+        tick_size: 5,
+        lot_size: 1,
+        min_order_size: 1,
+        max_order_quantity: 100,
+        min_price: 5,
+        max_price: 100,
+        max_orders: 64,
+        max_price_levels: 16,
+    };
+    let listing = Frame {
+        venue_id: 9,
+        sequence: 1,
+        message: Request::ListMarket(market),
+    };
+    assert!(matches!(
+        exchange(&mut server, &venue, listing).message,
+        Response::Committed {
+            outcome: Outcome::MarketChanged { .. },
+            ..
+        }
+    ));
+
+    let place = |venue_id, sequence, account_id, side, quantity| Frame {
+        venue_id,
+        sequence,
+        message: Request::Place(PlaceOrder {
+            order_sequence: sequence + 10,
+            account_id,
+            market_id: 2,
+            side,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::GoodTilCancelled,
+            post_only: false,
+            self_trade_prevention: true,
+            price: 25,
+            quantity,
+        }),
+    };
+    let first_maker = place(7, 1, 44, Side::Sell, 2);
+    let second_maker = place(7, 2, 44, Side::Sell, 5);
+    let sweep = place(8, 1, 55, Side::Buy, 4);
+    for maker in [first_maker, second_maker] {
+        assert!(matches!(
+            exchange(&mut server, &venue, maker).message,
+            Response::Committed {
+                outcome: Outcome::Placed {
+                    disposition: Disposition::Resting,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+    let reply = exchange(&mut server, &venue, sweep);
+    let Response::Committed {
+        wal_sequence: sweep_wal,
+        outcome:
+            Outcome::Placed {
+                filled_quantity: 4,
+                resting_quantity: 0,
+                disposition: Disposition::Filled,
+                ..
+            },
+    } = reply.message
+    else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(exchange(&mut server, &venue, sweep), reply);
+
+    let cancel = |sequence, account_id| Frame {
+        venue_id: 7,
+        sequence,
+        message: Request::Cancel(lightfin_protocol::CancelOrder {
+            order_sequence: 12,
+            account_id,
+        }),
+    };
+    let wrong_owner = cancel(3, 55);
+    assert!(matches!(
+        exchange(&mut server, &venue, wrong_owner).message,
+        Response::Committed {
+            outcome: Outcome::Rejected {
+                reason: RejectionCode::NotOrderOwner,
+                ..
+            },
+            ..
+        }
+    ));
+    assert_eq!(
+        exchange(&mut server, &venue, first_maker).message,
+        Response::ProtocolError(ProtocolErrorCode::OutcomeExpired)
+    );
+    let snapshot = server.engine().account_snapshot(AccountId(44)).unwrap();
+    assert!(snapshot.balances.is_empty());
+    assert_eq!(snapshot.open_orders.len(), 1);
+    let open_order = snapshot.open_orders[0];
+    assert_eq!(open_order.order.order_id.sequence, 12);
+    assert_eq!(open_order.order.quantity, 3);
+    assert_eq!(open_order.hold, None);
+    assert!(
+        server
+            .engine()
+            .reconciliation()
+            .unwrap()
+            .open_holds
+            .is_empty()
+    );
+
+    let mut bytes = [0; MAX_PACKED_DATAGRAM_LEN];
+    let mut live = Vec::new();
+    while live.len() < 6 {
+        let len = private.recv(&mut bytes).unwrap();
+        live.extend(frames(&bytes[..len]).map(|frame| {
+            let event = decode_private_event(frame.unwrap()).unwrap();
+            (
+                event.wal_sequence,
+                event.event_index,
+                event.event_count,
+                event.event,
+            )
+        }));
+    }
+    assert!(matches!(
+        live[0].3,
+        AccountEvent::VenueOrderPlaced {
+            venue_id: 7,
+            command_sequence: 1,
+            order_sequence: 11,
+            resting_quantity: 2,
+            ..
+        }
+    ));
+    let log = server.engine().committed_log();
+    let mut public = Vec::new();
+    replay_public_events(
+        &log,
+        Some(RecoveryCursor::after_record(sweep_wal - 1)),
+        |event| public.push(event),
+    )
+    .unwrap();
+    assert_eq!(public.len(), 2);
+    for (i, trade) in public.iter().enumerate() {
+        let (sequence, index, count, execution) = live[i + 2];
+        assert_eq!((sequence, index, count), (sweep_wal, trade.event_index, 3));
+        let AccountEvent::VenueExecution {
+            fill_index,
+            maker_order_sequence,
+            quantity,
+            maker_remaining_quantity,
+            executed_at_millis,
+            maker_account_id: 44,
+            taker_account_id: 55,
+            maker_venue_id: 7,
+            taker_venue_id: 8,
+            taker_order_sequence: 11,
+            market_id: 2,
+            aggressor_side: Side::Buy,
+            price: 25,
+        } = execution
+        else {
+            panic!("{execution:?}")
+        };
+        assert_eq!(fill_index, index);
+        assert_eq!(
+            (maker_order_sequence, quantity, maker_remaining_quantity),
+            (11 + i as u64, 2, 3 * i as u64)
+        );
+        assert!(matches!(trade.event, MarketEvent::Trade {
+            maker_order_sequence: maker, quantity: filled, maker_remaining_quantity: remaining, executed_at_millis: timestamp, ..
+        } if (maker, filled, remaining, timestamp) == (maker_order_sequence, quantity, maker_remaining_quantity, executed_at_millis)));
+    }
+    assert!(matches!(
+        live[4],
+        (
+            _,
+            2,
+            3,
+            AccountEvent::VenueOrderPlaced {
+                venue_id: 8,
+                command_sequence: 1,
+                filled_quantity: 4,
+                resting_quantity: 0,
+                ..
+            }
+        )
+    ));
+    assert!(matches!(
+        live[5],
+        (
+            _,
+            0,
+            1,
+            AccountEvent::CommandRejected {
+                venue_id: 7,
+                command_sequence: 3,
+                reason: RejectionCode::NotOrderOwner,
+                ..
+            }
+        )
+    ));
+
+    drop(server);
+    let mut server = open();
+    let mut replayed = Vec::new();
+    replay_private_events(&server.engine().committed_log(), None, |event| {
+        replayed.push((
+            event.wal_sequence,
+            event.event_index,
+            event.event_count,
+            event.event,
+        ));
+    })
+    .unwrap();
+    assert_eq!(replayed, live);
+    assert_eq!(
+        server.engine().account_snapshot(AccountId(44)).unwrap(),
+        snapshot
+    );
+    assert_eq!(server.checkpoint().await.unwrap(), snapshot.wal_sequence);
+    drop(server);
+
+    let mut server = open();
+    assert_eq!(
+        server.engine().account_snapshot(AccountId(44)).unwrap(),
+        snapshot
+    );
+    assert_eq!(exchange(&mut server, &venue, sweep), reply);
+    let cancel = cancel(4, 44);
+    let response = exchange(&mut server, &venue, cancel);
+    assert_eq!(exchange(&mut server, &venue, cancel), response);
+    assert_eq!(
+        response.message,
+        Response::Committed {
+            wal_sequence: snapshot.wal_sequence + 1,
+            outcome: Outcome::VenueCancelled {
+                order_sequence: 12,
+                cancelled_quantity: 3
+            },
+        }
+    );
+    let mut replayed = Vec::new();
+    replay_private_events(
+        &server.engine().committed_log(),
+        Some(RecoveryCursor::after_record(snapshot.wal_sequence)),
+        |event| replayed.push(event.event),
+    )
+    .unwrap();
+    assert_eq!(
+        replayed,
+        [AccountEvent::VenueOrderCancelled {
+            venue_id: 7,
+            command_sequence: 4,
+            order_venue_id: 7,
+            order_sequence: 12,
+            account_id: 44,
+            market_id: 2,
+            cancelled_quantity: 3,
+        }]
+    );
+    assert!(
+        server
+            .engine()
+            .account_snapshot(AccountId(44))
+            .unwrap()
+            .open_orders
+            .is_empty()
+    );
 }
 
 #[test]

@@ -26,8 +26,8 @@ const (
 	DepositSbeBlockLength     uint16 = uint16(40)
 	DepositSbeTemplateID      uint16 = uint16(3)
 	DepositSbeSchemaID        uint16 = uint16(77)
-	DepositSbeSchemaVersion   uint16 = uint16(1)
-	DepositSbeSemanticVersion string = "1.0"
+	DepositSbeSchemaVersion   uint16 = uint16(2)
+	DepositSbeSemanticVersion string = "2.0"
 )
 
 func (m *Deposit) SbeBlockLength() uint16 {
@@ -47,11 +47,11 @@ func (m *Deposit) SbeSchemaId() uint16 {
 }
 
 func (m *Deposit) SbeSchemaVersion() uint16 {
-	return uint16(1)
+	return uint16(2)
 }
 
 func (m *Deposit) SbeSemanticVersion() string {
-	return "1.0"
+	return "2.0"
 }
 
 func (m *Deposit) SbeSemanticType() string {

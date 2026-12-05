@@ -18,7 +18,7 @@ type Amount struct {
 const (
 	AmountEncodedLength    uint64 = 16
 	AmountSbeSchemaID      uint16 = uint16(77)
-	AmountSbeSchemaVersion uint16 = uint16(1)
+	AmountSbeSchemaVersion uint16 = uint16(2)
 )
 
 func (m *Amount) Wrap(
@@ -60,7 +60,7 @@ func (m *Amount) SbeSchemaId() uint16 {
 }
 
 func (m *Amount) SbeSchemaVersion() uint16 {
-	return uint16(1)
+	return uint16(2)
 }
 
 func (m *Amount) LoMetaAttribute(metaAttribute string) string {
