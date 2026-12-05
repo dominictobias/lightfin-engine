@@ -44,22 +44,6 @@ collector cache. Authorized operators can manage market lifecycle.
   resumes, use the Go SDK as the reference for protocol support, integration
   examples and tests.
 
-## Venue-managed derivatives
-
-Lightfin owns order sequencing, matching, market controls and replayable
-executions. The venue owns pre-trade risk, positions, collateral, marks,
-funding, liquidation, exercise and settlement.
-
-The [venue-cleared matching contract](lightfin_engine/docs/venue-cleared-matching.md)
-describes the implemented matching and venue exposure lifecycle. Three-node
-failover tests verify committed fill identities for both clearing modes.
-
-- **Write integration guides once the contract is ready.** Cover linear and
-  inverse perps, European cash-settled options and American physically
-  settled options. For each, map the instrument fields, commands to send,
-  committed events to consume, and market lifecycle actions. Describe how
-  the venue reconciles state and recovers from gaps and restarts.
-
 ## Performance / throughput
 
 The engine is a **single writer** by design: one thread owns every book and the

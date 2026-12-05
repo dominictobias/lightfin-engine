@@ -166,8 +166,10 @@ bounded range of complete WAL records and the commit watermark captured for
 that call. In a Raft cluster the watermark is the quorum commit index. Page
 from `RecoveryCursor::after_record(batch.through)`, even if the batch had no
 events. This advances past commands and Raft entries that produce no effects
-on the selected feed. If replay returns `CursorUnavailable`, take a new
-snapshot and resume from its completed record.
+on the selected feed. If replay returns `CursorUnavailable`, bootstrap the
+public book from a fresh snapshot and resume from its completed record. For a
+private execution projection, bridge the gap with retained committed events
+or a reconciled venue checkpoint before resuming. [Derivatives reconciliation](derivatives-integration.md#recover-and-reconcile-after-a-gap-or-restart)
 
 Open the live socket before requesting the snapshot. Use the WAL sequence of
 the first received live event as the handoff point. Replay through at least

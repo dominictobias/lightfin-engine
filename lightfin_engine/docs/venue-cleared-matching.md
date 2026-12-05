@@ -80,5 +80,5 @@ the original coordinates and returns the original receipt when the
 gateway retries the sweep.
 
 The [gateway protocol](protocol.md) documents acknowledgements, replay,
-and market lifecycle. Product-specific integration guides and atomic
-amendment are tracked in the [roadmap](../../TODO.md).
+and market lifecycle. The [derivatives integration guides](derivatives-integration.md)
+cover instrument mapping and clearing workflows for perpetual futures and options.
