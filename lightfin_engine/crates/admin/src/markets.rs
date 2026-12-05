@@ -51,16 +51,6 @@ struct CatalogMarket {
 struct Definition {
     market_id: u16,
     symbol: String,
-    #[serde(default)]
-    clearing: ClearingMode,
-    #[serde(default)]
-    base_asset_id: u32,
-    #[serde(default)]
-    base_asset: String,
-    #[serde(default)]
-    quote_asset_id: u32,
-    #[serde(default)]
-    quote_asset: String,
     tick_size: Counter,
     lot_size: Counter,
     min_order_size: Counter,
@@ -84,15 +74,7 @@ impl Definition {
         }
         Ok(wire::MarketDefinition {
             market_id: self.market_id,
-            clearing: match self.clearing {
-                ClearingMode::Spot => wire::ClearingMode::Spot,
-                ClearingMode::VenueCleared => wire::ClearingMode::VenueCleared,
-            },
             symbol: name(&self.symbol, "symbol")?,
-            base_asset_id: self.base_asset_id,
-            base_asset: name(&self.base_asset, "base asset")?,
-            quote_asset_id: self.quote_asset_id,
-            quote_asset: name(&self.quote_asset, "quote asset")?,
             tick_size: self.tick_size.0,
             lot_size: self.lot_size.0,
             min_order_size: self.min_order_size.0,
@@ -103,14 +85,6 @@ impl Definition {
             max_price_levels: self.max_price_levels,
         })
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ClearingMode {
-    #[default]
-    Spot,
-    VenueCleared,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]

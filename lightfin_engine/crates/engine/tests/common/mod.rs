@@ -7,12 +7,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use engine::{
-    AccountId, Amount, AssetId, Command, CommandId, Engine, EngineConfig, Funding, MarketId,
-    OrderId, OrderType, PlaceOrder, SCALE, Side, TimeInForce, VenueConfig, VenueId, WalTuning,
+    AccountId, Command, CommandId, Engine, EngineConfig, MarketId, OrderId, OrderType, PlaceOrder,
+    SCALE, Side, TimeInForce, VenueConfig, VenueId, WalTuning,
 };
 
-pub const BTC: AssetId = AssetId(1);
-pub const USD: AssetId = AssetId(2);
 pub const MARKET: MarketId = MarketId(1);
 pub const SELLER: AccountId = AccountId(10);
 pub const BUYER: AccountId = AccountId(20);
@@ -23,10 +21,6 @@ venue_id = "test-venue"
 [[market]]
 id = 1
 symbol = "BTC-USD"
-base_asset_id = 1
-base_asset = "BTC"
-quote_asset_id = 2
-quote_asset = "USD"
 tick_size = "0.01"
 lot_size = "0.0001"
 min_order_size = "0.0001"
@@ -64,46 +58,12 @@ pub fn qty(units: u64) -> u64 {
     units * SCALE
 }
 
-/// Scaled ledger amount: like [`qty`]/[`price`] but widened to the u128
-/// `Amount`, for comparing against balances and holds.
-pub fn amt(units: u64) -> Amount {
-    Amount::from(units * SCALE)
-}
-
 pub fn cmd(venue: u32, sequence: u64) -> CommandId {
     CommandId::new(VenueId(venue), sequence)
 }
 
 pub fn order(venue: u32, sequence: u64) -> OrderId {
     OrderId::new(VenueId(venue), sequence)
-}
-
-pub fn deposit(
-    cmd_id: CommandId,
-    account: AccountId,
-    asset: AssetId,
-    amount: impl Into<Amount>,
-) -> Command {
-    Command::Deposit(Funding {
-        cmd_id,
-        account,
-        asset,
-        amount: amount.into(),
-    })
-}
-
-pub fn withdraw(
-    cmd_id: CommandId,
-    account: AccountId,
-    asset: AssetId,
-    amount: impl Into<Amount>,
-) -> Command {
-    Command::Withdraw(Funding {
-        cmd_id,
-        account,
-        asset,
-        amount: amount.into(),
-    })
 }
 
 /// A GTC limit order.

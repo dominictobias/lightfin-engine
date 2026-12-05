@@ -16,13 +16,10 @@ use std::time::{Duration, Instant};
 
 use consensus::{DriverConfig, DriverService, Peer, WalStorage};
 use engine::{
-    AccountId, Amount, AssetId, Command, CommandId, Engine, EngineConfig, Funding, MarketId,
-    OrderId, OrderType, PlaceOrder, Proposal, ReplicatedLog, SCALE, Side, TimeInForce, VenueConfig,
-    VenueId, WalTuning,
+    AccountId, Command, CommandId, Engine, EngineConfig, MarketId, OrderId, OrderType, PlaceOrder,
+    Proposal, ReplicatedLog, SCALE, Side, TimeInForce, VenueConfig, VenueId, WalTuning,
 };
 
-const BTC: AssetId = AssetId(1);
-const USD: AssetId = AssetId(2);
 const MARKET: MarketId = MarketId(1);
 const SELLER: AccountId = AccountId(10);
 const BUYER: AccountId = AccountId(20);
@@ -37,10 +34,6 @@ venue_id = "service-venue"
 [[market]]
 id = 1
 symbol = "BTC-USD"
-base_asset_id = 1
-base_asset = "BTC"
-quote_asset_id = 2
-quote_asset = "USD"
 tick_size = "0.01"
 lot_size = "0.0001"
 min_order_size = "0.0001"
@@ -84,21 +77,8 @@ fn qty_millis(thousandths: u64) -> u64 {
     thousandths * SCALE / 1000
 }
 
-fn amt(units: u64) -> Amount {
-    Amount::from(units * SCALE)
-}
-
 fn cmd(venue: u32, sequence: u64) -> CommandId {
     CommandId::new(VenueId(venue), sequence)
-}
-
-fn deposit(cmd_id: CommandId, account: AccountId, asset: AssetId, amount: u64) -> Command {
-    Command::Deposit(Funding {
-        cmd_id,
-        account,
-        asset,
-        amount: amt(amount),
-    })
 }
 
 fn limit(
@@ -316,16 +296,7 @@ fn commit_on_leader(nodes: &mut [ServiceNode], command: Command) -> u64 {
 }
 
 fn assert_converged(a: &Engine, b: &Engine) {
-    assert_eq!(a.applied_through(), b.applied_through());
-    for account in [SELLER, BUYER] {
-        for asset in [BTC, USD] {
-            assert_eq!(
-                a.balance(account, asset),
-                b.balance(account, asset),
-                "balance diverged for account {account:?} asset {asset:?}"
-            );
-        }
-    }
+    assert_eq!(a.reconciliation().unwrap(), b.reconciliation().unwrap());
     assert_eq!(a.best_bid(MARKET), b.best_bid(MARKET));
     assert_eq!(a.best_ask(MARKET), b.best_ask(MARKET));
 }
@@ -335,8 +306,6 @@ fn services_commit_and_followers_converge() {
     let root = tempfile::tempdir().unwrap();
     let mut nodes = boot(root.path());
 
-    commit_on_leader(&mut nodes, deposit(cmd(1, 1), SELLER, BTC, 10));
-    commit_on_leader(&mut nodes, deposit(cmd(1, 2), BUYER, USD, 10_000));
     commit_on_leader(
         &mut nodes,
         limit(
@@ -353,10 +322,8 @@ fn services_commit_and_followers_converge() {
         limit(cmd(3, 1), 1, BUYER, Side::Buy, price(100), qty_millis(3000)),
     );
 
-    // The buyer paid 300 USD for 3 BTC; the seller's remaining 1 BTC rests.
+    // The seller's remaining 1 BTC rests.
     let leader = nodes[0].engine();
-    assert_eq!(leader.balance(BUYER, BTC).available, amt(3));
-    assert_eq!(leader.balance(SELLER, USD).available, amt(300));
     assert_eq!(
         leader.best_ask(MARKET),
         Some((price(100), u128::from(qty_millis(1000))))
@@ -374,7 +341,6 @@ fn services_commit_and_followers_converge() {
 fn services_sustain_decoupled_throughput() {
     let root = tempfile::tempdir().unwrap();
     let mut nodes = boot(root.path());
-    commit_on_leader(&mut nodes, deposit(cmd(1, 1), SELLER, BTC, 10_000_000));
 
     const COMMANDS: u64 = 10_000;
     // Bound how far submission may race ahead of the committed watermark so the
@@ -385,11 +351,10 @@ fn services_sustain_decoupled_throughput() {
     let started = Instant::now();
     let mut last_sequence = nodes[0].engine().applied_through();
     for i in 0..COMMANDS {
-        last_sequence = nodes[0]
-            .engine_mut()
-            .submit(deposit(cmd(1, 100 + i), SELLER, BTC, 1), TS)
-            .unwrap()
-            .sequence;
+        let side = if i % 2 == 0 { Side::Sell } else { Side::Buy };
+        let account = if side == Side::Sell { SELLER } else { BUYER };
+        let command = limit(cmd(1, i + 1), i + 1, account, side, price(100), SCALE);
+        last_sequence = nodes[0].engine_mut().submit(command, TS).unwrap().sequence;
         if i % 256 == 0 {
             let deadline = Instant::now() + DRIVE_TIMEOUT;
             while last_sequence.saturating_sub(nodes[0].committed.load(Ordering::Acquire))

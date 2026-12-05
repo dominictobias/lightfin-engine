@@ -67,24 +67,17 @@ func Decode(b []byte) (Message, error) {
 		return view(new(sbe.Place), &h, b)
 	case sbe.CancelSbeTemplateID:
 		return view(new(sbe.Cancel), &h, b)
-	case sbe.DepositSbeTemplateID:
-		return view(new(sbe.Deposit), &h, b)
-	case sbe.WithdrawSbeTemplateID:
-		return view(new(sbe.Withdraw), &h, b)
+
 	case sbe.HealthRequestSbeTemplateID:
 		return view(new(sbe.HealthRequest), &h, b)
-	case sbe.BalanceRequestSbeTemplateID:
-		return view(new(sbe.BalanceRequest), &h, b)
+
 	case sbe.ListMarketSbeTemplateID:
 		return view(new(sbe.ListMarket), &h, b)
 	case sbe.SetMarketStatusSbeTemplateID:
 		return view(new(sbe.SetMarketStatus), &h, b)
 	case sbe.CommittedPlacedSbeTemplateID:
 		return view(new(sbe.CommittedPlaced), &h, b)
-	case sbe.CommittedCancelledSbeTemplateID:
-		return view(new(sbe.CommittedCancelled), &h, b)
-	case sbe.CommittedFundedSbeTemplateID:
-		return view(new(sbe.CommittedFunded), &h, b)
+
 	case sbe.CommittedMarketChangedSbeTemplateID:
 		return view(new(sbe.CommittedMarketChanged), &h, b)
 	case sbe.CommittedRejectedSbeTemplateID:
@@ -95,8 +88,7 @@ func Decode(b []byte) (Message, error) {
 		return view(new(sbe.NotLeader), &h, b)
 	case sbe.HealthResponseSbeTemplateID:
 		return view(new(sbe.HealthResponse), &h, b)
-	case sbe.BalanceResponseSbeTemplateID:
-		return view(new(sbe.BalanceResponse), &h, b)
+
 	case sbe.ProtocolErrorSbeTemplateID:
 		return view(new(sbe.ProtocolError), &h, b)
 	case sbe.TradeSbeTemplateID:
@@ -109,14 +101,7 @@ func Decode(b []byte) (Message, error) {
 		return view(new(sbe.MarketListed), &h, b)
 	case sbe.MarketStatusChangedSbeTemplateID:
 		return view(new(sbe.MarketStatusChanged), &h, b)
-	case sbe.ReservedSbeTemplateID:
-		return view(new(sbe.Reserved), &h, b)
-	case sbe.ReleasedSbeTemplateID:
-		return view(new(sbe.Released), &h, b)
-	case sbe.FillSbeTemplateID:
-		return view(new(sbe.Fill), &h, b)
-	case sbe.FundingEventSbeTemplateID:
-		return view(new(sbe.FundingEvent), &h, b)
+
 	case sbe.CommandRejectedSbeTemplateID:
 		return view(new(sbe.CommandRejected), &h, b)
 	case sbe.VenueOrderCancelledSbeTemplateID:
@@ -162,7 +147,6 @@ func NewBatch(venue uint32, firstSequence uint64) *Batch {
 }
 func (b *Batch) Bytes() []byte { return b.data }
 
-type Amount struct{ Lo, Hi uint64 }
 type Order struct {
 	OrderSequence, AccountID      uint64
 	MarketID                      uint16
@@ -175,10 +159,10 @@ type Order struct {
 
 // MarketDefinition describes a live listing. Prices and quantities are scaled by 1e8.
 type MarketDefinition struct {
-	MarketID                                          uint16
-	Clearing                                          sbe.ClearingMode
-	Symbol, BaseAsset, QuoteAsset                     string
-	BaseAssetID, QuoteAssetID                         uint32
+	MarketID uint16
+
+	Symbol string
+
 	TickSize, LotSize, MinOrderSize, MaxOrderQuantity uint64
 	MinPrice, MaxPrice                                uint64
 	MaxOrders, MaxPriceLevels                         uint32
@@ -187,23 +171,14 @@ type MarketDefinition struct {
 // ListMarket appends a listing command. An invalid wire name leaves the batch unchanged.
 func (b *Batch) ListMarket(m MarketDefinition) error {
 	var shape sbe.MarketDefinition
-	if m.Clearing == 0 {
-		m.Clearing = sbe.ClearingMode_Spot
-	}
-	if !validEnum(uint8(m.Clearing), sbe.LookupClearingMode) {
-		return fmt.Errorf("%w: invalid clearing mode", errFrame)
-	}
-	if !validName(m.Symbol, shape.SymbolLength()) ||
-		!validName(m.BaseAsset, shape.BaseSymbolLength()) ||
-		!validName(m.QuoteAsset, shape.QuoteSymbolLength()) {
-		return fmt.Errorf("%w: invalid market or asset name", errFrame)
+	if !validName(m.Symbol, shape.SymbolLength()) {
+		return fmt.Errorf("%w: invalid market symbol", errFrame)
 	}
 	d := appendRequest(b, new(sbe.ListMarket)).Definition()
-	d.SetMarketId(m.MarketID).PutSymbol([]byte(m.Symbol)).SetBaseAssetId(m.BaseAssetID).
-		PutBaseSymbol([]byte(m.BaseAsset)).SetQuoteAssetId(m.QuoteAssetID).PutQuoteSymbol([]byte(m.QuoteAsset)).
+	d.SetMarketId(m.MarketID).PutSymbol([]byte(m.Symbol)).
 		SetTickSize(m.TickSize).SetLotSize(m.LotSize).SetMinOrderSize(m.MinOrderSize).
 		SetMaxOrderQuantity(m.MaxOrderQuantity).SetMinPrice(m.MinPrice).SetMaxPrice(m.MaxPrice).
-		SetMaxOrders(m.MaxOrders).SetMaxPriceLevels(m.MaxPriceLevels).SetClearing(m.Clearing)
+		SetMaxOrders(m.MaxOrders).SetMaxPriceLevels(m.MaxPriceLevels)
 	return nil
 }
 
@@ -221,15 +196,8 @@ func validName(name string, width int) bool {
 }
 
 func validMarketDefinition(d *sbe.MarketDefinition) bool {
-	if !validEnum(d.ClearingRaw(), sbe.LookupClearingMode) {
-		return false
-	}
-	for _, field := range [][]byte{d.Symbol(), d.BaseSymbol(), d.QuoteSymbol()} {
-		if !validName(string(bytes.TrimRight(field, "\x00")), len(field)) {
-			return false
-		}
-	}
-	return true
+	symbol := d.Symbol()
+	return validName(string(bytes.TrimRight(symbol, "\x00")), len(symbol))
 }
 
 func flag(v bool) sbe.Boolean {
@@ -246,12 +214,6 @@ func (b *Batch) Place(o Order) {
 }
 func (b *Batch) Cancel(order, account uint64) {
 	appendRequest(b, new(sbe.Cancel)).SetOrderSequence(order).SetAccountId(account)
-}
-func (b *Batch) Deposit(account uint64, asset uint32, amount Amount) {
-	appendRequest(b, new(sbe.Deposit)).SetAccountId(account).SetAssetId(asset).Amount().SetLo(amount.Lo).SetHi(amount.Hi)
-}
-func (b *Batch) Withdraw(account uint64, asset uint32, amount Amount) {
-	appendRequest(b, new(sbe.Withdraw)).SetAccountId(account).SetAssetId(asset).Amount().SetLo(amount.Lo).SetHi(amount.Hi)
 }
 
 // DecodeBatch returns generated views of complete length-prefixed SBE frames.
@@ -327,14 +289,7 @@ func validFields(m Message) bool {
 		return validEnum(v.AggressorSideRaw(), sbe.LookupSide)
 	case *sbe.OrderRested:
 		return validEnum(v.SideRaw(), sbe.LookupSide)
-	case *sbe.Reserved:
-		return v.EventIndex() < v.EventCount()
-	case *sbe.Released:
-		return v.EventIndex() < v.EventCount()
-	case *sbe.Fill:
-		return validEnum(v.SideRaw(), sbe.LookupSide) &&
-			validEnum(v.LiquidityRaw(), sbe.LookupLiquidityRole) &&
-			v.EventIndex() < v.EventCount()
+
 	case *sbe.VenueExecution:
 		return validEnum(v.AggressorSideRaw(), sbe.LookupSide) &&
 			v.EventIndex() < v.EventCount()
@@ -347,9 +302,7 @@ func validFields(m Message) bool {
 	case *sbe.CommandRejected:
 		return validEnum(v.ReasonRaw(), sbe.LookupRejectionCode) &&
 			v.EventIndex() < v.EventCount()
-	case *sbe.FundingEvent:
-		return validEnum(v.DirectionRaw(), sbe.LookupFundingDirection) &&
-			v.EventIndex() < v.EventCount()
+
 	default:
 		return true
 	}
@@ -384,10 +337,7 @@ func (b *Batch) AppendCommands(template []byte) error {
 			v.SetVenueId(b.venue).SetSequence(seq)
 		case *sbe.Cancel:
 			v.SetVenueId(b.venue).SetSequence(seq)
-		case *sbe.Deposit:
-			v.SetVenueId(b.venue).SetSequence(seq)
-		case *sbe.Withdraw:
-			v.SetVenueId(b.venue).SetSequence(seq)
+
 		case *sbe.ListMarket:
 			v.SetVenueId(b.venue).SetSequence(seq)
 		case *sbe.SetMarketStatus:

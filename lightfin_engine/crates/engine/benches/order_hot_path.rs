@@ -4,7 +4,7 @@
 //! Determinism requires one writer, and group commit already keeps `fsync`
 //! off the critical path, so sustainable TPS is bounded by how long one
 //! command occupies this thread: validate, plan against the book, encode a
-//! record, enqueue it, and apply the transition to books and balances.
+//! record, enqueue it, and apply the transition to books.
 //!
 //! `submit` deliberately does not await durability here - that is the
 //! caller's job before acking a venue, and it happens off this thread. What
@@ -18,12 +18,10 @@ use std::time::{Duration, Instant};
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use engine::{
-    AccountId, AssetId, Command, CommandId, Engine, EngineConfig, Funding, MarketId, OrderId,
-    OrderType, PlaceOrder, SCALE, Side, TimeInForce, VenueConfig, VenueId, WalTuning,
+    AccountId, Command, CommandId, Engine, EngineConfig, MarketId, OrderId, OrderType, PlaceOrder,
+    SCALE, Side, TimeInForce, VenueConfig, VenueId, WalTuning,
 };
 
-const BTC: AssetId = AssetId(1);
-const USD: AssetId = AssetId(2);
 const MARKET: MarketId = MarketId(1);
 const PROBE_MARKET: MarketId = MarketId(2);
 const MAKER: AccountId = AccountId(1);
@@ -36,10 +34,6 @@ venue_id = "bench"
 [[market]]
 id = 1
 symbol = "BTC-USD"
-base_asset_id = 1
-base_asset = "BTC"
-quote_asset_id = 2
-quote_asset = "USD"
 tick_size = "0.01"
 lot_size = "0.0001"
 min_order_size = "0.0001"
@@ -51,10 +45,6 @@ const EXTRA_MARKET: &str = r#"
 [[market]]
 id = 2
 symbol = "ETH-USD"
-base_asset_id = 3
-base_asset = "ETH"
-quote_asset_id = 2
-quote_asset = "USD"
 tick_size = "0.01"
 lot_size = "0.0001"
 min_order_size = "0.0001"
@@ -73,28 +63,6 @@ fn engine(dir: &std::path::Path, venue: &str) -> Engine {
         sync: wal::SyncLevel::Data,
     };
     Engine::open(config).unwrap()
-}
-
-fn fund(engine: &mut Engine) {
-    for (sequence, (account, asset, amount)) in [
-        (MAKER, BTC, 1_000_000 * SCALE),
-        (TAKER, USD, 1_000_000_000 * SCALE),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        engine
-            .submit(
-                Command::Deposit(Funding {
-                    cmd_id: CommandId::new(VenueId(0), sequence as u64 + 1),
-                    account,
-                    asset,
-                    amount: amount.into(),
-                }),
-                0,
-            )
-            .unwrap();
-    }
 }
 
 /// Submits, treating a full WAL queue as backpressure rather than an error.
@@ -137,7 +105,6 @@ fn rest(criterion: &mut Criterion) {
     group.bench_function("place_resting_limit", |bencher| {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = engine(dir.path(), VENUE);
-        fund(&mut engine);
         let mut sequence = 0_u64;
         bencher.iter(|| {
             sequence += 1;
@@ -152,7 +119,7 @@ fn rest(criterion: &mut Criterion) {
     group.finish();
 }
 
-/// A taker that fully consumes one resting maker: plan, settle both sides,
+/// A taker that fully consumes one resting maker: plan, execute the match,
 /// and unlink the maker - the complete trade path.
 fn trade(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("ingest");
@@ -162,7 +129,6 @@ fn trade(criterion: &mut Criterion) {
     group.bench_function("rest_then_fully_fill", |bencher| {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = engine(dir.path(), VENUE);
-        fund(&mut engine);
         let mut sequence = 0_u64;
         bencher.iter(|| {
             sequence += 1;
@@ -195,7 +161,6 @@ fn sweep_then_probe(criterion: &mut Criterion) {
         group.bench_function(name, |bencher| {
             let dir = tempfile::tempdir().unwrap();
             let mut engine = engine(dir.path(), &format!("{VENUE}{EXTRA_MARKET}"));
-            fund(&mut engine);
             for sequence in 1..=DEPTH {
                 submit(
                     &mut engine,

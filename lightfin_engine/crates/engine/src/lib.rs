@@ -1,20 +1,15 @@
-//! A single-instance trading engine: every market's book and every account's
-//! balance, behind one write-ahead log and one writer.
+//! A venue-cleared matching engine with one writer and a write-ahead log.
 //!
 //! # The durability boundary
 //!
 //! One command produces exactly one durable record, and that record describes
-//! the entire transition - the hold taken, every fill with each maker's exact
-//! remainder, the collateral returned, and where the taker ended up. The
+//! the entire transition, including every fill, each maker's exact remainder,
+//! and where the taker ended up. The
 //! engine plans against in-memory state, journals the plan, and only then
 //! applies it via [`state::EngineState::apply`], which is the same function
 //! recovery uses. So there are exactly two possible states after a crash: the
 //! record reached the log and the whole transition is present, or it did not
 //! and none of it is.
-//!
-//! Reservation, matching, settlement, collateral release, and any resting
-//! remainder share this one durable boundary. There is no partially settled
-//! state and no compensating mutation path.
 //!
 //! # Record lifecycle
 //!
@@ -46,9 +41,9 @@
 //! day orders can have its venues cancel at the close, and a venue that
 //! wants stops can trigger them from a gateway watching the trade feed.
 
-mod accounting;
 mod config;
 pub mod error;
+mod ids;
 pub mod matching;
 pub mod record;
 pub mod state;
@@ -64,27 +59,22 @@ use matching::{Fill, IncomingOrder, MatchError, OrderKind, OrderSide};
 pub use wal::SyncLevel;
 use wal::{DurabilityFuture, DurableWatermark, Wal, WalConfig};
 
-pub use accounting::{
-    AccountId, Amount, AssetId, AssetSummary, AssetTotals, Balance, CommandId, CoreError,
-    FundingTotals, Ledger, LevelQuantity, MarketId, OrderId, Price, Quantity, Reservation,
-    ReservationId, SCALE, VenueId,
-};
 pub use config::{
-    ClearingMode, ConfigError, GatewayConfig, GatewayPermission, Market, VenueConfig, parse_scaled,
+    ConfigError, GatewayConfig, GatewayPermission, Market, VenueConfig, parse_scaled,
 };
 pub use error::{EngineError, ReadError, Rejection};
-pub use matching::OrderSide as Side;
-pub use record::{Disposition, MarketChange, MarketStatus, OrderType, Record, TimeInForce};
-pub use state::{EngineState, Lookup, OpenOrder, Outcome};
-
-use record::{
-    CancelledRecord, FundingRecord, PlacedRecord, RecordedFill, SpotCancellation, SpotPlacement,
+pub use ids::{
+    AccountId, CommandId, LevelQuantity, MarketId, OrderId, Price, Quantity, SCALE, VenueId,
 };
-use state::{Books, MarketMeta, quote_amount, reservation_amount, reservation_asset};
+pub use matching::OrderSide as Side;
+use record::{CancelledRecord, PlacedRecord, RecordedFill};
+pub use record::{Disposition, MarketChange, MarketStatus, OrderType, Record, TimeInForce};
+use state::Books;
+pub use state::{EngineState, Lookup, OpenOrder, Outcome};
 
 /// Schema identity mixed into the venue fingerprint. Bump it whenever the
 /// meaning of durable state changes in a way old logs must not be read under.
-const STATE_SCHEMA: &str = "lightfin.single-instance.state.v5";
+const STATE_SCHEMA: &str = "lightfin.single-instance.state.v6";
 
 /// Maximum crossing makers a placement may inspect, including a maker that
 /// halts matching through self-trade prevention.
@@ -98,8 +88,6 @@ pub const MAX_PLACED_RECORD_BYTES: usize = 8 * 1024;
 pub enum Command {
     Place(PlaceOrder),
     Cancel(CancelOrder),
-    Deposit(Funding),
-    Withdraw(Funding),
     Market {
         cmd_id: CommandId,
         change: MarketChange,
@@ -111,7 +99,6 @@ impl Command {
         match self {
             Command::Place(place) => place.cmd_id,
             Command::Cancel(cancel) => cancel.cmd_id,
-            Command::Deposit(funding) | Command::Withdraw(funding) => funding.cmd_id,
             Command::Market { cmd_id, .. } => *cmd_id,
         }
     }
@@ -138,14 +125,6 @@ pub struct CancelOrder {
     pub cmd_id: CommandId,
     pub order_id: OrderId,
     pub account: AccountId,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Funding {
-    pub cmd_id: CommandId,
-    pub account: AccountId,
-    pub asset: AssetId,
-    pub amount: Amount,
 }
 
 /// A journaled command, with the commitment its acknowledgement owes.
@@ -455,55 +434,25 @@ pub struct EngineHealth {
     pub wal_flushes: u64,
 }
 
-/// One balance at an exact committed WAL position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CommittedBalance {
-    pub wal_sequence: u64,
-    pub account: AccountId,
-    pub asset: AssetId,
-    pub balance: Balance,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AccountBalance {
-    pub asset: AssetId,
-    pub balance: Balance,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AccountOpenOrder {
-    pub order: OpenOrder,
-    pub hold: Option<OpenOrderHold>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OpenOrderHold {
-    pub reserved_asset: AssetId,
-    pub reserved_amount: Amount,
-}
-
-/// All non-zero balances for one account at an exact committed WAL position.
+/// Open orders for one trading account at an exact committed WAL position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSnapshot {
     pub wal_sequence: u64,
     pub account: AccountId,
-    pub balances: Vec<AccountBalance>,
-    pub open_orders: Vec<AccountOpenOrder>,
+    pub open_orders: Vec<OpenOrder>,
 }
 
-/// Sorted state for offline reconciliation at one committed WAL position.
-/// Absent balances and gateway watermarks have value zero.
+/// Sorted open orders and gateway sequence streams at a committed WAL position.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Reconciliation {
     pub wal_sequence: u64,
-    pub balances: Vec<(AccountId, AssetId, Balance)>,
-    pub open_holds: Vec<(ReservationId, Reservation)>,
+    pub open_orders: Vec<OpenOrder>,
     pub gateway_high_watermarks: Vec<(VenueId, u64)>,
 }
 
 /// One public resting order in a durable market snapshot.
 ///
-/// Account and reservation data are deliberately absent. Position in the
+/// Account identities are deliberately absent. Position in the
 /// containing side array carries the order's price/time priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarketSnapshotOrder {
@@ -735,81 +684,35 @@ impl Engine {
         &self.state
     }
 
-    pub fn balance(&self, account: AccountId, asset: AssetId) -> Balance {
-        self.state.ledger.balance(&account, &asset)
-    }
-
-    /// Reads one balance only when every applied transition is committed.
-    pub fn committed_balance(
-        &self,
-        account: AccountId,
-        asset: AssetId,
-    ) -> Result<CommittedBalance, ReadError> {
-        let wal_sequence = self.committed_read_sequence()?;
-        Ok(CommittedBalance {
-            wal_sequence,
-            account,
-            asset,
-            balance: self.state.ledger.balance(&account, &asset),
-        })
-    }
-
-    /// Builds a deterministic, asset-sorted account snapshot. This is a cold
-    /// bootstrap/reconciliation path and deliberately allocates.
+    /// Returns an account's committed open orders in priority order.
     pub fn account_snapshot(&self, account: AccountId) -> Result<AccountSnapshot, ReadError> {
         let wal_sequence = self.committed_read_sequence()?;
-        let mut balances: Vec<AccountBalance> = self
-            .state
-            .ledger
-            .account_balances(account)
-            .map(|(asset, balance)| AccountBalance { asset, balance })
-            .collect();
-        balances.sort_unstable_by_key(|entry| entry.asset);
-        let mut open_orders: Vec<AccountOpenOrder> = self
+        let mut open_orders: Vec<OpenOrder> = self
             .state
             .open_orders()
             .filter(|order| order.account == account)
-            .map(|order| {
-                let hold = order.reservation_id.map(|id| {
-                    let reservation = self
-                        .state
-                        .ledger
-                        .reservation(&id)
-                        .expect("every spot open order has a reservation");
-                    OpenOrderHold {
-                        reserved_asset: reservation.asset,
-                        reserved_amount: reservation.remaining,
-                    }
-                });
-                AccountOpenOrder {
-                    order: *order,
-                    hold,
-                }
-            })
+            .copied()
             .collect();
-        open_orders
-            .sort_unstable_by_key(|entry| (entry.order.priority_sequence, entry.order.order_id));
+        open_orders.sort_unstable_by_key(|order| (order.priority_sequence, order.order_id));
         Ok(AccountSnapshot {
             wal_sequence,
             account,
-            balances,
             open_orders,
         })
     }
 
-    /// Enumerates the complete committed ledger and gateway sequence streams.
+    /// Enumerates committed open orders and gateway sequence streams.
     pub fn reconciliation(&self) -> Result<Reconciliation, ReadError> {
         let wal_sequence = self.committed_read_sequence()?;
-        let mut balances: Vec<_> = self.state.ledger.nonzero_balances().collect();
-        balances.sort_unstable_by_key(|&(account, asset, _)| (account, asset));
-        let mut open_holds: Vec<_> = self.state.ledger.reservations().collect();
-        open_holds.sort_unstable_by_key(|&(id, _)| id);
+        let mut open_orders: Vec<OpenOrder> = self.state.open_orders().copied().collect();
+        open_orders.sort_unstable_by_key(|order| {
+            (order.market_id, order.priority_sequence, order.order_id)
+        });
         let mut gateway_high_watermarks: Vec<_> = self.state.commands().high_watermarks().collect();
         gateway_high_watermarks.sort_unstable_by_key(|&(venue, _)| venue);
         Ok(Reconciliation {
             wal_sequence,
-            balances,
-            open_holds,
+            open_orders,
             gateway_high_watermarks,
         })
     }
@@ -1009,8 +912,6 @@ impl Engine {
         let record = match command {
             Command::Place(place) => self.plan_place(place, now_millis),
             Command::Cancel(cancel) => self.plan_cancel(cancel),
-            Command::Deposit(funding) => self.plan_funding(funding, true),
-            Command::Withdraw(funding) => self.plan_funding(funding, false),
             Command::Market { cmd_id, change } => self
                 .books
                 .validate_change(&change)
@@ -1020,11 +921,23 @@ impl Engine {
             Ok(record) => record,
             Err(rejection) => Record::Rejected { cmd_id, rejection },
         };
-        self.append_and_apply(record)
+        let (sequence, progress, record) = self.append_and_apply(record)?;
+        let Lookup::Known { outcome, .. } = self.state.lookup(cmd_id) else {
+            unreachable!("an applied command records its own outcome");
+        };
+        Ok(Commit {
+            sequence,
+            outcome,
+            progress,
+            record: Some(record),
+        })
     }
 
     /// Journals a record, then applies it through the shared apply path.
-    fn append_and_apply(&mut self, record: Record) -> Result<Commit, EngineError> {
+    fn append_and_apply(
+        &mut self,
+        record: Record,
+    ) -> Result<(u64, CommitProgress, Record), EngineError> {
         let bytes = record::encode(&record)?;
         // Postcard uses variable-width fields, so a plan within the maker
         // limit can still exceed the payload budget.
@@ -1064,45 +977,7 @@ impl Engine {
             return Err(EngineError::Replay { sequence, reason });
         }
 
-        let outcome = record
-            .cmd_id()
-            .map(|cmd_id| match self.state.lookup(cmd_id) {
-                Lookup::Known { outcome, .. } => outcome,
-                _ => unreachable!("an applied record records its own outcome"),
-            })
-            .unwrap_or(Outcome::Funded { available_after: 0 });
-
-        Ok(Commit {
-            sequence,
-            outcome,
-            progress,
-            record: Some(record),
-        })
-    }
-
-    fn plan_funding(&self, funding: Funding, deposit: bool) -> Result<Record, Rejection> {
-        self.state
-            .ledger
-            .funding_after(funding.account, funding.asset, funding.amount, deposit)
-            .map_err(|error| match error {
-                CoreError::InvalidAmount(_) => Rejection::InvalidAmount,
-                CoreError::InsufficientFunds { .. } => Rejection::InsufficientFunds,
-                CoreError::BalanceOverflow { .. } | CoreError::FundingOverflow(_) => {
-                    Rejection::BalanceOverflow
-                }
-                _ => unreachable!("funding cannot fail a reservation or audit check"),
-            })?;
-        let record = FundingRecord {
-            cmd_id: funding.cmd_id,
-            account: funding.account,
-            asset: funding.asset,
-            amount: funding.amount,
-        };
-        if deposit {
-            Ok(Record::Deposited(record))
-        } else {
-            Ok(Record::Withdrawn(record))
-        }
+        Ok((sequence, progress, record))
     }
 
     fn plan_cancel(&self, cancel: CancelOrder) -> Result<Record, Rejection> {
@@ -1113,30 +988,16 @@ impl Engine {
         if open.account != cancel.account {
             return Err(Rejection::NotOrderOwner);
         }
-        let settlement = open.reservation_id.map(|id| {
-            let reservation = self
-                .state
-                .ledger
-                .reservation(&id)
-                .expect("every spot open order has a reservation");
-            SpotCancellation {
-                reservation_id: id,
-                reserved_asset: reservation.asset,
-                released_amount: reservation.remaining,
-            }
-        });
         Ok(Record::Cancelled(CancelledRecord {
             cmd_id: cancel.cmd_id,
             order_id: open.order_id,
             account: open.account,
             market_id: open.market_id,
-            settlement,
             cancelled_quantity: open.quantity,
         }))
     }
 
-    /// Validates an order, sizes its hold, and computes its complete match
-    /// plan - all without mutating anything.
+    /// Validates an order and computes its complete match plan.
     fn plan_place(&mut self, place: PlaceOrder, now_millis: u64) -> Result<Record, Rejection> {
         let market = self
             .books
@@ -1145,35 +1006,14 @@ impl Engine {
         if market.status != MarketStatus::Active {
             return Err(Rejection::MarketUnavailable(place.market_id));
         }
-        let meta = MarketMeta::from(&market.definition);
         validate_order(&place, &market.definition)?;
 
         // An order id that is still open anywhere on the venue cannot be
         // reused. The book below only detects a duplicate within its own
-        // market; a second open order under the same id in another market
-        // would overwrite the first's open-order state and orphan its hold.
+        // market; this also prevents aliasing the order across two markets.
         if self.state.open_order(&place.order_id).is_some() {
             return Err(Rejection::DuplicateOrder);
         }
-
-        let mut settlement = if market.definition.clearing == ClearingMode::Spot {
-            let reserved_amount = reservation_amount(place.side, place.price, place.quantity);
-            let reserved_asset = reservation_asset(place.side, meta);
-            let balance = self.state.ledger.balance(&place.account, &reserved_asset);
-            if balance.available < reserved_amount {
-                return Err(Rejection::InsufficientFunds);
-            }
-            Some(SpotPlacement {
-                reservation_id: self.state.peek_next_reservation(),
-                base_asset: meta.base_asset,
-                quote_asset: meta.quote_asset,
-                reserved_asset,
-                reserved_amount,
-                taker_release: None,
-            })
-        } else {
-            None
-        };
 
         let incoming = IncomingOrder {
             order_id: place.order_id,
@@ -1182,9 +1022,7 @@ impl Engine {
             quantity: place.quantity,
             kind: match place.order_type {
                 // A market order is handed to the book as a limit at its
-                // protection price: the collar is what bounds both the walk
-                // and the reservation, while the durable record keeps the
-                // order's market identity.
+                // protection price, which bounds the walk.
                 OrderType::Market => OrderKind::Limit { price: place.price },
                 OrderType::Limit => OrderKind::Limit { price: place.price },
             },
@@ -1204,22 +1042,12 @@ impl Engine {
             .map_err(map_match_error)?;
 
         let mut fills = Vec::with_capacity(report.fill_count);
-        let mut captured: Amount = 0;
         for fill in &self.fills[..report.fill_count] {
             let maker = self
                 .state
                 .open_order(&fill.maker_order_id)
                 .expect("a resting maker has durable open-order state");
             let maker_remaining = maker.quantity - fill.quantity;
-            // Bounded by the order's own reservation: every fill executes at
-            // a price no worse than the reserved (limit/protection) price, so
-            // this sum cannot exceed `reserved_amount`.
-            if settlement.is_some() {
-                captured += match place.side {
-                    OrderSide::Sell => Amount::from(fill.quantity),
-                    OrderSide::Buy => quote_amount(fill.price, fill.quantity),
-                };
-            }
             fills.push(RecordedFill {
                 maker_order_id: fill.maker_order_id,
                 maker_account: maker.account,
@@ -1227,17 +1055,6 @@ impl Engine {
                 quantity: fill.quantity,
                 maker_remaining_quantity: maker_remaining,
             });
-        }
-
-        if let Some(spot) = &mut settlement {
-            // Return price improvement and the hold on any cancelled remainder.
-            let retained = reservation_amount(place.side, place.price, report.resting_quantity);
-            let release = spot
-                .reserved_amount
-                .checked_sub(captured)
-                .and_then(|left| left.checked_sub(retained))
-                .expect("a plan cannot consume more than its reservation");
-            spot.taker_release = (release != 0).then_some(release);
         }
 
         let placed = PlacedRecord {
@@ -1252,7 +1069,6 @@ impl Engine {
             self_trade_prevention: place.self_trade_prevention,
             price: place.price,
             quantity: place.quantity,
-            settlement,
             fills,
             resting_quantity: report.resting_quantity,
             disposition: match report.status {
@@ -1268,9 +1084,6 @@ impl Engine {
             },
             executed_at_millis: now_millis,
         };
-        if settlement.is_some() {
-            self.state.preflight_settlement(&placed, meta)?;
-        }
         Ok(Record::Placed(placed))
     }
 
@@ -1335,8 +1148,7 @@ fn validate_order(place: &PlaceOrder, market: &Market) -> Result<(), Rejection> 
     if market.max_order_quantity != 0 && place.quantity > market.max_order_quantity {
         return Err(Rejection::AboveMaximumQuantity);
     }
-    // A market order's protection price is mandatory: reserving an unbounded
-    // market notional is impossible, so there is always a price here.
+    // Market orders carry a mandatory execution protection price.
     if place.price == 0 || !place.price.is_multiple_of(market.tick_size) {
         return Err(Rejection::InvalidPrice);
     }
@@ -1380,7 +1192,7 @@ fn map_match_error(error: MatchError) -> Rejection {
 /// Binds a WAL directory to a venue and its exact market definitions.
 ///
 /// Startup compares this before serving. A mismatch fails closed rather than
-/// replaying orders under different asset ids, ticks, lots, or capacities.
+/// replaying orders under different ticks, lots, or capacities.
 fn fingerprint(venue: &VenueConfig) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(STATE_SCHEMA.as_bytes());
@@ -1389,10 +1201,7 @@ fn fingerprint(venue: &VenueConfig) -> [u8; 32] {
     markets.sort_unstable_by_key(|market| market.id);
     for market in markets {
         hasher.update(&market.id.0.to_le_bytes());
-        hasher.update(&[market.clearing as u8]);
         hasher.update(market.symbol.as_bytes());
-        hasher.update(&market.base_asset_id.0.to_le_bytes());
-        hasher.update(&market.quote_asset_id.0.to_le_bytes());
         hasher.update(&market.tick_size.to_le_bytes());
         hasher.update(&market.lot_size.to_le_bytes());
         hasher.update(&market.min_order_size.to_le_bytes());
@@ -1408,6 +1217,3 @@ fn fingerprint(venue: &VenueConfig) -> [u8; 32] {
 fn hex(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
-
-/// A stable identifier for a balance hold.
-pub type Hold = ReservationId;

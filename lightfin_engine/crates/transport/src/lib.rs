@@ -10,9 +10,9 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 
 use engine::{
-    AccountId, AssetId, CancelOrder, ClearingMode, Command, CommandId, CommittedBalance,
-    Disposition, Engine, EngineError, Funding, Market, MarketChange, MarketId, MarketStatus,
-    OrderId, OrderType, Outcome, PlaceOrder, ReadError, Rejection, Side, TimeInForce, VenueId,
+    AccountId, CancelOrder, Command, CommandId, Disposition, Engine, EngineError, Market,
+    MarketChange, MarketId, MarketStatus, OrderId, OrderType, Outcome, PlaceOrder, Rejection, Side,
+    TimeInForce, VenueId,
 };
 use lightfin_protocol as wire;
 use thiserror::Error;
@@ -112,24 +112,6 @@ struct PackedDatagram {
     bytes: [u8; wire::MAX_PACKED_DATAGRAM_LEN],
 }
 
-/// A committed read awaiting linearizable confirmation. Under replication a
-/// balance read is not answered from local state alone: the server loop hands
-/// its `token` to the consensus driver, which confirms via a quorum round trip
-/// that this node still leads, and only then is the read served - so a deposed
-/// or partitioned leader cannot answer with stale state.
-struct PendingRead {
-    token: u64,
-    /// Set once the driver returns to `false` after submitting to raft.
-    submitted: bool,
-    /// Set once the driver confirms the read index for this token.
-    confirmed: bool,
-    destination: SocketAddr,
-    venue_id: u32,
-    sequence: u64,
-    account: AccountId,
-    asset: AssetId,
-}
-
 /// One trusted UDP endpoint driving one single-writer engine.
 pub struct UdpServer {
     socket: UdpSocket,
@@ -158,12 +140,6 @@ pub struct UdpServer {
     /// Command-plane address of the current leader, if known, for `NotLeader`
     /// redirection.
     leader_addr: Option<SocketAddr>,
-    /// Whether committed reads must be confirmed by a consensus ReadIndex
-    /// before being served. Off single-instance (a local durable read is
-    /// already linearizable); on under replication.
-    confirm_reads: bool,
-    next_read_token: u64,
-    pending_reads: Vec<PendingRead>,
     /// While set, a leader's poll only flushes; new datagrams wait in the
     /// socket buffer.
     intake_paused: bool,
@@ -225,9 +201,6 @@ impl UdpServer {
             term: 0,
             leader_id: 0,
             leader_addr: None,
-            confirm_reads: false,
-            next_read_token: 1,
-            pending_reads: Vec::new(),
             intake_paused: false,
         })
     }
@@ -286,9 +259,6 @@ impl UdpServer {
         self.leader_addr = leader_addr;
         if lost_leadership {
             self.pending.clear();
-            // Redirect in-flight reads to wherever leadership went (using the
-            // freshly set term/leader) instead of leaving venues to time out.
-            self.redirect_pending_reads();
         }
     }
 
@@ -297,56 +267,6 @@ impl UdpServer {
     /// commit index for a checkpoint. Followers keep redirecting regardless.
     pub fn set_intake_paused(&mut self, paused: bool) {
         self.intake_paused = paused;
-    }
-
-    /// Turns on ReadIndex confirmation for committed reads (replicated mode).
-    pub fn set_confirm_reads(&mut self, confirm_reads: bool) {
-        self.confirm_reads = confirm_reads;
-    }
-
-    /// Tokens for reads that still need a ReadIndex submitted to the consensus
-    /// driver. The server loop hands each to `ReplicaDriver::request_read_index`.
-    pub fn take_unsubmitted_read_tokens(&mut self) -> Vec<u64> {
-        let mut tokens = Vec::new();
-        for read in &mut self.pending_reads {
-            if !read.submitted {
-                read.submitted = true;
-                tokens.push(read.token);
-            }
-        }
-        tokens
-    }
-
-    /// Records a driver ReadIndex confirmation for `token`. The read is served
-    /// by a later poll, once the engine is quiesced at or beyond the read
-    /// index (`committed_balance` succeeds).
-    pub fn confirm_read(&mut self, token: u64, _read_index: u64) {
-        if let Some(read) = self
-            .pending_reads
-            .iter_mut()
-            .find(|read| read.token == token)
-        {
-            read.confirmed = true;
-        }
-    }
-
-    /// Answers every in-flight read with `NotLeader`; used when leadership is
-    /// lost so a venue retries at the new leader instead of timing out.
-    fn redirect_pending_reads(&mut self) {
-        let reads = std::mem::take(&mut self.pending_reads);
-        for read in reads {
-            let _ = self.send_immediate(
-                read.destination,
-                wire::Frame {
-                    venue_id: read.venue_id,
-                    sequence: read.sequence,
-                    message: wire::Response::NotLeader {
-                        term: self.term,
-                        leader: self.leader_addr,
-                    },
-                },
-            );
-        }
     }
 
     /// Retunes both feeds to `stream_epoch`, restarting their packet
@@ -402,7 +322,6 @@ impl UdpServer {
         let sent_before = self.counters.responses_sent;
         if self.is_leader {
             self.flush_committed()?;
-            self.flush_confirmed_reads()?;
         }
         let mut received = 0;
         let accepting = !self.is_leader || !self.intake_paused;
@@ -514,9 +433,7 @@ impl UdpServer {
             );
         }
 
-        if !matches!(frame.message, wire::Request::Balance(_))
-            && (frame.venue_id == 0 || frame.sequence == 0)
-        {
+        if frame.venue_id == 0 || frame.sequence == 0 {
             return self.protocol_error(source, &frame, wire::ProtocolErrorCode::InvalidField);
         }
         if !self.gateway_access.allows(&frame, source.ip()) {
@@ -535,45 +452,6 @@ impl UdpServer {
                     },
                 },
             );
-        }
-
-        if let wire::Request::Balance(query) = frame.message {
-            let account = AccountId(query.account_id);
-            let asset = AssetId(query.asset_id);
-            if self.confirm_reads {
-                // Under replication a committed read is served only after a
-                // ReadIndex confirms this node still leads. Queue it; the
-                // server loop submits the token and a later poll answers.
-                if self.pending_reads.len() >= self.config.pending_capacity {
-                    return self.protocol_error(
-                        source,
-                        &frame,
-                        wire::ProtocolErrorCode::EngineUnavailable,
-                    );
-                }
-                let token = self.next_read_token;
-                self.next_read_token = self.next_read_token.wrapping_add(1);
-                self.pending_reads.push(PendingRead {
-                    token,
-                    submitted: false,
-                    confirmed: false,
-                    destination: source,
-                    venue_id: frame.venue_id,
-                    sequence: frame.sequence,
-                    account,
-                    asset,
-                });
-                return Ok(());
-            }
-            return match self.engine.committed_balance(account, asset) {
-                Ok(balance) => self.send_immediate(
-                    source,
-                    balance_frame(frame.venue_id, frame.sequence, balance),
-                ),
-                Err(_) => {
-                    self.protocol_error(source, &frame, wire::ProtocolErrorCode::EngineUnavailable)
-                }
-            };
         }
 
         let venue = VenueId(frame.venue_id);
@@ -807,50 +685,6 @@ impl UdpServer {
         result
     }
 
-    /// Answers reads whose ReadIndex the driver has confirmed. Leadership is
-    /// proven; the read is served once the engine is quiesced at or beyond the
-    /// read index (`committed_balance` succeeds - on a leader that holds
-    /// exactly when there is no speculative gap, so the state is committed and
-    /// includes the confirmed index). A confirmed read on a still-speculative
-    /// leader is retained and retried on a later poll.
-    fn flush_confirmed_reads(&mut self) -> Result<(), TransportError> {
-        let mut index = 0;
-        while index < self.pending_reads.len() {
-            if !self.pending_reads[index].confirmed {
-                index += 1;
-                continue;
-            }
-            let read = &self.pending_reads[index];
-            match self.engine.committed_balance(read.account, read.asset) {
-                Ok(balance) => {
-                    let frame = balance_frame(read.venue_id, read.sequence, balance);
-                    let destination = read.destination;
-                    self.pending_reads.remove(index);
-                    self.send_immediate(destination, frame)?;
-                }
-                Err(ReadError::NotCommitted { .. }) => {
-                    // Leadership is confirmed but a speculative suffix is still
-                    // uncommitted; serve once the leader quiesces.
-                    index += 1;
-                }
-                Err(_) => {
-                    let read = self.pending_reads.remove(index);
-                    self.send_immediate(
-                        read.destination,
-                        wire::Frame {
-                            venue_id: read.venue_id,
-                            sequence: read.sequence,
-                            message: wire::Response::ProtocolError(
-                                wire::ProtocolErrorCode::EngineUnavailable,
-                            ),
-                        },
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn publish_record(&mut self, wal_sequence: u64, record: Option<&engine::record::Record>) {
         if let Some(record) = record {
             if let Some(publisher) = &mut self.market_data {
@@ -930,19 +764,6 @@ fn to_engine_command(
             order_id: OrderId::new(venue, cancel.order_sequence),
             account: AccountId(cancel.account_id),
         })),
-        wire::Request::Deposit(funding) | wire::Request::Withdraw(funding) => {
-            let funding = Funding {
-                cmd_id,
-                account: AccountId(funding.account_id),
-                asset: AssetId(funding.asset_id),
-                amount: funding.amount,
-            };
-            Ok(if matches!(frame.message, wire::Request::Deposit(_)) {
-                Command::Deposit(funding)
-            } else {
-                Command::Withdraw(funding)
-            })
-        }
         wire::Request::ListMarket(v) => {
             let name = |bytes: &[u8]| {
                 wire::market_name(bytes)
@@ -954,14 +775,6 @@ fn to_engine_command(
                 change: MarketChange::List(Market {
                     id: MarketId(v.market_id),
                     symbol: name(&v.symbol[..])?,
-                    clearing: match v.clearing {
-                        wire::ClearingMode::Spot => ClearingMode::Spot,
-                        wire::ClearingMode::VenueCleared => ClearingMode::VenueCleared,
-                    },
-                    base_asset_id: AssetId(v.base_asset_id),
-                    base_asset: name(&v.base_asset[..])?,
-                    quote_asset_id: AssetId(v.quote_asset_id),
-                    quote_asset: name(&v.quote_asset[..])?,
                     tick_size: v.tick_size,
                     lot_size: v.lot_size,
                     min_order_size: v.min_order_size,
@@ -984,27 +797,7 @@ fn to_engine_command(
                 },
             },
         }),
-        wire::Request::Health | wire::Request::Balance(_) => {
-            Err(wire::ProtocolErrorCode::InvalidField)
-        }
-    }
-}
-
-fn balance_frame(
-    venue_id: u32,
-    sequence: u64,
-    balance: CommittedBalance,
-) -> wire::Frame<wire::Response> {
-    wire::Frame {
-        venue_id,
-        sequence,
-        message: wire::Response::Balance(wire::BalanceSnapshot {
-            wal_sequence: balance.wal_sequence,
-            account_id: balance.account.0,
-            asset_id: balance.asset.0,
-            available: balance.balance.available,
-            reserved: balance.balance.reserved,
-        }),
+        wire::Request::Health => Err(wire::ProtocolErrorCode::InvalidField),
     }
 }
 
@@ -1041,19 +834,11 @@ fn committed_response(
                 },
                 Outcome::Cancelled {
                     order_id,
-                    released_amount,
+                    cancelled_quantity,
                 } => wire::Outcome::Cancelled {
                     order_sequence: order_id.sequence,
-                    released_amount,
-                },
-                Outcome::VenueCancelled {
-                    order_id,
-                    cancelled_quantity,
-                } => wire::Outcome::VenueCancelled {
-                    order_sequence: order_id.sequence,
                     cancelled_quantity,
                 },
-                Outcome::Funded { available_after } => wire::Outcome::Funded { available_after },
                 Outcome::MarketChanged { market_id, status } => wire::Outcome::MarketChanged {
                     market_id: market_id.0,
                     status: wire_market_status(status),
@@ -1098,7 +883,6 @@ fn rejection_code(rejection: Rejection) -> wire::RejectionCode {
         Rejection::BelowMinimumSize => wire::RejectionCode::BelowMinimumSize,
         Rejection::AboveMaximumQuantity => wire::RejectionCode::AboveMaximumQuantity,
         Rejection::OutsidePriceCollar => wire::RejectionCode::OutsidePriceCollar,
-        Rejection::InsufficientFunds => wire::RejectionCode::InsufficientFunds,
         Rejection::DuplicateOrder => wire::RejectionCode::DuplicateOrder,
         Rejection::OrderNotFound => wire::RejectionCode::OrderNotFound,
         Rejection::NotOrderOwner => wire::RejectionCode::NotOrderOwner,
@@ -1107,8 +891,6 @@ fn rejection_code(rejection: Rejection) -> wire::RejectionCode {
         Rejection::WouldTakeLiquidity => wire::RejectionCode::WouldTakeLiquidity,
         Rejection::NotFillable => wire::RejectionCode::NotFillable,
         Rejection::InvalidOrderOptions => wire::RejectionCode::InvalidOrderOptions,
-        Rejection::InvalidAmount => wire::RejectionCode::InvalidAmount,
-        Rejection::BalanceOverflow => wire::RejectionCode::BalanceOverflow,
         Rejection::OrderWorkLimit => wire::RejectionCode::OrderWorkLimit,
         Rejection::MarketUnavailable(_) => wire::RejectionCode::MarketUnavailable,
         Rejection::DuplicateMarket(_) => wire::RejectionCode::DuplicateMarket,

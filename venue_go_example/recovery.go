@@ -17,73 +17,20 @@ type privateEvent interface {
 	EventCount() uint32
 }
 
-type snapshot struct {
-	through uint64
-	rows    []balanceRow
-}
-
 type replayPage struct {
 	through, head uint64
 	events        []privateEvent
 }
 
-var errCursorExpired = errors.New("recovery cursor expired")
+var errCursorExpired = errors.New("replay cursor expired; restore the venue ledger from a reconciled checkpoint or archive")
 
 type recoverySource interface {
-	snapshot(context.Context) (snapshot, error)
 	replay(context.Context, uint64) (replayPage, error)
 }
 
 // The venue chooses the reliable transport. This adapter speaks the local
 // Unix socket protocol in the Rust venue_recovery example.
 type unixRecovery string
-
-func (u unixRecovery) snapshot(ctx context.Context) (snapshot, error) {
-	for {
-		current, err := u.readSnapshot(ctx)
-		if !errors.Is(err, errSnapshotBusy) {
-			return current, err
-		}
-		if err := pause(ctx, 10*time.Millisecond); err != nil {
-			return snapshot{}, err
-		}
-	}
-}
-
-var errSnapshotBusy = errors.New("snapshot is waiting for commit")
-
-func (u unixRecovery) readSnapshot(ctx context.Context) (snapshot, error) {
-	reader, closeConn, err := u.request(ctx, "snapshot\n")
-	if err != nil {
-		return snapshot{}, err
-	}
-	defer closeConn()
-	header, err := reader.ReadSlice('\n')
-	if err != nil {
-		return snapshot{}, err
-	}
-	if string(header) == "busy\n" {
-		return snapshot{}, errSnapshotBusy
-	}
-	var result snapshot
-	var rows int
-	if _, err := fmt.Sscanf(string(header), "snapshot %d %d\n", &result.through, &rows); err != nil || rows < 0 || rows > 4096 {
-		return snapshot{}, fmt.Errorf("invalid snapshot header %q", header)
-	}
-	for range rows {
-		line, err := reader.ReadSlice('\n')
-		if err != nil {
-			return snapshot{}, err
-		}
-		var row balanceRow
-		_, err = fmt.Sscanf(string(line), "%d %d %d %d\n", &row.account, &row.asset, &row.available, &row.reserved)
-		if err != nil || !row.valid() {
-			return snapshot{}, fmt.Errorf("invalid snapshot balance %q", line)
-		}
-		result.rows = append(result.rows, row)
-	}
-	return result, nil
-}
 
 func (u unixRecovery) replay(ctx context.Context, after uint64) (replayPage, error) {
 	reader, closeConn, err := u.request(ctx, fmt.Sprintf("replay %d\n", after))
@@ -158,31 +105,12 @@ type recovery struct {
 }
 
 func (r *recovery) start(ctx context.Context) error {
-	cursor, exists, err := r.store.cursor()
+	cursor, _, err := r.store.cursor()
 	if err != nil {
 		return err
 	}
-	if exists {
-		r.cursor = cursor
-	} else if err := r.replaceSnapshot(ctx); err != nil {
-		return err
-	}
+	r.cursor = cursor
 	return r.catchUp(ctx, 0)
-}
-
-func (r *recovery) replaceSnapshot(ctx context.Context) error {
-	current, err := r.source.snapshot(ctx)
-	if err != nil {
-		return err
-	}
-	if current.through < r.cursor {
-		return fmt.Errorf("snapshot WAL %d is behind the projection cursor %d", current.through, r.cursor)
-	}
-	if err := r.store.replace(current); err != nil {
-		return err
-	}
-	r.cursor = current.through
-	return nil
 }
 
 // Catch up to the first page's commit watermark. Fixing the target lets
@@ -197,12 +125,6 @@ func (r *recovery) catchUp(ctx context.Context, anchor uint64) error {
 			return err
 		}
 		page, err := r.source.replay(ctx, r.cursor)
-		if errors.Is(err, errCursorExpired) {
-			if err := r.replaceSnapshot(ctx); err != nil {
-				return fmt.Errorf("refresh expired cursor: %w", err)
-			}
-			continue
-		}
 		if err != nil {
 			return err
 		}
@@ -304,15 +226,4 @@ func (r *recovery) follow(ctx context.Context, feed *lf.Feed) error {
 		}
 	}
 	return ctx.Err()
-}
-
-func pause(ctx context.Context, duration time.Duration) error {
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }

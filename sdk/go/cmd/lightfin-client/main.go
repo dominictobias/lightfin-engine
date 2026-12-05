@@ -148,8 +148,8 @@ func lf_recover(handle, boxHandle C.uintptr_t, venue C.uint32_t, key *C.char, ke
 	}
 	*written = 0
 	// Preflight against the largest possible sequenced response for each command.
-	const maxBlock = max(sbe.CommittedPlacedSbeBlockLength, sbe.CommittedCancelledSbeBlockLength,
-		sbe.CommittedFundedSbeBlockLength, sbe.CommittedRejectedSbeBlockLength)
+	const maxBlock = max(sbe.CommittedPlacedSbeBlockLength, sbe.CommittedVenueCancelledSbeBlockLength,
+		sbe.CommittedRejectedSbeBlockLength)
 	const replyCapacity = lf.MaxBatch * (lf.BodyOffset + int(maxBlock))
 	const keyCapacity = bolt.MaxKeySize + 1
 	if capacity < C.size_t(replyCapacity) || keyCap < keyCapacity {

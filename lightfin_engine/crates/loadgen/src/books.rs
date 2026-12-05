@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use anyhow::{Context, ensure};
 use engine::{Market, VenueConfig};
 use lightfin_protocol::{self as wire, Disposition, Side};
@@ -48,13 +46,6 @@ impl Books {
             levels,
             orders_per_level,
         })
-    }
-
-    pub(crate) fn assets(&self) -> BTreeSet<u32> {
-        self.markets
-            .iter()
-            .flat_map(|market| [market.base_asset_id.0, market.quote_asset_id.0])
-            .collect()
     }
 
     pub(crate) fn seed_orders(&self) -> u64 {

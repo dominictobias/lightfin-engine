@@ -10,7 +10,7 @@ Lightfin is a low-latency order matching and execution engine written in Rust. A
 - Standalone operation or a three-node Raft cluster with automatic leader failover. Acknowledgements and feed events wait for local commit in standalone mode and quorum commit in a cluster.
 - FIX Simple Binary Encoding (SBE) over UDP for trusted venue gateways, with sequenced public market-data and private account feeds. The venue SDKs provides command batching, retries, leader discovery, and a transactional outbox.
 
-Lightfin handles balance reservations and settlement for spot trades. For venue-cleared instruments, Lightfin sequences and matches orders and publishes replayable executions. The venue handles pre-trade risk, positions, collateral, and settlement. [Derivatives integration guides](lightfin_engine/docs/derivatives-integration.md)
+Lightfin matches orders and publishes replayable executions for spot and derivatives. The venue owns pre-trade authorization, user balances, positions, fees, and settlement for every market. [Venue clearing](lightfin_engine/docs/venue-cleared-matching.md) · [Derivatives integration](lightfin_engine/docs/derivatives-integration.md)
 
 The venue gateway handles user authentication, rate limits, and any public REST, WebSocket, or FIX API. [Gateway protocol](lightfin_engine/docs/protocol.md)
 
@@ -42,7 +42,7 @@ cargo run --release -p lightfin-server -- \
   --private-data 127.0.0.1:9102
 ```
 
-In a second terminal at the repository root, run the example gateway. It funds two accounts, crosses a BTC/USD order, and prints the trade, fills, and balances.
+In a second terminal at the repository root, run the example gateway. It submits two authorized BTC/USD orders and prints their committed outcomes and execution events. The recovery demo also posts the trade to a venue-owned ledger. [Go venue example](venue_go_example/README.md)
 
 ```sh
 cd venue_go_example

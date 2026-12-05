@@ -3,29 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const SCALE: u64 = 100_000_000;
-/// A ledger value (balances, holds, funding). Deliberately wider than
-/// [`Price`]/[`Quantity`]: u64 at the fixed 1e8 scale caps a balance at
-/// ~1.8e11 whole units, which cannot even represent a realistic position in a
-/// high-supply asset, and makes settlement-credit overflow a reachable
-/// engine-poisoning edge. At u128 a fill's quote value (`u64 * u64 / SCALE`)
-/// always fits exactly, so notional arithmetic is infallible. Prices and
-/// quantities stay u64 so an order-book node still packs into one cache line.
-pub type Amount = u128;
 pub type Price = u64;
 pub type Quantity = u64;
 pub type LevelQuantity = u128;
-
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
-)]
-#[repr(transparent)]
-pub struct AssetId(pub u32);
-
-impl fmt::Display for AssetId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
 
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
@@ -39,10 +19,7 @@ impl fmt::Display for MarketId {
     }
 }
 
-/// The owner of a balance.
-///
-/// A single instance owns every account under one writer, so this is the
-/// stable name of a balance owner.
+/// A venue-assigned trading account used for order ownership and matching.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
@@ -123,20 +100,5 @@ impl OrderId {
 impl fmt::Display for OrderId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.venue, self.sequence)
-    }
-}
-
-/// A hold on a balance.
-///
-/// The engine allocates reservations from its durable monotonic counter.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
-)]
-#[repr(transparent)]
-pub struct ReservationId(pub u64);
-
-impl fmt::Display for ReservationId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
     }
 }

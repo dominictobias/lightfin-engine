@@ -26,12 +26,12 @@ collector cache. Authorized operators can manage market lifecycle.
   an off-cluster checkpoint and WAL suffix. Run replay and reconciliation
   in the recovery workers. Request a fresh engine snapshot only when a
   recovery job needs one. Restore into an isolated cluster, show
-  reconciliation results for balances, open holds, and gateway sequence
+  reconciliation results for open orders and gateway sequence
   watermarks, and require explicit operator approval before reopening ingress.
 
 ## Shared trading features
 
-- **Add atomic amend/cancel-replace.** Recheck collateral and update the book
+- **Add atomic amend/cancel-replace.** Apply the venue-authorized replacement and update the book
   in one durable transition, leaving the original live if the replacement
   fails. Preserve FIFO on same-price reductions in remaining quantity and
   assign new priority on price changes or size increases. Carry the result

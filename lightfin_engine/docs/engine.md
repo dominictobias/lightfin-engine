@@ -10,12 +10,10 @@ One command produces exactly one durable record. The engine:
 1. **Deduplicates.** A `(venue, sequence)` command id already in the retained
    window replays its recorded outcome without matching again.
 2. **Validates and plans.** Check tick, lot, collar and minimum size.
-   Size a hold at the order's worst-case cost for spot. Then
    `OrderBook::preview_fills` computes the exact maker traversal.
 3. **Journals.** One record carries every fill and each maker's exact
-   remainder, the resting remainder, the disposition, and any spot
-   ledger effects.
-4. **Applies.** `EngineState::apply` mutates books, balances, and the command
+   remainder, the resting remainder, and the disposition.
+4. **Applies.** `EngineState::apply` mutates books and the command
    log together.
 5. **Acknowledges** - only after the record is durable per the configured
    [sync level](#sync-levels-what-the-durability-boundary-forces); by
@@ -38,9 +36,7 @@ divergence.
 
 The only durable boundary is the single record append. Therefore:
 
-- **Before the append lands:** none of the transition exists. No hold was
-  taken, because the reserve happens in step 4. Nothing to compensate, nothing
-  to reclaim.
+- **Before the append lands:** the previous book and command state is intact.
 - **After the append lands:** the entire transition exists, because apply is
   total with respect to a record the engine itself produced.
 
@@ -102,39 +98,12 @@ only when something else carries the guarantee, such as a replication quorum
 is the macOS-specific middle ground, useful for development machines where
 `F_FULLFSYNC` dominates every benchmark.
 
-## Settlement
+## Venue accounting
 
-For a buy, capture quote at `trade_price * fill_quantity / SCALE` and credit
-base. For a sell, capture base and credit quote. Venue validation requires
-`tick_size * lot_size` to be a multiple of the fixed-point scale, so every
-fill's quote amount is exact and non-zero: no truncation dust, and no
-sub-unit maker remainder can wedge a price level.
-
-Each side's capture and credit are one atomic ledger operation
-(`capture_and_credit`), so a deterministic credit-side rejection - a balance
-overflow, say - rejects the capture too. Value can never be captured with
-nowhere to land.
-
-The planner checks credit headroom for the entire sweep before journaling.
-Near the arithmetic limit it checks each affected account's running balance
-in settlement order, including repeat makers and self-trades. Funding
-commands also check that lifetime deposits, withdrawals and their counts fit
-the per-asset totals. Exceeding a limit produces a durable `BalanceOverflow`
-rejection with no balance or order changes.
-
-Recovery also checks funding arithmetic. If an older WAL contains a funding
-record that already exceeded those limits, recovery stops at that record.
-
-A maker never needs a release: it reserved at its own price and every fill
-executes at exactly that price. Only takers can improve, so only takers
-release. The release is computed once:
-
-```
-release = reserved - captured - retained_for_resting_remainder
-```
-
-which uniformly covers price improvement, a cancelled IOC/FOK remainder, and
-a self-trade-prevented cancellation.
+The venue durably authorizes orders before submission. The engine sequences
+and matches orders and publishes committed executions and outcomes. The
+venue applies those events in WAL order to its ledger.
+[Venue-owned risk and settlement](venue-cleared-matching.md)
 
 ## Recovery
 
@@ -178,14 +147,9 @@ or send pending durable output; the next `poll` preserves normal WAL order.
 ## Durable state identity
 
 The WAL directory is bound to a BLAKE3 fingerprint of a schema tag, the
-`venue_id`, and the bootstrap market definitions (id, symbol, clearing mode,
-asset IDs, tick, lot, minimum, limits, capacities). Startup compares before
+`venue_id`, and the bootstrap market definitions (id, symbol, tick, lot,
+minimum, limits, capacities). Startup compares before
 serving.
-
-Venue clearing uses WAL record version 4 and engine snapshot version 5.
-Upgrade via a drain and reseed using the steps below. Preserve the old
-binary with archived state and finish pending gateway commands before
-switching the gateway to SBE schema 2.
 
 Use [sequenced market commands](protocol.md#market-lifecycle) to list, pause,
 resume, or retire markets on an existing WAL. Keep the bootstrap market
@@ -201,7 +165,7 @@ and reseed:
 2. Stop the process and archive the WAL directory as an immutable audit
    artifact.
 3. Apply the new configuration and start with a fresh, empty WAL directory.
-4. Reconcile balances before reopening ingress.
+4. Reconcile the venue ledger and gateway streams before reopening ingress.
 
 ## Bounded identity retention
 
@@ -211,25 +175,12 @@ the window replays its outcome; a retry at or below the evicted floor returns
 double-apply.
 
 The engine has exactly one place a duplicate can enter: the venue boundary.
-One `(venue, sequence)` lookup therefore covers the complete command and all
-of its balance effects.
-
-## Invariants worth asserting
-
-Both are checked in tests after every operation and at every crash boundary:
-
-- **Value conservation.** For every asset, `gross_deposited -
-  gross_withdrawn` equals total holdings (`available + reserved` summed over
-  accounts). Settlement only moves value between accounts.
-- **Spot hold backing.** Each spot order holds exactly what its resting
-  quantity owes (base for a sell, `price * quantity / SCALE` for a buy).
-  Venue-cleared orders rely on the venue's own exposure records.
+One `(venue, sequence)` lookup covers the complete command outcome.
 
 ## Not implemented
 
 - Stop-limit / stop-market, and good-til-date. See the README for why.
 - Amend / cancel-replace.
 - Auction uncrossing.
-- Replication and automatic failover (planned; see `replication.md`).
 - A public REST/WebSocket/FIX API or a reliable replay/snapshot server; these
   belong to the venue-facing process.

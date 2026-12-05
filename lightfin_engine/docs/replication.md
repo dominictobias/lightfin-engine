@@ -59,9 +59,6 @@ The cluster uses the following components and policies:
   the original durable outcome, so redirection is clean and latency honest.
 - **Feed epochs use the Raft term.** A new leader starts a new epoch.
   Consumers recover from their durable cursor. The term is monotonic and durable.
-- **Committed reads.** `committed_balance` / snapshots are leader-only and
-  confirmed via ReadIndex, so a deposed-but-alive leader cannot serve stale
-  state. These are cold paths; the confirmation round trip is acceptable.
 - **Group commit survives.** The leader writes a batch and streams it to
   followers in parallel; followers group-fsync and ack their highest durable
   index; the commit index advances in batches. Commit latency becomes roughly
@@ -184,10 +181,6 @@ the replication indexes and readiness state. The feed `stream_epoch` is the
 Raft term. When leadership changes, the new leader sets both feeds to the new
 term and restarts their packet sequences. Consumers rejoin the live stream
 after replaying from their durable cursor. [Feed recovery contract](protocol.md#public-market-data-exhaust)
-
-Committed balance reads use Raft ReadIndex. A read remains queued until a
-quorum round trip confirms that the node is still the leader, preventing a
-deposed or partitioned leader from answering with stale state.
 
 ## Snapshot transfer and replica rejoin
 

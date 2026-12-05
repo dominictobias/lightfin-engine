@@ -17,7 +17,6 @@ const (
 	RejectionCode_BelowMinimumSize        RejectionCode = RejectionCode(uint8(4))
 	RejectionCode_AboveMaximumQty         RejectionCode = RejectionCode(uint8(5))
 	RejectionCode_OutsidePriceCollar      RejectionCode = RejectionCode(uint8(6))
-	RejectionCode_InsufficientFunds       RejectionCode = RejectionCode(uint8(7))
 	RejectionCode_DuplicateOrder          RejectionCode = RejectionCode(uint8(8))
 	RejectionCode_OrderNotFound           RejectionCode = RejectionCode(uint8(9))
 	RejectionCode_NotOrderOwner           RejectionCode = RejectionCode(uint8(10))
@@ -26,8 +25,6 @@ const (
 	RejectionCode_WouldTakeLiquidity      RejectionCode = RejectionCode(uint8(13))
 	RejectionCode_NotFillable             RejectionCode = RejectionCode(uint8(14))
 	RejectionCode_InvalidOrderOptions     RejectionCode = RejectionCode(uint8(15))
-	RejectionCode_InvalidAmount           RejectionCode = RejectionCode(uint8(16))
-	RejectionCode_BalanceOverflow         RejectionCode = RejectionCode(uint8(17))
 	RejectionCode_OrderWorkLimit          RejectionCode = RejectionCode(uint8(18))
 	RejectionCode_MarketUnavailable       RejectionCode = RejectionCode(uint8(19))
 	RejectionCode_DuplicateMarket         RejectionCode = RejectionCode(uint8(20))
@@ -53,8 +50,6 @@ func LookupRejectionCode(value uint8) (RejectionCode, error) {
 		return RejectionCode_AboveMaximumQty, nil
 	case uint8(6):
 		return RejectionCode_OutsidePriceCollar, nil
-	case uint8(7):
-		return RejectionCode_InsufficientFunds, nil
 	case uint8(8):
 		return RejectionCode_DuplicateOrder, nil
 	case uint8(9):
@@ -71,10 +66,6 @@ func LookupRejectionCode(value uint8) (RejectionCode, error) {
 		return RejectionCode_NotFillable, nil
 	case uint8(15):
 		return RejectionCode_InvalidOrderOptions, nil
-	case uint8(16):
-		return RejectionCode_InvalidAmount, nil
-	case uint8(17):
-		return RejectionCode_BalanceOverflow, nil
 	case uint8(18):
 		return RejectionCode_OrderWorkLimit, nil
 	case uint8(19):
@@ -108,8 +99,6 @@ func (value RejectionCode) String() string {
 		return "AboveMaximumQty"
 	case RejectionCode_OutsidePriceCollar:
 		return "OutsidePriceCollar"
-	case RejectionCode_InsufficientFunds:
-		return "InsufficientFunds"
 	case RejectionCode_DuplicateOrder:
 		return "DuplicateOrder"
 	case RejectionCode_OrderNotFound:
@@ -126,10 +115,6 @@ func (value RejectionCode) String() string {
 		return "NotFillable"
 	case RejectionCode_InvalidOrderOptions:
 		return "InvalidOrderOptions"
-	case RejectionCode_InvalidAmount:
-		return "InvalidAmount"
-	case RejectionCode_BalanceOverflow:
-		return "BalanceOverflow"
 	case RejectionCode_OrderWorkLimit:
 		return "OrderWorkLimit"
 	case RejectionCode_MarketUnavailable:

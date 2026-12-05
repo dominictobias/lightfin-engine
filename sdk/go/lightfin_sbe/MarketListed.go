@@ -23,15 +23,15 @@ func (m *MarketListed) sbePositionPtr() *uint64 {
 }
 
 const (
-	MarketListedSbeBlockLength     uint16 = uint16(151)
+	MarketListedSbeBlockLength     uint16 = uint16(110)
 	MarketListedSbeTemplateID      uint16 = uint16(204)
 	MarketListedSbeSchemaID        uint16 = uint16(77)
-	MarketListedSbeSchemaVersion   uint16 = uint16(2)
-	MarketListedSbeSemanticVersion string = "2.0"
+	MarketListedSbeSchemaVersion   uint16 = uint16(3)
+	MarketListedSbeSemanticVersion string = "3.0"
 )
 
 func (m *MarketListed) SbeBlockLength() uint16 {
-	return uint16(151)
+	return uint16(110)
 }
 
 func (m *MarketListed) SbeBlockAndHeaderLength() uint64 {
@@ -47,11 +47,11 @@ func (m *MarketListed) SbeSchemaId() uint16 {
 }
 
 func (m *MarketListed) SbeSchemaVersion() uint16 {
-	return uint16(2)
+	return uint16(3)
 }
 
 func (m *MarketListed) SbeSemanticVersion() string {
-	return "2.0"
+	return "3.0"
 }
 
 func (m *MarketListed) SbeSemanticType() string {

@@ -1,8 +1,7 @@
 //! Crash consistency at every durable boundary.
 //!
 //! A trade is one record. At every truncation point the engine must recover to
-//! a state where value is exactly conserved and every hold is backed by a
-//! resting order.
+//! a state where the maker remainder and taker outcome agree.
 
 mod common;
 
@@ -10,7 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::*;
-use engine::{Balance, Command, Engine, SCALE, Side};
+use engine::{Command, Engine, Outcome, Side};
 
 /// What a venue can actually observe. Raw snapshot bytes are not canonical
 /// (the state's `AHashMap`s seed their iteration order per process), so
@@ -19,12 +18,7 @@ use engine::{Balance, Command, Engine, SCALE, Side};
 struct Observed {
     maker_resting: Option<u64>,
     taker_resting: Option<u64>,
-    seller_btc: Balance,
-    seller_usd: Balance,
-    buyer_btc: Balance,
-    buyer_usd: Balance,
     open_orders: usize,
-    open_holds: usize,
     best_ask: Option<(u64, u128)>,
 }
 
@@ -32,40 +26,8 @@ fn observe(engine: &Engine) -> Observed {
     Observed {
         maker_resting: engine.open_order(order(1, 1)).map(|o| o.quantity),
         taker_resting: engine.open_order(order(2, 1)).map(|o| o.quantity),
-        seller_btc: engine.balance(SELLER, BTC),
-        seller_usd: engine.balance(SELLER, USD),
-        buyer_btc: engine.balance(BUYER, BTC),
-        buyer_usd: engine.balance(BUYER, USD),
         open_orders: engine.state().open_order_count(),
-        open_holds: engine.state().ledger.open_reservation_count(),
         best_ask: engine.best_ask(MARKET),
-    }
-}
-
-/// Every hold in the ledger must be backed by an open order, and every open
-/// order's hold must cover exactly what its remainder owes.
-///
-fn assert_every_hold_is_backed(engine: &Engine) {
-    let state = engine.state();
-    assert_eq!(
-        state.open_order_count(),
-        state.ledger.open_reservation_count(),
-        "a hold exists with no open order behind it (or vice versa)"
-    );
-    for open in state.open_orders() {
-        let reservation = state
-            .ledger
-            .reservation(&open.reservation_id.expect("spot reservation"))
-            .unwrap_or_else(|| panic!("open order {} has no hold", open.order_id));
-        let expected = match open.side {
-            Side::Sell => u128::from(open.quantity),
-            Side::Buy => u128::from(open.price) * u128::from(open.quantity) / u128::from(SCALE),
-        };
-        assert_eq!(
-            reservation.remaining, expected,
-            "order {} holds {} but its remainder owes {expected}",
-            open.order_id, reservation.remaining
-        );
     }
 }
 
@@ -84,11 +46,9 @@ async fn record_lifecycle(dir: &Path) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Deposit both sides, rest a maker, then partially fill it.
+/// Rest a maker, then partially fill it.
 fn lifecycle() -> Vec<Command> {
     vec![
-        deposit(cmd(0, 1), SELLER, BTC, qty(10)),
-        deposit(cmd(0, 2), BUYER, USD, price(10_000)),
         limit(
             cmd(1, 1),
             order(1, 1),
@@ -121,11 +81,11 @@ async fn write_entries(dir: &Path, entries: &[Vec<u8>]) {
 async fn recovery_is_crash_consistent_at_every_durable_boundary() {
     let source = tempfile::tempdir().unwrap();
     let records = record_lifecycle(source.path()).await;
-    // Binding, two deposits, the resting maker, the filling taker.
-    assert_eq!(records.len(), 5);
+    // Binding, the resting maker, and the filling taker.
+    assert_eq!(records.len(), 3);
 
     // Index of the record whose durability first makes the fill visible.
-    const FILL_BOUNDARY: usize = 5;
+    const FILL_BOUNDARY: usize = 3;
 
     // The uninterrupted terminal state every crash must converge back to.
     let terminal_dir = tempfile::tempdir().unwrap();
@@ -145,24 +105,9 @@ async fn recovery_is_crash_consistent_at_every_durable_boundary() {
         let observed = observe(&engine);
         let sequence = engine.applied_through();
 
-        // 1. Value is conserved at every boundary: holdings equal net
-        //    external funding, for every asset, with no partially applied
-        //    trade in between.
-        assert!(
-            engine.state().ledger.funding_invariant_holds(),
-            "value was created or destroyed at boundary {crash_after}"
-        );
-
-        // 2. No hold is orphaned and no order is unbacked.
-        assert_every_hold_is_backed(&engine);
-
-        // 3. A trade is all-or-nothing: the maker's quantity drops only once
-        //    the taker's record is durable, never on a partial prefix.
-        // Records are: [0] binding, [1..=2] deposits, [3] the resting maker,
-        // [4] the taker that partially fills it.
         let expected_maker = match crash_after {
-            0..=3 => None,
-            4 => Some(qty(4)),
+            0..=1 => None,
+            2 => Some(qty(4)),
             _ => Some(qty(1)),
         };
         assert_eq!(
@@ -173,20 +118,13 @@ async fn recovery_is_crash_consistent_at_every_durable_boundary() {
             observed.taker_resting.is_none(),
             "a fully-filling taker must never rest, boundary {crash_after}"
         );
-        // The buyer holds BTC only once the trade record survived.
+        let taker = engine.state().lookup(cmd(2, 1));
         assert_eq!(
-            observed.buyer_btc.available != 0,
-            crash_after >= FILL_BOUNDARY,
-            "buyer's proceeds disagree with the trade record at boundary {crash_after}"
-        );
-        // ... and the seller's USD proceeds land in the very same record.
-        assert_eq!(
-            observed.seller_usd.available != 0,
-            crash_after >= FILL_BOUNDARY,
-            "seller's proceeds disagree with the trade record at boundary {crash_after}"
+            matches!(taker, engine::Lookup::Known { outcome: Outcome::Placed { filled_quantity, .. }, .. } if filled_quantity == qty(3)),
+            crash_after >= FILL_BOUNDARY
         );
 
-        // 4. The durable head only advances as more records survive.
+        // The durable head only advances as more records survive.
         assert!(
             sequence >= previous_sequence,
             "durable head regressed at boundary {crash_after}"
@@ -216,7 +154,6 @@ async fn recovery_is_crash_consistent_at_every_durable_boundary() {
             observed,
             "snapshot compaction at boundary {crash_after} changed state"
         );
-        assert_every_hold_is_backed(&compacted);
         drop(compacted);
 
         // 7. Restart-and-resume: appending the records that never made it
@@ -262,8 +199,6 @@ async fn a_crash_mid_lifecycle_lets_the_same_commands_be_retried_cleanly() {
             terminal,
             "retrying every command after a crash at boundary {crash_after} diverged"
         );
-        assert!(engine.state().ledger.funding_invariant_holds());
-        assert_every_hold_is_backed(&engine);
     }
 }
 
@@ -305,8 +240,6 @@ async fn a_torn_final_write_is_dropped_rather_than_half_applied() {
         intact,
         "a torn tail record must not be partially applied"
     );
-    assert!(engine.state().ledger.funding_invariant_holds());
-    assert_every_hold_is_backed(&engine);
 
     // And the repaired log accepts new work, continuing from the intact
     // prefix rather than from the torn entry.
@@ -323,22 +256,13 @@ async fn a_torn_final_write_is_dropped_rather_than_half_applied() {
         .await
         .unwrap();
     assert_eq!(engine.open_order(order(1, 1)).unwrap().quantity, qty(1));
-    assert!(engine.state().ledger.funding_invariant_holds());
 }
 
 #[tokio::test]
-async fn many_interleaved_trades_conserve_value_across_a_restart() {
+async fn many_interleaved_trades_preserve_the_book_across_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     {
         let mut engine = open(dir.path());
-        engine
-            .submit_committed(deposit(cmd(0, 1), SELLER, BTC, qty(1_000)))
-            .await
-            .unwrap();
-        engine
-            .submit_committed(deposit(cmd(0, 2), BUYER, USD, price(1_000_000)))
-            .await
-            .unwrap();
 
         // Rest a ladder of asks, then sweep it with crossing buys.
         for step in 0..10_u64 {
@@ -366,14 +290,14 @@ async fn many_interleaved_trades_conserve_value_across_a_restart() {
                 ))
                 .await
                 .unwrap();
-            assert!(engine.state().ledger.funding_invariant_holds());
         }
-        assert_every_hold_is_backed(&engine);
     }
 
     let engine = open(dir.path());
-    assert!(engine.state().ledger.funding_invariant_holds());
-    assert_every_hold_is_backed(&engine);
     // Ten 1-lot buys at 105 all cross the ladder's 100..=105 levels.
-    assert_eq!(engine.balance(BUYER, BTC).available, amt(10));
+    assert_eq!(
+        engine.best_ask(MARKET),
+        Some((price(105), u128::from(qty(2))))
+    );
+    assert_eq!(engine.state().open_order_count(), 5);
 }

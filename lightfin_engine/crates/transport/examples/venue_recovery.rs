@@ -6,12 +6,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::UdpSocket;
 use std::num::NonZeroU64;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::mpsc::{self, Sender, SyncSender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use engine::{
-    AccountId, AccountSnapshot, CommittedLog, Engine, EngineConfig, ReadError, VenueConfig,
-};
+use engine::{CommittedLog, Engine, EngineConfig, VenueConfig};
 use lightfin_protocol::{MAX_DATAGRAM_LEN, PrivateEventFrame, encode_private_event};
 use lightfin_transport::{
     MarketDataPublisher, PrivateDataPublisher, RecoveryCursor, ReplayError, UdpServer,
@@ -19,7 +16,6 @@ use lightfin_transport::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-type SnapshotRequest = Sender<std::result::Result<Vec<AccountSnapshot>, ReadError>>;
 const PAGE_RECORDS: NonZeroU64 = NonZeroU64::new(16).unwrap();
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -47,12 +43,11 @@ fn main() -> Result<()> {
         .with_market_data(public)
         .with_private_data(private);
     let listener = UnixListener::bind(socket)?;
-    let (requests, snapshots) = mpsc::sync_channel::<SnapshotRequest>(1);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             if let Err(error) = stream
                 .map_err(Into::into)
-                .and_then(|stream| answer(stream, &log, &requests))
+                .and_then(|stream| answer(stream, &log))
             {
                 eprintln!("recovery request: {error}");
             }
@@ -65,15 +60,6 @@ fn main() -> Result<()> {
     loop {
         let now_millis = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         server.poll(now_millis)?;
-        if let Ok(reply) = snapshots.try_recv() {
-            // Both snapshots run on the engine owner at the same applied sequence.
-            let _ = reply.send(
-                [44, 55]
-                    .into_iter()
-                    .map(|account| server.engine().account_snapshot(AccountId(account)))
-                    .collect(),
-            );
-        }
         if Instant::now() >= next_checkpoint {
             runtime.block_on(server.checkpoint())?;
             next_checkpoint = Instant::now() + CHECKPOINT_INTERVAL;
@@ -82,41 +68,12 @@ fn main() -> Result<()> {
     }
 }
 
-fn answer(
-    mut stream: UnixStream,
-    log: &CommittedLog,
-    requests: &SyncSender<SnapshotRequest>,
-) -> Result<()> {
+fn answer(mut stream: UnixStream, log: &CommittedLog) -> Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut line = String::new();
     BufReader::new(&stream).take(64).read_line(&mut line)?;
     match line.split_whitespace().collect::<Vec<_>>().as_slice() {
-        ["snapshot"] => {
-            let (reply, snapshot) = mpsc::channel();
-            requests.try_send(reply)?;
-            match snapshot.recv_timeout(IO_TIMEOUT)? {
-                Ok(accounts) => {
-                    let sequence = accounts[0].wal_sequence;
-                    let count: usize = accounts.iter().map(|account| account.balances.len()).sum();
-                    writeln!(stream, "snapshot {sequence} {count}")?;
-                    for account in accounts {
-                        for row in account.balances {
-                            writeln!(
-                                stream,
-                                "{} {} {} {}",
-                                account.account.0,
-                                row.asset.0,
-                                row.balance.available,
-                                row.balance.reserved,
-                            )?;
-                        }
-                    }
-                }
-                Err(ReadError::NotCommitted { .. }) => writeln!(stream, "busy")?,
-                Err(error) => return Err(error.into()),
-            }
-        }
         ["replay", sequence] => {
             let cursor = RecoveryCursor::after_record(sequence.parse()?);
             let mut frames = Vec::new();
@@ -157,7 +114,7 @@ fn answer(
                 Err(error) => return Err(error.into()),
             }
         }
-        _ => return Err("expected snapshot or replay request".into()),
+        _ => return Err("expected replay request".into()),
     }
     Ok(())
 }

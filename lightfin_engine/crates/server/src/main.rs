@@ -4,9 +4,9 @@
 //! balance behind a single write-ahead log and a single writer. This binary
 //! wires that engine to its three UDP planes and drives the poll loop:
 //!
-//! - a trusted **command** plane (order entry, funding, health, balance);
+//! - a trusted **command** plane (order entry, market lifecycle, health);
 //! - a best-effort **public market-data** feed (trades, rests, cancels);
-//! - a best-effort **private account** feed (reservations, fills, funding).
+//! - a best-effort **private account** feed (executions and order outcomes).
 //!
 //! The command plane is request/response and only acknowledges a command once
 //! its engine record is committed. The two feeds carry the committed effects
@@ -419,11 +419,9 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
     server.set_leader(false);
     // Committed reads must be confirmed by a consensus ReadIndex before they
     // are served, so a deposed or partitioned leader cannot answer stale.
-    server.set_confirm_reads(true);
     let mut serving = false;
     let mut snapshot_gen = service.shared().installed_snapshot_generation();
     let mut committed_buf: Vec<CommittedEntry> = Vec::new();
-    let mut confirmed_buf: Vec<(u64, u64)> = Vec::new();
 
     let mut idle = idle(args);
     let mut checkpoint = Every::secs(args.checkpoint_secs);
@@ -516,17 +514,6 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
             leader_id,
             leader_addresses.get(&leader_id).copied(),
         );
-
-        // Linearizable committed reads: hand each queued read a ReadIndex, and
-        // feed back confirmations for the transport to serve on a later poll.
-        for token in server.take_unsubmitted_read_tokens() {
-            service.request_read(token);
-        }
-        confirmed_buf.clear();
-        service.drain_confirmed_reads(&mut confirmed_buf);
-        for (token, read_index) in confirmed_buf.drain(..) {
-            server.confirm_read(token, read_index);
-        }
 
         // Apply committed records handed back by the service. A live leader
         // applied these speculatively at propose time; a follower (or a

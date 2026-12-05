@@ -170,10 +170,6 @@ unbounded. The dashboard accepts the equivalent human-readable decimals.
   "definition": {
     "market_id": 42,
     "symbol": "BTC-EUR",
-    "base_asset_id": 1,
-    "base_asset": "BTC",
-    "quote_asset_id": 101,
-    "quote_asset": "EUR",
     "tick_size": "1000000",
     "lot_size": "10000",
     "min_order_size": "100000",

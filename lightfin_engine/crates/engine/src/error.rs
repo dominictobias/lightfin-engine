@@ -1,4 +1,4 @@
-use crate::accounting::{CommandId, MarketId};
+use crate::ids::{CommandId, MarketId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -21,8 +21,6 @@ pub enum Rejection {
     AboveMaximumQuantity,
     #[error("price is outside the market's collar")]
     OutsidePriceCollar,
-    #[error("insufficient available balance")]
-    InsufficientFunds,
     #[error("order id already exists")]
     DuplicateOrder,
     #[error("order not found")]
@@ -39,10 +37,6 @@ pub enum Rejection {
     NotFillable,
     #[error("invalid combination of order type and time in force")]
     InvalidOrderOptions,
-    #[error("amount must be strictly positive")]
-    InvalidAmount,
-    #[error("the amount exceeds an account balance or asset funding limit")]
-    BalanceOverflow,
     #[error("the order exceeds the maker visit or WAL record size limit")]
     OrderWorkLimit,
     #[error("market {0} is paused or retired")]

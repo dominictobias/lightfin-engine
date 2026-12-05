@@ -25,8 +25,8 @@ const (
 	VenueOrderCancelledSbeBlockLength     uint16 = uint16(74)
 	VenueOrderCancelledSbeTemplateID      uint16 = uint16(307)
 	VenueOrderCancelledSbeSchemaID        uint16 = uint16(77)
-	VenueOrderCancelledSbeSchemaVersion   uint16 = uint16(2)
-	VenueOrderCancelledSbeSemanticVersion string = "2.0"
+	VenueOrderCancelledSbeSchemaVersion   uint16 = uint16(3)
+	VenueOrderCancelledSbeSemanticVersion string = "3.0"
 )
 
 func (m *VenueOrderCancelled) SbeBlockLength() uint16 {
@@ -46,11 +46,11 @@ func (m *VenueOrderCancelled) SbeSchemaId() uint16 {
 }
 
 func (m *VenueOrderCancelled) SbeSchemaVersion() uint16 {
-	return uint16(2)
+	return uint16(3)
 }
 
 func (m *VenueOrderCancelled) SbeSemanticVersion() string {
-	return "2.0"
+	return "3.0"
 }
 
 func (m *VenueOrderCancelled) SbeSemanticType() string {

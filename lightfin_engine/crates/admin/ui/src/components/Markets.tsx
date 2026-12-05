@@ -3,16 +3,10 @@ import { type FormEvent, useCallback, useEffect, useState } from 'react'
 import { Badge } from './Badge'
 import { StatusTable } from './StatusTable'
 
-type ClearingMode = 'spot' | 'venue_cleared'
 type MarketStatus = 'active' | 'paused' | 'retired'
 type Definition = {
   market_id: number
   symbol: string
-  clearing: ClearingMode
-  base_asset_id: number
-  base_asset: string
-  quote_asset_id: number
-  quote_asset: string
   tick_size: string
   lot_size: string
   min_order_size: string
@@ -70,32 +64,6 @@ const button =
 const fields = [
   { label: 'Market ID', name: 'market_id', kind: 'integer', max: 65_535 },
   { label: 'Symbol', name: 'symbol', kind: 'text', max: 24 },
-  {
-    label: 'Base asset ID',
-    name: 'base_asset_id',
-    spot: true,
-    kind: 'integer',
-  },
-  {
-    label: 'Base asset',
-    name: 'base_asset',
-    spot: true,
-    kind: 'text',
-    max: 16,
-  },
-  {
-    label: 'Quote asset ID',
-    name: 'quote_asset_id',
-    spot: true,
-    kind: 'integer',
-  },
-  {
-    label: 'Quote asset',
-    name: 'quote_asset',
-    spot: true,
-    kind: 'text',
-    max: 16,
-  },
   { label: 'Tick size', name: 'tick_size', kind: 'decimal' },
   { label: 'Lot size', name: 'lot_size', kind: 'decimal' },
   { label: 'Minimum order size', name: 'min_order_size', kind: 'decimal' },
@@ -134,7 +102,6 @@ function listing(form: HTMLFormElement): Definition {
   })
   return {
     ...Object.fromEntries(values),
-    clearing: data.get('clearing'),
   } as Definition
 }
 
@@ -150,7 +117,6 @@ export function Markets() {
   const [submission, setSubmission] = useState<Submission>()
   const [sending, setSending] = useState(false)
   const [message, setMessage] = useState('')
-  const [clearing, setClearing] = useState<ClearingMode>('spot')
   const refresh = useCallback(async () => {
     try {
       const response = await fetch('/api/markets', {
@@ -262,7 +228,6 @@ export function Markets() {
           headingId="markets-title"
           columns={[
             'Market',
-            'Clearing',
             'Status',
             'Definition',
             ...(view.can_manage ? ['Actions'] : []),
@@ -274,11 +239,6 @@ export function Markets() {
                 {market.symbol}{' '}
                 <span className="text-muted">#{market.market_id}</span>
               </th>
-              <td>
-                {market.clearing === 'venue_cleared'
-                  ? 'Venue-cleared'
-                  : `Spot · ${market.base_asset} / ${market.quote_asset}`}
-              </td>
               <td>
                 <Badge
                   label={market.status}
@@ -299,12 +259,6 @@ export function Markets() {
                   <dl className="mt-2 grid gap-1 text-sm">
                     {fields
                       .slice(2)
-                      .filter(
-                        field =>
-                          field.kind !== 'text' &&
-                          (market.clearing !== 'venue_cleared' ||
-                            !('spot' in field)),
-                      )
                       .map(field => (
                         <div
                           key={field.name}
@@ -392,22 +346,7 @@ export function Markets() {
               className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
               onSubmit={list}
             >
-              <label className="grid gap-1 text-sm text-muted">
-                Clearing
-                <select
-                  name="clearing"
-                  value={clearing}
-                  onChange={event =>
-                    setClearing(event.target.value as ClearingMode)
-                  }
-                  className="w-full rounded-md border border-line bg-canvas px-2.5 py-1.5 text-ink"
-                >
-                  <option value="spot">Spot</option>
-                  <option value="venue_cleared">Venue-cleared</option>
-                </select>
-              </label>
               {fields
-                .filter(field => clearing === 'spot' || !('spot' in field))
                 .map(field => (
                   <label
                     key={field.name}

@@ -10,7 +10,7 @@
 //! messages cross persistent localhost TCP connections, entries are
 //! group-fsynced on each node, and the leader is considered done only when
 //! its quorum commit watermark reaches the last submitted command. Election,
-//! initial venue/funding records, and shutdown are outside the timed interval.
+//! initial venue binding, and shutdown are outside the timed interval.
 //!
 //! Loopback removes production LAN latency, while three WALs sharing one disk
 //! add contention that separate hosts would not have. Treat the result as a
@@ -33,15 +33,12 @@ use std::time::{Duration, Instant};
 use consensus::{DriverConfig, Peer, ReplicaDriver, WalStorage};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use engine::{
-    AccountId, AssetId, Command, CommandId, Engine, EngineConfig, Funding, MarketId, OrderId,
-    OrderType, PlaceOrder, Proposal, ReplicatedLog, SCALE, Side, SyncLevel, TimeInForce,
-    VenueConfig, VenueId, WalTuning,
+    AccountId, Command, CommandId, Engine, EngineConfig, MarketId, OrderId, OrderType, PlaceOrder,
+    Proposal, ReplicatedLog, SCALE, Side, SyncLevel, TimeInForce, VenueConfig, VenueId, WalTuning,
 };
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
-const BTC: AssetId = AssetId(1);
-const USD: AssetId = AssetId(2);
 const MARKET: MarketId = MarketId(1);
 const MAKER: AccountId = AccountId(1);
 const TAKER: AccountId = AccountId(2);
@@ -70,10 +67,6 @@ venue_id = "raft-bench"
 [[market]]
 id = 1
 symbol = "BTC-USD"
-base_asset_id = 1
-base_asset = "BTC"
-quote_asset_id = 2
-quote_asset = "USD"
 tick_size = "0.01"
 lot_size = "0.0001"
 min_order_size = "0.0001"
@@ -162,32 +155,11 @@ struct LocalEngine {
 impl LocalEngine {
     async fn boot(sync: SyncLevel) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(engine_config(root.path(), sync)).unwrap();
-        engine
-            .submit(
-                Command::Deposit(Funding {
-                    cmd_id: CommandId::new(VenueId(0), 1),
-                    account: MAKER,
-                    asset: BTC,
-                    amount: u128::MAX / 4,
-                }),
-                0,
-            )
-            .unwrap();
-        engine
-            .submit(
-                Command::Deposit(Funding {
-                    cmd_id: CommandId::new(VenueId(0), 2),
-                    account: TAKER,
-                    asset: USD,
-                    amount: u128::MAX / 4,
-                }),
-                0,
-            )
-            .unwrap()
-            .confirm()
-            .await
-            .unwrap();
+        let engine = Engine::open(engine_config(root.path(), sync)).unwrap();
+        let binding = engine.applied_through();
+        while engine.commit_sequence() < binding {
+            tokio::task::yield_now().await;
+        }
         Self {
             engine,
             _root: root,
@@ -371,7 +343,6 @@ impl Cluster {
         // Commit the venue binding proposed while the leader engine opened.
         let binding = cluster.leader.engine.as_ref().unwrap().applied_through();
         cluster.drive_until(binding).await;
-        cluster.fund().await;
         cluster
     }
 
@@ -380,34 +351,6 @@ impl Cluster {
             self.leader.pump().await;
             tokio::task::yield_now().await;
         }
-    }
-
-    async fn fund(&mut self) {
-        let engine = self.leader.engine.as_mut().unwrap();
-        let maker = engine
-            .submit(
-                Command::Deposit(Funding {
-                    cmd_id: CommandId::new(VenueId(0), 1),
-                    account: MAKER,
-                    asset: BTC,
-                    amount: u128::MAX / 4,
-                }),
-                0,
-            )
-            .unwrap();
-        let taker = engine
-            .submit(
-                Command::Deposit(Funding {
-                    cmd_id: CommandId::new(VenueId(0), 2),
-                    account: TAKER,
-                    asset: USD,
-                    amount: u128::MAX / 4,
-                }),
-                0,
-            )
-            .unwrap();
-        debug_assert!(maker.sequence < taker.sequence);
-        self.drive_until(taker.sequence).await;
     }
 
     async fn run(&mut self, commands: u64) {
@@ -513,7 +456,7 @@ impl DecoupledCluster {
             driver.shutdown().await;
         });
 
-        let mut cluster = Self {
+        let cluster = Self {
             _root: root,
             engine,
             committed,
@@ -526,11 +469,9 @@ impl DecoupledCluster {
             run_commands: 0,
         };
 
-        // Commit the venue binding proposed while the leader engine opened, and
-        // the two funding deposits, by waiting on the self-pumping watermark.
+        // Commit the venue binding using the self-pumping watermark.
         let binding = cluster.engine.applied_through();
         cluster.wait_committed(binding).await;
-        cluster.fund().await;
         cluster
     }
 
@@ -543,35 +484,6 @@ impl DecoupledCluster {
                 "timed out waiting for commit watermark"
             );
         }
-    }
-
-    async fn fund(&mut self) {
-        let maker = self
-            .engine
-            .submit(
-                Command::Deposit(Funding {
-                    cmd_id: CommandId::new(VenueId(0), 1),
-                    account: MAKER,
-                    asset: BTC,
-                    amount: u128::MAX / 4,
-                }),
-                0,
-            )
-            .unwrap();
-        let taker = self
-            .engine
-            .submit(
-                Command::Deposit(Funding {
-                    cmd_id: CommandId::new(VenueId(0), 2),
-                    account: TAKER,
-                    asset: USD,
-                    amount: u128::MAX / 4,
-                }),
-                0,
-            )
-            .unwrap();
-        debug_assert!(maker.sequence < taker.sequence);
-        self.wait_committed(taker.sequence).await;
     }
 
     async fn run(&mut self, commands: u64) {

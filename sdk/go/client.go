@@ -102,18 +102,14 @@ func requests(data []byte) (items []item, venue uint32, first uint64, err error)
 			id = v
 		case *sbe.Cancel:
 			id = v
-		case *sbe.Deposit:
-			id = v
-		case *sbe.Withdraw:
-			id = v
+
 		case *sbe.ListMarket:
 			id = v
 		case *sbe.SetMarketStatus:
 			id = v
 		case *sbe.HealthRequest:
 			id = v
-		case *sbe.BalanceRequest:
-			id = v
+
 		default:
 			return nil, 0, 0, errors.New("expected a request")
 		}
@@ -145,7 +141,7 @@ func requests(data []byte) (items []item, venue uint32, first uint64, err error)
 	return items, venue, first, nil
 }
 func readRequest(k uint16) bool {
-	return k == sbe.HealthRequestSbeTemplateID || k == sbe.BalanceRequestSbeTemplateID
+	return k == sbe.HealthRequestSbeTemplateID
 }
 
 // Exchange accepts one unsequenced read or a contiguous batch of already identified commands.
@@ -271,16 +267,15 @@ func matches(request, reply uint16) bool {
 	switch request {
 	case sbe.HealthRequestSbeTemplateID:
 		return reply == sbe.HealthResponseSbeTemplateID
-	case sbe.BalanceRequestSbeTemplateID:
-		return reply == sbe.BalanceResponseSbeTemplateID
+
 	case sbe.PlaceSbeTemplateID:
 		return reply == sbe.CommittedPlacedSbeTemplateID || reply == sbe.CommittedRejectedSbeTemplateID
 	case sbe.ListMarketSbeTemplateID, sbe.SetMarketStatusSbeTemplateID:
 		return reply == sbe.CommittedMarketChangedSbeTemplateID || reply == sbe.CommittedRejectedSbeTemplateID
 	case sbe.CancelSbeTemplateID:
-		return reply == sbe.CommittedCancelledSbeTemplateID || reply == sbe.CommittedVenueCancelledSbeTemplateID || reply == sbe.CommittedRejectedSbeTemplateID
+		return reply == sbe.CommittedVenueCancelledSbeTemplateID || reply == sbe.CommittedRejectedSbeTemplateID
 	default:
-		return reply == sbe.CommittedFundedSbeTemplateID || reply == sbe.CommittedRejectedSbeTemplateID
+		return false
 	}
 }
 func (c *Client) send(items []item, buf []byte) error {
@@ -335,23 +330,6 @@ func (c *Client) Health(ctx context.Context) (*sbe.HealthResponse, error) {
 	}
 	return m.(*sbe.HealthResponse), nil
 }
-func (c *Client) Balance(ctx context.Context, account uint64, asset uint32) (*sbe.BalanceResponse, error) {
-	b := c.readBatch()
-	appendRequest(b, new(sbe.BalanceRequest)).SetAccountId(account).SetAssetId(asset)
-	v, err := c.Exchange(ctx, b.Bytes())
-	if err != nil {
-		return nil, err
-	}
-	m, err := Decode(v[0])
-	if err != nil {
-		return nil, err
-	}
-	r := m.(*sbe.BalanceResponse)
-	if r.AccountId() != account || r.AssetId() != asset {
-		return nil, errors.New("balance response coordinates differ")
-	}
-	return r, nil
-}
 
 // Do decodes all ordered replies from one batch.
 func (c *Client) Do(ctx context.Context, b *Batch) ([]Message, error) {
@@ -382,15 +360,14 @@ func ReplyCapacity(data []byte) (int, error) {
 		case sbe.PlaceSbeTemplateID:
 			size = sbe.CommittedPlacedSbeBlockLength
 		case sbe.CancelSbeTemplateID:
-			size = sbe.CommittedCancelledSbeBlockLength
+			size = sbe.CommittedVenueCancelledSbeBlockLength
 		case sbe.ListMarketSbeTemplateID, sbe.SetMarketStatusSbeTemplateID:
 			size = sbe.CommittedMarketChangedSbeBlockLength
 		case sbe.HealthRequestSbeTemplateID:
 			size = sbe.HealthResponseSbeBlockLength
-		case sbe.BalanceRequestSbeTemplateID:
-			size = sbe.BalanceResponseSbeBlockLength
+
 		default:
-			size = sbe.CommittedFundedSbeBlockLength
+			return 0, errors.New("unexpected request in batch")
 		}
 		total += BodyOffset + int(max(size, sbe.CommittedRejectedSbeBlockLength))
 	}

@@ -16,7 +16,7 @@ and symbol for each combination of underlying, expiration, strike, and right.
 
 | Field | Where it goes |
 | --- | --- |
-| Market ID, symbol, and clearing mode | List with `ListMarket.definition` and `clearing = VenueCleared`, or bootstrap with `clearing = "venue_cleared"`. Omit the spot asset fields in TOML. Send zero asset IDs and zero-filled asset symbols in SBE. |
+| Market ID and symbol | List with `ListMarket.definition` or define a bootstrap market in the venue TOML. |
 | Price tick and collar, quantity lot and limits, book capacity | Set `tickSize`, `minPrice`, `maxPrice`, `lotSize`, `minOrderSize`, `maxOrderQuantity`, `maxOrders`, and `maxPriceLevels` for the contract's order units. Price and quantity fields use integers scaled by 1e8. A premium tick of 0.05 is `5000000` and a lot of one contract is `100000000`. TOML takes decimal values. |
 | Contract terms | Keep the multiplier, price quotation, underlying, collateral and settlement assets, and product-specific rules below in the venue specification. |
 
@@ -169,7 +169,7 @@ venue's instrument specification by market ID. [Private account state plane](pro
    cursor. Page from `RecoveryCursor::after_record(batch.through)` even when
    the page contains zero private events. Replay through the first buffered
    live record used for handoff, skip covered events, then resume applying
-   complete consecutive live records as checked by packet sequence. [Snapshot-to-live recovery example](../../venue_go_example/README.md#recover-a-private-balance-projection)
+   complete consecutive live records as checked by packet sequence. [Venue ledger recovery example](../../venue_go_example/README.md#recover-the-venue-ledger)
 3. If replay returns `CursorUnavailable`, bridge the gap from archived
    committed executions and command outcomes or restore a reconciled venue
    checkpoint that covers it and resume from its completed WAL record.

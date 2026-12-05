@@ -53,33 +53,13 @@ macro_rules! encode {
     }}
 }
 
-fn put_amount<'a, P: sbe::Writer<'a> + Default>(
-    mut field: sbe::amount_codec::AmountEncoder<P>,
-    value: u128,
-) -> P {
-    field.lo(value as u64).hi((value >> 64) as u64);
-    field.parent().expect("attached amount")
-}
-fn amount<'a, P: sbe::Reader<'a> + sbe::ActingVersion + Default>(
-    field: sbe::amount_codec::AmountDecoder<P>,
-) -> u128 {
-    u128::from(field.lo()) | (u128::from(field.hi()) << 64)
-}
-
 fn put_market<'a, P: sbe::Writer<'a> + Default>(
     mut field: sbe::market_definition_codec::MarketDefinitionEncoder<P>,
     v: MarketDefinition,
 ) -> Result<(), CodecError> {
     market_name(&v.symbol)?;
-    market_name(&v.base_asset)?;
-    market_name(&v.quote_asset)?;
     field.market_id(v.market_id);
-    field.clearing((v.clearing as u8).into());
     field.symbol(&v.symbol);
-    field.base_asset_id(v.base_asset_id);
-    field.base_symbol(&v.base_asset);
-    field.quote_asset_id(v.quote_asset_id);
-    field.quote_symbol(&v.quote_asset);
     field.tick_size(v.tick_size);
     field.lot_size(v.lot_size);
     field.min_order_size(v.min_order_size);
@@ -96,12 +76,7 @@ fn market<'a, P: sbe::Reader<'a> + sbe::ActingVersion + Default>(
 ) -> Result<MarketDefinition, CodecError> {
     let definition = MarketDefinition {
         market_id: field.market_id(),
-        clearing: ClearingMode::try_from(field.clearing() as u8)?,
         symbol: field.symbol(),
-        base_asset_id: field.base_asset_id(),
-        base_asset: field.base_symbol(),
-        quote_asset_id: field.quote_asset_id(),
-        quote_asset: field.quote_symbol(),
         tick_size: field.tick_size(),
         lot_size: field.lot_size(),
         min_order_size: field.min_order_size(),
@@ -112,8 +87,6 @@ fn market<'a, P: sbe::Reader<'a> + sbe::ActingVersion + Default>(
         max_price_levels: field.max_price_levels(),
     };
     market_name(&definition.symbol)?;
-    market_name(&definition.base_asset)?;
-    market_name(&definition.quote_asset)?;
     Ok(definition)
 }
 
@@ -160,20 +133,6 @@ pub fn encode_request(frame: &Frame<Request>, output: &mut [u8]) -> Result<usize
             e.order_sequence(v.order_sequence);
             e.account_id(v.account_id);
         }),
-        Request::Deposit(v) => encode!(output, deposit_codec, DepositEncoder, |e| {
-            e.venue_id(frame.venue_id);
-            e.sequence(frame.sequence);
-            e.account_id(v.account_id);
-            e.asset_id(v.asset_id);
-            put_amount(e.amount_encoder(), v.amount);
-        }),
-        Request::Withdraw(v) => encode!(output, withdraw_codec, WithdrawEncoder, |e| {
-            e.venue_id(frame.venue_id);
-            e.sequence(frame.sequence);
-            e.account_id(v.account_id);
-            e.asset_id(v.asset_id);
-            put_amount(e.amount_encoder(), v.amount);
-        }),
         Request::ListMarket(v) => encode!(output, list_market_codec, ListMarketEncoder, |e| {
             e.venue_id(frame.venue_id);
             e.sequence(frame.sequence);
@@ -193,12 +152,6 @@ pub fn encode_request(frame: &Frame<Request>, output: &mut [u8]) -> Result<usize
         Request::Health => encode!(output, health_request_codec, HealthRequestEncoder, |e| {
             e.venue_id(frame.venue_id);
             e.sequence(frame.sequence);
-        }),
-        Request::Balance(v) => encode!(output, balance_request_codec, BalanceRequestEncoder, |e| {
-            e.venue_id(frame.venue_id);
-            e.sequence(frame.sequence);
-            e.account_id(v.account_id);
-            e.asset_id(v.asset_id);
         }),
     }
 }
@@ -238,47 +191,12 @@ pub fn decode_request(input: &[u8]) -> Result<Frame<Request>, CodecError> {
                 }),
             })
         }
-        sbe::deposit_codec::SBE_TEMPLATE_ID => {
-            let d = decoder!(h, deposit_codec, DepositDecoder);
-            Ok(Frame {
-                venue_id: d.venue_id(),
-                sequence: d.sequence(),
-                message: Request::Deposit(Funding {
-                    account_id: d.account_id(),
-                    asset_id: d.asset_id(),
-                    amount: amount(d.amount_decoder()),
-                }),
-            })
-        }
-        sbe::withdraw_codec::SBE_TEMPLATE_ID => {
-            let d = decoder!(h, withdraw_codec, WithdrawDecoder);
-            Ok(Frame {
-                venue_id: d.venue_id(),
-                sequence: d.sequence(),
-                message: Request::Withdraw(Funding {
-                    account_id: d.account_id(),
-                    asset_id: d.asset_id(),
-                    amount: amount(d.amount_decoder()),
-                }),
-            })
-        }
         sbe::health_request_codec::SBE_TEMPLATE_ID => {
             let d = decoder!(h, health_request_codec, HealthRequestDecoder);
             Ok(Frame {
                 venue_id: d.venue_id(),
                 sequence: d.sequence(),
                 message: Request::Health,
-            })
-        }
-        sbe::balance_request_codec::SBE_TEMPLATE_ID => {
-            let d = decoder!(h, balance_request_codec, BalanceRequestDecoder);
-            Ok(Frame {
-                venue_id: d.venue_id(),
-                sequence: d.sequence(),
-                message: Request::Balance(BalanceQuery {
-                    account_id: d.account_id(),
-                    asset_id: d.asset_id(),
-                }),
             })
         }
         sbe::list_market_codec::SBE_TEMPLATE_ID => {
@@ -334,25 +252,6 @@ pub fn encode_response(frame: &Frame<Response>, output: &mut [u8]) -> Result<usi
             outcome:
                 Outcome::Cancelled {
                     order_sequence,
-                    released_amount,
-                },
-        } => encode!(
-            output,
-            committed_cancelled_codec,
-            CommittedCancelledEncoder,
-            |e| {
-                e.venue_id(frame.venue_id);
-                e.sequence(frame.sequence);
-                e.wal_sequence(wal_sequence);
-                e.order_sequence(order_sequence);
-                put_amount(e.released_amount_encoder(), released_amount);
-            }
-        ),
-        Response::Committed {
-            wal_sequence,
-            outcome:
-                Outcome::VenueCancelled {
-                    order_sequence,
                     cancelled_quantity,
                 },
         } => encode!(
@@ -365,20 +264,6 @@ pub fn encode_response(frame: &Frame<Response>, output: &mut [u8]) -> Result<usi
                 e.wal_sequence(wal_sequence);
                 e.order_sequence(order_sequence);
                 e.cancelled_quantity(cancelled_quantity);
-            }
-        ),
-        Response::Committed {
-            wal_sequence,
-            outcome: Outcome::Funded { available_after },
-        } => encode!(
-            output,
-            committed_funded_codec,
-            CommittedFundedEncoder,
-            |e| {
-                e.venue_id(frame.venue_id);
-                e.sequence(frame.sequence);
-                e.wal_sequence(wal_sequence);
-                put_amount(e.available_after_encoder(), available_after);
             }
         ),
         Response::Committed {
@@ -454,20 +339,6 @@ pub fn encode_response(frame: &Frame<Response>, output: &mut [u8]) -> Result<usi
             e.term(v.term);
             e.leader_id(v.leader_id);
         }),
-        Response::Balance(v) => encode!(
-            output,
-            balance_response_codec,
-            BalanceResponseEncoder,
-            |e| {
-                e.venue_id(frame.venue_id);
-                e.sequence(frame.sequence);
-                e.wal_sequence(v.wal_sequence);
-                e.account_id(v.account_id);
-                e.asset_id(v.asset_id);
-                e = put_amount(e.available_encoder(), v.available);
-                put_amount(e.reserved_encoder(), v.reserved);
-            }
-        ),
         Response::ProtocolError(v) => {
             encode!(output, protocol_error_codec, ProtocolErrorEncoder, |e| {
                 e.venue_id(frame.venue_id);
@@ -496,20 +367,6 @@ pub fn decode_response(input: &[u8]) -> Result<Frame<Response>, CodecError> {
                 },
             })
         }
-        sbe::committed_cancelled_codec::SBE_TEMPLATE_ID => {
-            let d = decoder!(h, committed_cancelled_codec, CommittedCancelledDecoder);
-            Ok(Frame {
-                venue_id: d.venue_id(),
-                sequence: d.sequence(),
-                message: Response::Committed {
-                    wal_sequence: d.wal_sequence(),
-                    outcome: Outcome::Cancelled {
-                        order_sequence: d.order_sequence(),
-                        released_amount: amount(d.released_amount_decoder()),
-                    },
-                },
-            })
-        }
         sbe::committed_venue_cancelled_codec::SBE_TEMPLATE_ID => {
             let d = decoder!(
                 h,
@@ -521,22 +378,9 @@ pub fn decode_response(input: &[u8]) -> Result<Frame<Response>, CodecError> {
                 sequence: d.sequence(),
                 message: Response::Committed {
                     wal_sequence: d.wal_sequence(),
-                    outcome: Outcome::VenueCancelled {
+                    outcome: Outcome::Cancelled {
                         order_sequence: d.order_sequence(),
                         cancelled_quantity: d.cancelled_quantity(),
-                    },
-                },
-            })
-        }
-        sbe::committed_funded_codec::SBE_TEMPLATE_ID => {
-            let d = decoder!(h, committed_funded_codec, CommittedFundedDecoder);
-            Ok(Frame {
-                venue_id: d.venue_id(),
-                sequence: d.sequence(),
-                message: Response::Committed {
-                    wal_sequence: d.wal_sequence(),
-                    outcome: Outcome::Funded {
-                        available_after: amount(d.available_after_decoder()),
                     },
                 },
             })
@@ -594,20 +438,6 @@ pub fn decode_response(input: &[u8]) -> Result<Frame<Response>, CodecError> {
                     wal_flushes: d.wal_flushes(),
                     term: d.term(),
                     leader_id: d.leader_id(),
-                }),
-            })
-        }
-        sbe::balance_response_codec::SBE_TEMPLATE_ID => {
-            let d = decoder!(h, balance_response_codec, BalanceResponseDecoder);
-            Ok(Frame {
-                venue_id: d.venue_id(),
-                sequence: d.sequence(),
-                message: Response::Balance(BalanceSnapshot {
-                    wal_sequence: d.wal_sequence(),
-                    account_id: d.account_id(),
-                    asset_id: d.asset_id(),
-                    available: amount(d.available_decoder()),
-                    reserved: amount(d.reserved_decoder()),
                 }),
             })
         }
@@ -816,84 +646,6 @@ pub fn encode_private_event(
     output: &mut [u8],
 ) -> Result<usize, CodecError> {
     match frame.event {
-        AccountEvent::Reserved {
-            account_id,
-            order_venue_id,
-            order_sequence,
-            reservation_id,
-            asset_id,
-            amount,
-        } => encode!(output, reserved_codec, ReservedEncoder, |e| {
-            e.stream_epoch(frame.stream_epoch);
-            e.packet_sequence(frame.packet_sequence);
-            e.wal_sequence(frame.wal_sequence);
-            e.event_index(frame.event_index);
-            e.event_count(frame.event_count);
-            e.account_id(account_id);
-            e.order_venue_id(order_venue_id);
-            e.order_sequence(order_sequence);
-            e.reservation_id(reservation_id);
-            e.asset_id(asset_id);
-            put_amount(e.amount_encoder(), amount);
-        }),
-        AccountEvent::Released {
-            account_id,
-            order_venue_id,
-            order_sequence,
-            reservation_id,
-            asset_id,
-            amount,
-        } => encode!(output, released_codec, ReleasedEncoder, |e| {
-            e.stream_epoch(frame.stream_epoch);
-            e.packet_sequence(frame.packet_sequence);
-            e.wal_sequence(frame.wal_sequence);
-            e.event_index(frame.event_index);
-            e.event_count(frame.event_count);
-            e.account_id(account_id);
-            e.order_venue_id(order_venue_id);
-            e.order_sequence(order_sequence);
-            e.reservation_id(reservation_id);
-            e.asset_id(asset_id);
-            put_amount(e.amount_encoder(), amount);
-        }),
-        AccountEvent::Fill {
-            account_id,
-            order_venue_id,
-            order_sequence,
-            counterparty_venue_id,
-            counterparty_order_sequence,
-            market_id,
-            side,
-            liquidity,
-            debited_asset_id,
-            credited_asset_id,
-            debited_amount,
-            credited_amount,
-            price,
-            quantity,
-            executed_at_millis,
-        } => encode!(output, fill_codec, FillEncoder, |e| {
-            e.stream_epoch(frame.stream_epoch);
-            e.packet_sequence(frame.packet_sequence);
-            e.wal_sequence(frame.wal_sequence);
-            e.event_index(frame.event_index);
-            e.event_count(frame.event_count);
-            e.account_id(account_id);
-            e.order_venue_id(order_venue_id);
-            e.order_sequence(order_sequence);
-            e.counterparty_venue_id(counterparty_venue_id);
-            e.counterparty_order_sequence(counterparty_order_sequence);
-            e.market_id(market_id);
-            e.side((side as u8).into());
-            e.liquidity((liquidity as u8).into());
-            e.debited_asset_id(debited_asset_id);
-            e.credited_asset_id(credited_asset_id);
-            e = put_amount(e.debited_amount_encoder(), debited_amount);
-            e = put_amount(e.credited_amount_encoder(), credited_amount);
-            e.price(price);
-            e.quantity(quantity);
-            e.executed_at_millis(executed_at_millis);
-        }),
         AccountEvent::VenueExecution {
             fill_index,
             market_id,
@@ -1011,118 +763,11 @@ pub fn encode_private_event(
                 e.detail(detail);
             }
         ),
-        AccountEvent::Funding {
-            account_id,
-            asset_id,
-            direction,
-            amount,
-        } => encode!(output, funding_event_codec, FundingEventEncoder, |e| {
-            e.stream_epoch(frame.stream_epoch);
-            e.packet_sequence(frame.packet_sequence);
-            e.wal_sequence(frame.wal_sequence);
-            e.event_index(frame.event_index);
-            e.event_count(frame.event_count);
-            e.account_id(account_id);
-            e.asset_id(asset_id);
-            e.direction((direction as u8).into());
-            put_amount(e.amount_encoder(), amount);
-        }),
     }
 }
 pub fn decode_private_event(input: &[u8]) -> Result<PrivateEventFrame, CodecError> {
     let h = header(input)?;
     match h.template_id() {
-        sbe::reserved_codec::SBE_TEMPLATE_ID => {
-            let d = decoder!(h, reserved_codec, ReservedDecoder);
-            if d.event_index() >= d.event_count() {
-                return Err(CodecError::InvalidField);
-            }
-            Ok(PrivateEventFrame {
-                stream_epoch: d.stream_epoch(),
-                packet_sequence: d.packet_sequence(),
-                wal_sequence: d.wal_sequence(),
-                event_index: d.event_index(),
-                event_count: d.event_count(),
-                event: AccountEvent::Reserved {
-                    account_id: d.account_id(),
-                    order_venue_id: d.order_venue_id(),
-                    order_sequence: d.order_sequence(),
-                    reservation_id: d.reservation_id(),
-                    asset_id: d.asset_id(),
-                    amount: amount(d.amount_decoder()),
-                },
-            })
-        }
-        sbe::released_codec::SBE_TEMPLATE_ID => {
-            let d = decoder!(h, released_codec, ReleasedDecoder);
-            if d.event_index() >= d.event_count() {
-                return Err(CodecError::InvalidField);
-            }
-            Ok(PrivateEventFrame {
-                stream_epoch: d.stream_epoch(),
-                packet_sequence: d.packet_sequence(),
-                wal_sequence: d.wal_sequence(),
-                event_index: d.event_index(),
-                event_count: d.event_count(),
-                event: AccountEvent::Released {
-                    account_id: d.account_id(),
-                    order_venue_id: d.order_venue_id(),
-                    order_sequence: d.order_sequence(),
-                    reservation_id: d.reservation_id(),
-                    asset_id: d.asset_id(),
-                    amount: amount(d.amount_decoder()),
-                },
-            })
-        }
-        sbe::fill_codec::SBE_TEMPLATE_ID => {
-            let d = decoder!(h, fill_codec, FillDecoder);
-            if d.event_index() >= d.event_count() {
-                return Err(CodecError::InvalidField);
-            }
-            Ok(PrivateEventFrame {
-                stream_epoch: d.stream_epoch(),
-                packet_sequence: d.packet_sequence(),
-                wal_sequence: d.wal_sequence(),
-                event_index: d.event_index(),
-                event_count: d.event_count(),
-                event: AccountEvent::Fill {
-                    account_id: d.account_id(),
-                    order_venue_id: d.order_venue_id(),
-                    order_sequence: d.order_sequence(),
-                    counterparty_venue_id: d.counterparty_venue_id(),
-                    counterparty_order_sequence: d.counterparty_order_sequence(),
-                    market_id: d.market_id(),
-                    side: Side::try_from(d.side() as u8)?,
-                    liquidity: LiquidityRole::try_from(d.liquidity() as u8)?,
-                    debited_asset_id: d.debited_asset_id(),
-                    credited_asset_id: d.credited_asset_id(),
-                    debited_amount: amount(d.debited_amount_decoder()),
-                    credited_amount: amount(d.credited_amount_decoder()),
-                    price: d.price(),
-                    quantity: d.quantity(),
-                    executed_at_millis: d.executed_at_millis(),
-                },
-            })
-        }
-        sbe::funding_event_codec::SBE_TEMPLATE_ID => {
-            let d = decoder!(h, funding_event_codec, FundingEventDecoder);
-            if d.event_index() >= d.event_count() {
-                return Err(CodecError::InvalidField);
-            }
-            Ok(PrivateEventFrame {
-                stream_epoch: d.stream_epoch(),
-                packet_sequence: d.packet_sequence(),
-                wal_sequence: d.wal_sequence(),
-                event_index: d.event_index(),
-                event_count: d.event_count(),
-                event: AccountEvent::Funding {
-                    account_id: d.account_id(),
-                    asset_id: d.asset_id(),
-                    direction: FundingDirection::try_from(d.direction() as u8)?,
-                    amount: amount(d.amount_decoder()),
-                },
-            })
-        }
         sbe::venue_execution_codec::SBE_TEMPLATE_ID => {
             let d = decoder!(h, venue_execution_codec, VenueExecutionDecoder);
             if d.event_index() >= d.event_count() {

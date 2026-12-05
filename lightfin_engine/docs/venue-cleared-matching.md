@@ -1,28 +1,44 @@
 # Matching for venue-cleared instruments
 
-Lightfin sequences and matches venue-cleared orders in the same price-time
-book used for spot. The venue owns pre-trade authorization, positions,
-collateral, contract economics, and settlement.
+Lightfin sequences and matches orders in a price-time book. Venue clearing
+works for spot and derivatives. In this mode the venue owns pre-trade
+authorization, user balances, positions, collateral, fees, and settlement.
 
 ## Configure a market
 
-Set `clearing = "venue_cleared"` in the bootstrap market definition or
-select venue clearing in a live `ListMarket` request. For bootstrap TOML,
-omit the spot asset fields. For SBE listings, use zero asset IDs and
-zero-filled asset symbols. Market catalog updates carry the clearing mode.
+List a market in the bootstrap TOML or with a sequenced `ListMarket`
+command. Keep the instrument's assets and settlement rules in the venue's
+market catalog, keyed by Lightfin market ID.
 
-Prices and contract quantities use the same 1e8 scale as spot. Tick size,
-lot size, price protection, quantity and work limits, time in force and
-self-trade prevention apply to both modes. Spot markets also require an
-exact quote amount at each tick and lot. The venue defines the contract
-multiplier and price conventions.
+Prices and quantities use a 1e8 scale. Lightfin enforces tick size, lot
+size, price protection, quantity and work limits, time in force and
+self-trade prevention. The venue defines price and quantity conventions.
 
 Submit `Place` and `Cancel` from a trusted gateway with the `trading`
 grant. Submitting a venue-cleared order represents the gateway's risk
 authorization. Lightfin verifies gateway identity and order ownership,
-then journals the book transition and command outcome. Spot records also
-carry the ledger effects. Account snapshots provide the committed open
-order, its remaining quantity and priority, and a hold for spot orders.
+then journals the book transition and command outcome. Map venue trading
+accounts to stable `u64` account IDs for order ownership and self-trade
+prevention. The venue can use its own IDs and account structure in its ledger.
+Account snapshots provide committed open orders, their remaining quantities
+and priorities.
+
+## Settle spot trades in the venue ledger
+
+Authorize the order and reserve buying power or inventory under the venue's
+risk rules before submitting it. On each committed
+`VenueExecution`, identify the buyer and seller from `aggressorSide`, look
+up the base and quote assets by market ID, and post both legs at the matched
+price and quantity. Debit quote and credit base for the buyer, and debit
+base and credit quote for the seller. Apply the venue's precision, rounding,
+and maker and taker fee rules. The venue's ledger is authoritative for user
+balances, deposits, and withdrawals.
+
+Lightfin keeps order and execution state for these markets. The venue stores
+balances and holds, and handles ledger calls before order entry or after
+commit. If posting falls behind, keep affected funds reserved until the
+committed record has been applied. Serialize reservations with withdrawals
+and other activity that can spend the same balances.
 
 ## Venue exposure and command lifecycle
 
@@ -34,8 +50,8 @@ concurrent submissions see exposure already reserved by pending commands.
 
 | Transition | Venue action |
 | --- | --- |
-| Submit a place | Authorize against positions and working orders. Reserve for the full requested exposure under the order's price protection and persist the command before sending it. |
-| Commit a full or partial fill | Apply each execution once. Convert the filled portion of each order's reservation into position exposure and retain the working reservation for the actual resting remainder. Apply all effects from the WAL record and advance the replay cursor in one transaction. |
+| Submit a place | Authorize against balances, positions, and working orders as applicable. Reserve for the full requested exposure under the order's price protection and persist the command before sending it. |
+| Commit a full or partial fill | Apply each execution once. Settle the filled portion or convert it to position exposure and retain the working reservation for the actual resting remainder. Apply all effects from the WAL record and advance the replay cursor in one transaction. |
 | Commit a rejected place or a terminal placement remainder | Release the unused reservation. For IOC, FOK and self-trade-prevention dispositions, account for any committed fills before releasing the quantity that did not rest. |
 | Send a cancel | Keep the working reservation until the outcome is known. Apply any fills sequenced before the cancel, then release the cancelled remainder on a committed cancellation. A rejected cancel leaves the recorded order history authoritative. |
 | Send an amend or cancel-replace | When atomic amendment is available, preauthorize the replacement while retaining coverage for the original. Reserve enough for every reachable outcome, including fills of the old order before the amend is sequenced. On success, use the committed fills and actual remainder to resize the reservation. On rejection, release the extra reservation and reconcile the original against intervening fills. |
@@ -44,8 +60,8 @@ concurrent submissions see exposure already reserved by pending commands.
 Treat a command acknowledgement as a receipt for its durable outcome. The
 venue can record that receipt separately and apply risk and position changes
 in committed feed order. This prevents an acknowledgement arriving ahead of
-earlier fills from releasing their collateral. The venue's own positions,
-margin, funding, exercise, and settlement records remain authoritative.
+earlier fills from releasing their collateral. The venue's own balances,
+positions, margin, funding, exercise, and settlement records remain authoritative.
 
 ## Execution identity and reconciliation
 
@@ -60,8 +76,6 @@ with the command identity, disposition, and filled and resting quantities.
 `VenueOrderCancelled` identifies the command and cancelled quantity.
 `CommandRejected` records the reason and the command identity. Resolve
 a rejected place or cancel against the persisted outgoing command.
-Spot fill reports retain their existing maker/taker index layout
-`2*i + 1` and `2*i + 2` for fill ordinal `i`.
 
 Namespace persisted keys by WAL history when consuming multiple engines or
 reseeding a cluster. A Raft leadership change preserves that history. Stream
@@ -75,7 +89,7 @@ fills before resuming. An open-order snapshot alone cannot reconstruct those
 fills.
 
 The [three-node Raft tests](../crates/consensus/tests/cluster.rs) verify
-that a new leader replays identical spot and venue-cleared executions at
+that a new leader replays identical executions at
 the original coordinates and returns the original receipt when the
 gateway retries the sweep.
 

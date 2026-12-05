@@ -1,20 +1,15 @@
 //! Durable private account effects for venue-owned projections.
 //!
 //! Every event is derived only from its source WAL record. Live publication
-//! and cold replay therefore share one interpretation, and a consumer can
-//! apply `(wal_sequence, event_index)` idempotently without reproducing the
-//! engine's accounting rules.
+//! and cold replay share an interpretation. Consumers can apply events
+//! idempotently using `(wal_sequence, event_index)` within one WAL history.
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 
-use engine::Amount;
 use engine::matching::OrderSide;
-use engine::record::{PlacedRecord, Record, SpotPlacement};
-use engine::state::quote_amount;
-use lightfin_protocol::{
-    self as wire, AccountEvent, FundingDirection, LiquidityRole, PrivateEventFrame,
-};
+use engine::record::Record;
+use lightfin_protocol::{self as wire, AccountEvent, PrivateEventFrame};
 use thiserror::Error;
 
 use crate::feed_batch::FeedBatch;
@@ -170,10 +165,8 @@ impl PrivateDataPublisher {
 
 /// Visits the private effects of one record in canonical order.
 ///
-/// Spot placements emit the reservation, maker/taker fill pairs, and any
-/// collateral release. Venue-cleared placements emit executions in fill
-/// order followed by the placement outcome. Apply the full `event_count`
-/// atomically.
+/// Placement records emit executions in fill order followed by the outcome.
+/// Apply all events in the record atomically.
 pub fn visit_private_events(
     record: &Record,
     mut visitor: impl FnMut(u32, u32, AccountEvent),
@@ -186,75 +179,48 @@ pub fn visit_private_events(
     };
     match record {
         Record::Placed(placed) => {
-            if let Some(spot) = placed.settlement {
-                visit_spot_placement(placed, spot, &mut emit);
-            } else {
-                let mut filled_quantity = 0;
-                for (fill_index, fill) in placed.fills.iter().enumerate() {
-                    filled_quantity += fill.quantity;
-                    emit(AccountEvent::VenueExecution {
-                        fill_index: fill_index as u32,
-                        market_id: placed.market_id.0,
-                        maker_venue_id: fill.maker_order_id.venue.0,
-                        maker_order_sequence: fill.maker_order_id.sequence,
-                        maker_account_id: fill.maker_account.0,
-                        taker_venue_id: placed.order_id.venue.0,
-                        taker_order_sequence: placed.order_id.sequence,
-                        taker_account_id: placed.account.0,
-                        aggressor_side: wire_side(placed.side),
-                        price: fill.price,
-                        quantity: fill.quantity,
-                        maker_remaining_quantity: fill.maker_remaining_quantity,
-                        executed_at_millis: placed.executed_at_millis,
-                    });
-                }
-                emit(AccountEvent::VenueOrderPlaced {
-                    venue_id: placed.cmd_id.venue.0,
-                    command_sequence: placed.cmd_id.sequence,
-                    order_venue_id: placed.order_id.venue.0,
-                    order_sequence: placed.order_id.sequence,
-                    account_id: placed.account.0,
+            let mut filled_quantity = 0;
+            for (fill_index, fill) in placed.fills.iter().enumerate() {
+                filled_quantity += fill.quantity;
+                emit(AccountEvent::VenueExecution {
+                    fill_index: fill_index as u32,
                     market_id: placed.market_id.0,
-                    side: wire_side(placed.side),
-                    price: placed.price,
-                    filled_quantity,
-                    resting_quantity: placed.resting_quantity,
-                    disposition: wire_disposition(placed.disposition),
+                    maker_venue_id: fill.maker_order_id.venue.0,
+                    maker_order_sequence: fill.maker_order_id.sequence,
+                    maker_account_id: fill.maker_account.0,
+                    taker_venue_id: placed.order_id.venue.0,
+                    taker_order_sequence: placed.order_id.sequence,
+                    taker_account_id: placed.account.0,
+                    aggressor_side: wire_side(placed.side),
+                    price: fill.price,
+                    quantity: fill.quantity,
+                    maker_remaining_quantity: fill.maker_remaining_quantity,
+                    executed_at_millis: placed.executed_at_millis,
                 });
             }
-        }
-        Record::Cancelled(cancelled) => {
-            emit(if let Some(spot) = cancelled.settlement {
-                AccountEvent::Released {
-                    account_id: cancelled.account.0,
-                    order_venue_id: cancelled.order_id.venue.0,
-                    order_sequence: cancelled.order_id.sequence,
-                    reservation_id: spot.reservation_id.0,
-                    asset_id: spot.reserved_asset.0,
-                    amount: spot.released_amount,
-                }
-            } else {
-                AccountEvent::VenueOrderCancelled {
-                    venue_id: cancelled.cmd_id.venue.0,
-                    command_sequence: cancelled.cmd_id.sequence,
-                    order_venue_id: cancelled.order_id.venue.0,
-                    order_sequence: cancelled.order_id.sequence,
-                    account_id: cancelled.account.0,
-                    market_id: cancelled.market_id.0,
-                    cancelled_quantity: cancelled.cancelled_quantity,
-                }
+            emit(AccountEvent::VenueOrderPlaced {
+                venue_id: placed.cmd_id.venue.0,
+                command_sequence: placed.cmd_id.sequence,
+                order_venue_id: placed.order_id.venue.0,
+                order_sequence: placed.order_id.sequence,
+                account_id: placed.account.0,
+                market_id: placed.market_id.0,
+                side: wire_side(placed.side),
+                price: placed.price,
+                filled_quantity,
+                resting_quantity: placed.resting_quantity,
+                disposition: wire_disposition(placed.disposition),
             });
         }
-        Record::Deposited(funding) | Record::Withdrawn(funding) => {
-            emit(AccountEvent::Funding {
-                account_id: funding.account.0,
-                asset_id: funding.asset.0,
-                direction: if matches!(record, Record::Deposited(_)) {
-                    FundingDirection::Deposit
-                } else {
-                    FundingDirection::Withdrawal
-                },
-                amount: funding.amount,
+        Record::Cancelled(cancelled) => {
+            emit(AccountEvent::VenueOrderCancelled {
+                venue_id: cancelled.cmd_id.venue.0,
+                command_sequence: cancelled.cmd_id.sequence,
+                order_venue_id: cancelled.order_id.venue.0,
+                order_sequence: cancelled.order_id.sequence,
+                account_id: cancelled.account.0,
+                market_id: cancelled.market_id.0,
+                cancelled_quantity: cancelled.cancelled_quantity,
             });
         }
         Record::Rejected { cmd_id, rejection } => {
@@ -274,119 +240,15 @@ pub fn visit_private_events(
 
 fn private_event_count(record: &Record) -> Result<u32, PrivatePublishError> {
     let count = match record {
-        Record::Placed(placed) => {
-            let fills = placed.fills.len();
-            let count = match placed.settlement {
-                Some(spot) => fills.checked_mul(2).and_then(|fills| {
-                    fills.checked_add(1 + usize::from(spot.taker_release.is_some()))
-                }),
-                None => fills.checked_add(1),
-            };
-            count.ok_or(PrivatePublishError::TooManyEvents)?
-        }
-        Record::Cancelled(_)
-        | Record::Deposited(_)
-        | Record::Withdrawn(_)
-        | Record::Rejected { .. } => 1,
+        Record::Placed(placed) => placed
+            .fills
+            .len()
+            .checked_add(1)
+            .ok_or(PrivatePublishError::TooManyEvents)?,
+        Record::Cancelled(_) | Record::Rejected { .. } => 1,
         Record::Binding { .. } | Record::MarketChanged { .. } => 0,
     };
     u32::try_from(count).map_err(|_| PrivatePublishError::TooManyEvents)
-}
-
-fn visit_spot_placement(
-    placed: &PlacedRecord,
-    spot: SpotPlacement,
-    mut emit: impl FnMut(AccountEvent),
-) {
-    emit(AccountEvent::Reserved {
-        account_id: placed.account.0,
-        order_venue_id: placed.order_id.venue.0,
-        order_sequence: placed.order_id.sequence,
-        reservation_id: spot.reservation_id.0,
-        asset_id: spot.reserved_asset.0,
-        amount: spot.reserved_amount,
-    });
-    for fill in &placed.fills {
-        let quote = quote_amount(fill.price, fill.quantity);
-        let (taker_debit_asset, taker_debit, taker_credit_asset, taker_credit) =
-            settlement(&spot, placed.side, fill.quantity, quote);
-        let maker_side = opposite(placed.side);
-        let (maker_debit_asset, maker_debit, maker_credit_asset, maker_credit) =
-            settlement(&spot, maker_side, fill.quantity, quote);
-        emit(AccountEvent::Fill {
-            account_id: fill.maker_account.0,
-            order_venue_id: fill.maker_order_id.venue.0,
-            order_sequence: fill.maker_order_id.sequence,
-            counterparty_venue_id: placed.order_id.venue.0,
-            counterparty_order_sequence: placed.order_id.sequence,
-            market_id: placed.market_id.0,
-            side: wire_side(maker_side),
-            liquidity: LiquidityRole::Maker,
-            debited_asset_id: maker_debit_asset,
-            debited_amount: maker_debit,
-            credited_asset_id: maker_credit_asset,
-            credited_amount: maker_credit,
-            price: fill.price,
-            quantity: fill.quantity,
-            executed_at_millis: placed.executed_at_millis,
-        });
-        emit(AccountEvent::Fill {
-            account_id: placed.account.0,
-            order_venue_id: placed.order_id.venue.0,
-            order_sequence: placed.order_id.sequence,
-            counterparty_venue_id: fill.maker_order_id.venue.0,
-            counterparty_order_sequence: fill.maker_order_id.sequence,
-            market_id: placed.market_id.0,
-            side: wire_side(placed.side),
-            liquidity: LiquidityRole::Taker,
-            debited_asset_id: taker_debit_asset,
-            debited_amount: taker_debit,
-            credited_asset_id: taker_credit_asset,
-            credited_amount: taker_credit,
-            price: fill.price,
-            quantity: fill.quantity,
-            executed_at_millis: placed.executed_at_millis,
-        });
-    }
-    if let Some(amount) = spot.taker_release {
-        emit(AccountEvent::Released {
-            account_id: placed.account.0,
-            order_venue_id: placed.order_id.venue.0,
-            order_sequence: placed.order_id.sequence,
-            reservation_id: spot.reservation_id.0,
-            asset_id: spot.reserved_asset.0,
-            amount,
-        });
-    }
-}
-
-fn settlement(
-    spot: &SpotPlacement,
-    side: OrderSide,
-    quantity: u64,
-    quote: Amount,
-) -> (u32, Amount, u32, Amount) {
-    match side {
-        OrderSide::Buy => (
-            spot.quote_asset.0,
-            quote,
-            spot.base_asset.0,
-            Amount::from(quantity),
-        ),
-        OrderSide::Sell => (
-            spot.base_asset.0,
-            Amount::from(quantity),
-            spot.quote_asset.0,
-            quote,
-        ),
-    }
-}
-
-fn opposite(side: OrderSide) -> OrderSide {
-    match side {
-        OrderSide::Buy => OrderSide::Sell,
-        OrderSide::Sell => OrderSide::Buy,
-    }
 }
 
 fn wire_side(side: OrderSide) -> wire::Side {

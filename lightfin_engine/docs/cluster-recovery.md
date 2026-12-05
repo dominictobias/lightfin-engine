@@ -47,14 +47,13 @@ diff -u expected.tsv restored.tsv
 
 Make `expected.tsv` from the venue's independent committed bookkeeping at the
 archive's recovery index. Report replays the seed in a temporary directory and
-writes tab-separated records in the following order. Amounts are integers in
-units of 1e-8. Missing balance rows and gateway watermarks signify zero.
+writes tab-separated records in the following order. Prices and quantities are
+integers in units of 1e-8. A missing gateway watermark signifies zero.
 
 | Row | Columns after the row type | Sort order |
 | --- | --- | --- |
 | `wal_sequence` | Applied WAL sequence | One row |
-| `balance` | Account ID, asset ID, available amount, reserved amount | Account ID, asset ID |
-| `hold` | Reservation ID, account ID, asset ID, remaining amount | Reservation ID |
+| `order` | Order ID, account ID, market ID, side, price, remaining quantity, priority WAL sequence | Market ID, priority sequence, order ID |
 | `gateway` | Gateway venue ID, highest applied command sequence | Venue ID |
 
 Resolve any mismatch or known committed command beyond the recovery index
@@ -73,7 +72,7 @@ cargo test --release -p lightfin-consensus --test cluster \
   restore_drill_reconciles_an_isolated_cluster_after_total_loss
 ```
 
-The drill commits a funded resting order, checkpoints it, and commits a
+The drill commits a resting order, checkpoints it, and commits a
 partial fill in the suffix. A partition leaves an additional command durable
 on the old leader alone. The test archives the committed prefix, deletes the
 original voters' temporary directories, starts three fresh voters, and

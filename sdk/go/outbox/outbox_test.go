@@ -14,12 +14,12 @@ import (
 	"lightfin.example/sdk/outbox"
 )
 
-func funded(seq uint64) []byte {
-	data := make([]byte, lf.BodyOffset+int(sbe.CommittedFundedSbeBlockLength))
+func placed(seq uint64) []byte {
+	data := make([]byte, lf.BodyOffset+int(sbe.CommittedPlacedSbeBlockLength))
 	binary.LittleEndian.PutUint32(data, uint32(len(data)))
-	var reply sbe.CommittedFunded
+	var reply sbe.CommittedPlaced
 	reply.WrapAndApplyHeader(data, lf.PrefixSize, uint64(len(data))).SetVenueId(7).SetSequence(seq).SetWalSequence(100 + seq)
-	reply.AvailableAfter().SetLo(seq).SetHi(3)
+	reply.SetOrderSequence(seq).SetRestingQuantity(100).SetDisposition(sbe.Disposition_Resting)
 	return data
 }
 
@@ -39,7 +39,13 @@ func TestRecoverExactBytesAndRecordOrderedResults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	build := func(b *lf.Batch) { b.Deposit(55, 100, lf.Amount{Lo: 9, Hi: 3}); b.Deposit(66, 100, lf.Amount{Lo: 11}) }
+	build := func(b *lf.Batch) {
+		for _, account := range []uint64{55, 66} {
+			b.Place(lf.Order{OrderSequence: account, AccountID: account, MarketID: 1,
+				Side: sbe.Side_Buy, OrderType: sbe.OrderType_Limit,
+				TimeInForce: sbe.TimeInForce_GoodTilCancelled, Price: 100, Quantity: 100})
+		}
+	}
 	initial, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	if _, err := box.Submit(initial, client, 7, "op", build); err == nil {
@@ -76,7 +82,7 @@ func TestRecoverExactBytesAndRecordOrderedResults(t *testing.T) {
 			t.Error("recovery changed command bytes")
 		}
 		if e == nil {
-			_, e = engine.WriteToUDP(bytes.Join([][]byte{funded(2), funded(2), funded(1)}, nil), addr)
+			_, e = engine.WriteToUDP(bytes.Join([][]byte{placed(2), placed(2), placed(1)}, nil), addr)
 		}
 		done <- e
 	}()
@@ -88,7 +94,7 @@ func TestRecoverExactBytesAndRecordOrderedResults(t *testing.T) {
 		t.Fatalf("recover: %q %d %v", key, len(results), err)
 	}
 	for i, r := range results {
-		if r.(*sbe.CommittedFunded).Sequence() != uint64(i+1) {
+		if r.(*sbe.CommittedPlaced).Sequence() != uint64(i+1) {
 			t.Fatal("replies out of order")
 		}
 	}
@@ -97,7 +103,7 @@ func TestRecoverExactBytesAndRecordOrderedResults(t *testing.T) {
 	if _, err = box.Submit(ctx, client, 7, "op", build); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = box.Submit(ctx, client, 7, "op", func(b *lf.Batch) { b.Withdraw(55, 100, lf.Amount{Lo: 99}) }); err == nil {
+	if _, err = box.Submit(ctx, client, 7, "op", func(b *lf.Batch) { b.Cancel(99, 55) }); err == nil {
 		t.Fatal("reused key for different bytes")
 	}
 	key, _, err = box.Recover(ctx, client, 7)

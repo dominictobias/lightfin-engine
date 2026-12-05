@@ -35,16 +35,13 @@ original sequence and use `Exchange`, or pass the encoded templates through
 decode as `*sbe.CommittedMarketChanged`. Public feed consumers receive
 `*sbe.MarketListed` and `*sbe.MarketStatusChanged`. [Market lifecycle](../../lightfin_engine/docs/protocol.md#market-lifecycle)
 
-Set `MarketDefinition.Clearing` to `sbe.ClearingMode_VenueCleared` to list a
-venue-cleared market. Leave the asset IDs and symbols zero-valued. Place and
-cancel use the usual commands, with `*sbe.CommittedVenueCancelled` for a
-successful venue-cleared cancel. The private feed exposes
+A successful cancel replies with `*sbe.CommittedVenueCancelled`. The private feed exposes
 `*sbe.VenueExecution`, `*sbe.VenueOrderPlaced`,
 `*sbe.VenueOrderCancelled` and `*sbe.CommandRejected`.
 Use the venue outbox's original command identity to resolve outcomes during
 replay. [Venue clearing contract](../../lightfin_engine/docs/venue-cleared-matching.md)
 
-`ListenMarket` and `ListenPrivate` return typed events backed by their receive bytes. A gap or epoch change means the consumer needs its recovery path before applying further live events. Apply a private WAL record only after receiving all of its events. [Protocol contract](../../lightfin_engine/docs/protocol.md) · [Go snapshot-to-live recovery example](../../venue_go_example/README.md#recover-a-private-balance-projection)
+`ListenMarket` and `ListenPrivate` return typed events backed by their receive bytes. A gap or epoch change means the consumer needs its recovery path before applying further live events. Apply a private WAL record only after receiving all of its events. [Protocol contract](../../lightfin_engine/docs/protocol.md) · [Go venue ledger recovery example](../../venue_go_example/README.md#recover-the-venue-ledger)
 
 ## Native ABI and other languages
 
@@ -59,7 +56,7 @@ On macOS use `liblightfin.dylib` as the output name. Go emits a `liblightfin.h` 
 | Functions | Contract |
 | --- | --- |
 | `lf_open`, `lf_close` | Open a session using comma-separated UDP endpoints. Close releases any session, outbox, or feed handle. |
-| `lf_exchange` | Send presequenced frames for one venue, or a single health or balance request. A caller with its own log retains the original command bytes across failures. |
+| `lf_exchange` | Send presequenced frames for one venue, or a single health request. A caller with its own log retains the original command bytes across failures. |
 | `lf_outbox_open`, `lf_submit` | Store command batches durably. Submit takes a venue ID and a stable operation key, assigns identities over the supplied SBE command templates, and returns packed outcomes in request order. |
 | `lf_recover` | Recover a pending operation and return its key and packed outcomes. Provide a 32,769-byte key buffer. An empty key and zero output length mean there was no pending operation. |
 | `lf_feed_open`, `lf_feed_read` | Receive one SBE event at a time. Read blocks until an event, error, or close. The gap output is 0 for continuity, 1 for a packet gap, and 2 for an epoch change. |

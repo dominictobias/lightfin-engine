@@ -16,9 +16,9 @@ type MarketDefinition struct {
 }
 
 const (
-	MarketDefinitionEncodedLength    uint64 = 123
+	MarketDefinitionEncodedLength    uint64 = 82
 	MarketDefinitionSbeSchemaID      uint16 = uint16(77)
-	MarketDefinitionSbeSchemaVersion uint16 = uint16(2)
+	MarketDefinitionSbeSchemaVersion uint16 = uint16(3)
 )
 
 func (m *MarketDefinition) Wrap(
@@ -30,13 +30,13 @@ func (m *MarketDefinition) Wrap(
 	m.bufferLength = bufferLength
 	m.offset = offset
 	m.actingVersion = actingVersion
-	if !SbeNoBoundsCheck && ((m.offset + 123) > m.bufferLength) {
+	if !SbeNoBoundsCheck && ((m.offset + 82) > m.bufferLength) {
 		panic("buffer too short for flyweight [E107]")
 	}
 }
 
 func (m *MarketDefinition) EncodedLength() uint64 {
-	return 123
+	return 82
 }
 
 func (m *MarketDefinition) Offset() uint64 {
@@ -60,7 +60,7 @@ func (m *MarketDefinition) SbeSchemaId() uint16 {
 }
 
 func (m *MarketDefinition) SbeSchemaVersion() uint16 {
-	return uint16(2)
+	return uint16(3)
 }
 
 func (m *MarketDefinition) MarketIdMetaAttribute(metaAttribute string) string {
@@ -193,266 +193,6 @@ func (m *MarketDefinition) PutSymbol(src []byte) *MarketDefinition {
 	return m
 }
 
-func (m *MarketDefinition) BaseAssetIdMetaAttribute(metaAttribute string) string {
-	switch metaAttribute {
-	case "PRESENCE":
-		return "required"
-	default:
-		return ""
-	}
-}
-
-func (m *MarketDefinition) BaseAssetIdId() int {
-	return -1
-}
-
-func (m *MarketDefinition) BaseAssetIdSinceVersion() uint64 {
-	return 0
-}
-
-func (m *MarketDefinition) BaseAssetIdInActingVersion() bool {
-	return true
-}
-
-func (m *MarketDefinition) BaseAssetIdEncodingOffset() uint {
-	return 26
-}
-
-func (m *MarketDefinition) BaseAssetIdNullValue() uint32 {
-	return SbeNullValueUint32()
-}
-
-func (m *MarketDefinition) BaseAssetIdMinValue() uint32 {
-	return uint32(0x0)
-}
-
-func (m *MarketDefinition) BaseAssetIdMaxValue() uint32 {
-	return uint32(0xfffffffe)
-}
-
-func (m *MarketDefinition) BaseAssetIdEncodingLength() int {
-	return 4
-}
-
-func (m *MarketDefinition) BaseAssetId() uint32 {
-	return Uint32LittleEndian(m.buffer[(m.offset + 26):])
-}
-
-func (m *MarketDefinition) SetBaseAssetId(value uint32) *MarketDefinition {
-	PutUint32LittleEndian(m.buffer[(m.offset+26):], value)
-	return m
-}
-
-func (m *MarketDefinition) BaseSymbolMetaAttribute(metaAttribute string) string {
-	switch metaAttribute {
-	case "PRESENCE":
-		return "required"
-	default:
-		return ""
-	}
-}
-
-func (m *MarketDefinition) BaseSymbolId() int {
-	return -1
-}
-
-func (m *MarketDefinition) BaseSymbolSinceVersion() uint64 {
-	return 0
-}
-
-func (m *MarketDefinition) BaseSymbolInActingVersion() bool {
-	return true
-}
-
-func (m *MarketDefinition) BaseSymbolEncodingOffset() uint {
-	return 30
-}
-
-func (m *MarketDefinition) BaseSymbolNullValue() uint8 {
-	return SbeNullValueUint8()
-}
-
-func (m *MarketDefinition) BaseSymbolMinValue() uint8 {
-	return uint8(0)
-}
-
-func (m *MarketDefinition) BaseSymbolMaxValue() uint8 {
-	return uint8(254)
-}
-
-func (m *MarketDefinition) BaseSymbolEncodingLength() int {
-	return 16
-}
-
-func (m *MarketDefinition) BaseSymbolLength() int {
-	return 16
-}
-
-func (m *MarketDefinition) BaseSymbol() []byte {
-	return m.buffer[m.offset+30 : m.offset+30+16]
-}
-
-func (m *MarketDefinition) BaseSymbolIndex(index uint64) uint8 {
-	if index >= 16 {
-		panic("index out of range for BaseSymbol [E104]")
-	}
-
-	return Uint8LittleEndian(m.buffer[(m.offset + 30 + (index * 1)):])
-}
-
-func (m *MarketDefinition) SetBaseSymbolIndex(index uint64, value uint8) *MarketDefinition {
-	if index >= 16 {
-		panic("index out of range for BaseSymbol [E105]")
-	}
-
-	PutUint8LittleEndian(m.buffer[(m.offset+30+(index*1)):], value)
-	return m
-}
-
-func (m *MarketDefinition) GetBaseSymbol(dst []byte) (uint64, error) {
-	if len(dst) > 16 {
-		return 0, fmt.Errorf("length too large for getBaseSymbol [E106]")
-	}
-
-	copy(dst, m.buffer[m.offset+30:])
-	return 16, nil
-}
-
-func (m *MarketDefinition) PutBaseSymbol(src []byte) *MarketDefinition {
-	copy(m.buffer[(m.offset+30):], src)
-	return m
-}
-
-func (m *MarketDefinition) QuoteAssetIdMetaAttribute(metaAttribute string) string {
-	switch metaAttribute {
-	case "PRESENCE":
-		return "required"
-	default:
-		return ""
-	}
-}
-
-func (m *MarketDefinition) QuoteAssetIdId() int {
-	return -1
-}
-
-func (m *MarketDefinition) QuoteAssetIdSinceVersion() uint64 {
-	return 0
-}
-
-func (m *MarketDefinition) QuoteAssetIdInActingVersion() bool {
-	return true
-}
-
-func (m *MarketDefinition) QuoteAssetIdEncodingOffset() uint {
-	return 46
-}
-
-func (m *MarketDefinition) QuoteAssetIdNullValue() uint32 {
-	return SbeNullValueUint32()
-}
-
-func (m *MarketDefinition) QuoteAssetIdMinValue() uint32 {
-	return uint32(0x0)
-}
-
-func (m *MarketDefinition) QuoteAssetIdMaxValue() uint32 {
-	return uint32(0xfffffffe)
-}
-
-func (m *MarketDefinition) QuoteAssetIdEncodingLength() int {
-	return 4
-}
-
-func (m *MarketDefinition) QuoteAssetId() uint32 {
-	return Uint32LittleEndian(m.buffer[(m.offset + 46):])
-}
-
-func (m *MarketDefinition) SetQuoteAssetId(value uint32) *MarketDefinition {
-	PutUint32LittleEndian(m.buffer[(m.offset+46):], value)
-	return m
-}
-
-func (m *MarketDefinition) QuoteSymbolMetaAttribute(metaAttribute string) string {
-	switch metaAttribute {
-	case "PRESENCE":
-		return "required"
-	default:
-		return ""
-	}
-}
-
-func (m *MarketDefinition) QuoteSymbolId() int {
-	return -1
-}
-
-func (m *MarketDefinition) QuoteSymbolSinceVersion() uint64 {
-	return 0
-}
-
-func (m *MarketDefinition) QuoteSymbolInActingVersion() bool {
-	return true
-}
-
-func (m *MarketDefinition) QuoteSymbolEncodingOffset() uint {
-	return 50
-}
-
-func (m *MarketDefinition) QuoteSymbolNullValue() uint8 {
-	return SbeNullValueUint8()
-}
-
-func (m *MarketDefinition) QuoteSymbolMinValue() uint8 {
-	return uint8(0)
-}
-
-func (m *MarketDefinition) QuoteSymbolMaxValue() uint8 {
-	return uint8(254)
-}
-
-func (m *MarketDefinition) QuoteSymbolEncodingLength() int {
-	return 16
-}
-
-func (m *MarketDefinition) QuoteSymbolLength() int {
-	return 16
-}
-
-func (m *MarketDefinition) QuoteSymbol() []byte {
-	return m.buffer[m.offset+50 : m.offset+50+16]
-}
-
-func (m *MarketDefinition) QuoteSymbolIndex(index uint64) uint8 {
-	if index >= 16 {
-		panic("index out of range for QuoteSymbol [E104]")
-	}
-
-	return Uint8LittleEndian(m.buffer[(m.offset + 50 + (index * 1)):])
-}
-
-func (m *MarketDefinition) SetQuoteSymbolIndex(index uint64, value uint8) *MarketDefinition {
-	if index >= 16 {
-		panic("index out of range for QuoteSymbol [E105]")
-	}
-
-	PutUint8LittleEndian(m.buffer[(m.offset+50+(index*1)):], value)
-	return m
-}
-
-func (m *MarketDefinition) GetQuoteSymbol(dst []byte) (uint64, error) {
-	if len(dst) > 16 {
-		return 0, fmt.Errorf("length too large for getQuoteSymbol [E106]")
-	}
-
-	copy(dst, m.buffer[m.offset+50:])
-	return 16, nil
-}
-
-func (m *MarketDefinition) PutQuoteSymbol(src []byte) *MarketDefinition {
-	copy(m.buffer[(m.offset+50):], src)
-	return m
-}
-
 func (m *MarketDefinition) TickSizeMetaAttribute(metaAttribute string) string {
 	switch metaAttribute {
 	case "PRESENCE":
@@ -475,7 +215,7 @@ func (m *MarketDefinition) TickSizeInActingVersion() bool {
 }
 
 func (m *MarketDefinition) TickSizeEncodingOffset() uint {
-	return 66
+	return 26
 }
 
 func (m *MarketDefinition) TickSizeNullValue() uint64 {
@@ -495,11 +235,11 @@ func (m *MarketDefinition) TickSizeEncodingLength() int {
 }
 
 func (m *MarketDefinition) TickSize() uint64 {
-	return Uint64LittleEndian(m.buffer[(m.offset + 66):])
+	return Uint64LittleEndian(m.buffer[(m.offset + 26):])
 }
 
 func (m *MarketDefinition) SetTickSize(value uint64) *MarketDefinition {
-	PutUint64LittleEndian(m.buffer[(m.offset+66):], value)
+	PutUint64LittleEndian(m.buffer[(m.offset+26):], value)
 	return m
 }
 
@@ -525,7 +265,7 @@ func (m *MarketDefinition) LotSizeInActingVersion() bool {
 }
 
 func (m *MarketDefinition) LotSizeEncodingOffset() uint {
-	return 74
+	return 34
 }
 
 func (m *MarketDefinition) LotSizeNullValue() uint64 {
@@ -545,11 +285,11 @@ func (m *MarketDefinition) LotSizeEncodingLength() int {
 }
 
 func (m *MarketDefinition) LotSize() uint64 {
-	return Uint64LittleEndian(m.buffer[(m.offset + 74):])
+	return Uint64LittleEndian(m.buffer[(m.offset + 34):])
 }
 
 func (m *MarketDefinition) SetLotSize(value uint64) *MarketDefinition {
-	PutUint64LittleEndian(m.buffer[(m.offset+74):], value)
+	PutUint64LittleEndian(m.buffer[(m.offset+34):], value)
 	return m
 }
 
@@ -575,7 +315,7 @@ func (m *MarketDefinition) MinOrderSizeInActingVersion() bool {
 }
 
 func (m *MarketDefinition) MinOrderSizeEncodingOffset() uint {
-	return 82
+	return 42
 }
 
 func (m *MarketDefinition) MinOrderSizeNullValue() uint64 {
@@ -595,11 +335,11 @@ func (m *MarketDefinition) MinOrderSizeEncodingLength() int {
 }
 
 func (m *MarketDefinition) MinOrderSize() uint64 {
-	return Uint64LittleEndian(m.buffer[(m.offset + 82):])
+	return Uint64LittleEndian(m.buffer[(m.offset + 42):])
 }
 
 func (m *MarketDefinition) SetMinOrderSize(value uint64) *MarketDefinition {
-	PutUint64LittleEndian(m.buffer[(m.offset+82):], value)
+	PutUint64LittleEndian(m.buffer[(m.offset+42):], value)
 	return m
 }
 
@@ -625,7 +365,7 @@ func (m *MarketDefinition) MaxOrderQuantityInActingVersion() bool {
 }
 
 func (m *MarketDefinition) MaxOrderQuantityEncodingOffset() uint {
-	return 90
+	return 50
 }
 
 func (m *MarketDefinition) MaxOrderQuantityNullValue() uint64 {
@@ -645,11 +385,11 @@ func (m *MarketDefinition) MaxOrderQuantityEncodingLength() int {
 }
 
 func (m *MarketDefinition) MaxOrderQuantity() uint64 {
-	return Uint64LittleEndian(m.buffer[(m.offset + 90):])
+	return Uint64LittleEndian(m.buffer[(m.offset + 50):])
 }
 
 func (m *MarketDefinition) SetMaxOrderQuantity(value uint64) *MarketDefinition {
-	PutUint64LittleEndian(m.buffer[(m.offset+90):], value)
+	PutUint64LittleEndian(m.buffer[(m.offset+50):], value)
 	return m
 }
 
@@ -675,7 +415,7 @@ func (m *MarketDefinition) MinPriceInActingVersion() bool {
 }
 
 func (m *MarketDefinition) MinPriceEncodingOffset() uint {
-	return 98
+	return 58
 }
 
 func (m *MarketDefinition) MinPriceNullValue() uint64 {
@@ -695,11 +435,11 @@ func (m *MarketDefinition) MinPriceEncodingLength() int {
 }
 
 func (m *MarketDefinition) MinPrice() uint64 {
-	return Uint64LittleEndian(m.buffer[(m.offset + 98):])
+	return Uint64LittleEndian(m.buffer[(m.offset + 58):])
 }
 
 func (m *MarketDefinition) SetMinPrice(value uint64) *MarketDefinition {
-	PutUint64LittleEndian(m.buffer[(m.offset+98):], value)
+	PutUint64LittleEndian(m.buffer[(m.offset+58):], value)
 	return m
 }
 
@@ -725,7 +465,7 @@ func (m *MarketDefinition) MaxPriceInActingVersion() bool {
 }
 
 func (m *MarketDefinition) MaxPriceEncodingOffset() uint {
-	return 106
+	return 66
 }
 
 func (m *MarketDefinition) MaxPriceNullValue() uint64 {
@@ -745,11 +485,11 @@ func (m *MarketDefinition) MaxPriceEncodingLength() int {
 }
 
 func (m *MarketDefinition) MaxPrice() uint64 {
-	return Uint64LittleEndian(m.buffer[(m.offset + 106):])
+	return Uint64LittleEndian(m.buffer[(m.offset + 66):])
 }
 
 func (m *MarketDefinition) SetMaxPrice(value uint64) *MarketDefinition {
-	PutUint64LittleEndian(m.buffer[(m.offset+106):], value)
+	PutUint64LittleEndian(m.buffer[(m.offset+66):], value)
 	return m
 }
 
@@ -775,7 +515,7 @@ func (m *MarketDefinition) MaxOrdersInActingVersion() bool {
 }
 
 func (m *MarketDefinition) MaxOrdersEncodingOffset() uint {
-	return 114
+	return 74
 }
 
 func (m *MarketDefinition) MaxOrdersNullValue() uint32 {
@@ -795,11 +535,11 @@ func (m *MarketDefinition) MaxOrdersEncodingLength() int {
 }
 
 func (m *MarketDefinition) MaxOrders() uint32 {
-	return Uint32LittleEndian(m.buffer[(m.offset + 114):])
+	return Uint32LittleEndian(m.buffer[(m.offset + 74):])
 }
 
 func (m *MarketDefinition) SetMaxOrders(value uint32) *MarketDefinition {
-	PutUint32LittleEndian(m.buffer[(m.offset+114):], value)
+	PutUint32LittleEndian(m.buffer[(m.offset+74):], value)
 	return m
 }
 
@@ -825,7 +565,7 @@ func (m *MarketDefinition) MaxPriceLevelsInActingVersion() bool {
 }
 
 func (m *MarketDefinition) MaxPriceLevelsEncodingOffset() uint {
-	return 118
+	return 78
 }
 
 func (m *MarketDefinition) MaxPriceLevelsNullValue() uint32 {
@@ -845,54 +585,11 @@ func (m *MarketDefinition) MaxPriceLevelsEncodingLength() int {
 }
 
 func (m *MarketDefinition) MaxPriceLevels() uint32 {
-	return Uint32LittleEndian(m.buffer[(m.offset + 118):])
+	return Uint32LittleEndian(m.buffer[(m.offset + 78):])
 }
 
 func (m *MarketDefinition) SetMaxPriceLevels(value uint32) *MarketDefinition {
-	PutUint32LittleEndian(m.buffer[(m.offset+118):], value)
-	return m
-}
-
-func (m *MarketDefinition) ClearingMetaAttribute(metaAttribute string) string {
-	switch metaAttribute {
-	case "PRESENCE":
-		return "required"
-	default:
-		return ""
-	}
-}
-
-func (m *MarketDefinition) ClearingId() int {
-	return -1
-}
-
-func (m *MarketDefinition) ClearingSinceVersion() uint64 {
-	return 0
-}
-
-func (m *MarketDefinition) ClearingInActingVersion() bool {
-	return true
-}
-
-func (m *MarketDefinition) ClearingEncodingOffset() uint {
-	return 122
-}
-
-func (m *MarketDefinition) ClearingEncodingLength() int {
-	return 1
-}
-
-func (m *MarketDefinition) ClearingRaw() uint8 {
-	return Uint8LittleEndian(m.buffer[(m.offset + 122):])
-}
-
-func (m *MarketDefinition) Clearing() ClearingMode {
-	return ClearingMode(Uint8LittleEndian(m.buffer[(m.offset + 122):]))
-}
-
-func (m *MarketDefinition) SetClearing(value ClearingMode) *MarketDefinition {
-	val := uint8(value)
-	PutUint8LittleEndian(m.buffer[(m.offset+122):], val)
+	PutUint32LittleEndian(m.buffer[(m.offset+78):], value)
 	return m
 }
 
@@ -910,36 +607,6 @@ func (writer *MarketDefinition) String() string {
 			builder.WriteString(",")
 		}
 		builder.WriteString(fmt.Sprintf("%v", writer.SymbolIndex(uint64(i))))
-	}
-	builder.WriteString("]")
-
-	builder.WriteString(", ")
-	builder.WriteString(`"baseAssetId": `)
-	builder.WriteString(fmt.Sprintf(`"%v"`, writer.BaseAssetId()))
-
-	builder.WriteString(", ")
-	builder.WriteString(`"baseSymbol": `)
-	builder.WriteString("[")
-	for i := 0; i < writer.BaseSymbolLength(); i++ {
-		if i > 0 {
-			builder.WriteString(",")
-		}
-		builder.WriteString(fmt.Sprintf("%v", writer.BaseSymbolIndex(uint64(i))))
-	}
-	builder.WriteString("]")
-
-	builder.WriteString(", ")
-	builder.WriteString(`"quoteAssetId": `)
-	builder.WriteString(fmt.Sprintf(`"%v"`, writer.QuoteAssetId()))
-
-	builder.WriteString(", ")
-	builder.WriteString(`"quoteSymbol": `)
-	builder.WriteString("[")
-	for i := 0; i < writer.QuoteSymbolLength(); i++ {
-		if i > 0 {
-			builder.WriteString(",")
-		}
-		builder.WriteString(fmt.Sprintf("%v", writer.QuoteSymbolIndex(uint64(i))))
 	}
 	builder.WriteString("]")
 
@@ -974,10 +641,6 @@ func (writer *MarketDefinition) String() string {
 	builder.WriteString(", ")
 	builder.WriteString(`"maxPriceLevels": `)
 	builder.WriteString(fmt.Sprintf(`"%v"`, writer.MaxPriceLevels()))
-
-	builder.WriteString(", ")
-	builder.WriteString(`"clearing": `)
-	builder.WriteString(fmt.Sprintf(`"%v"`, writer.Clearing()))
 
 	builder.WriteString("}")
 

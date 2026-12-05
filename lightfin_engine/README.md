@@ -1,14 +1,11 @@
 # lightfin
 
-A single-instance trading engine. Every market's order book and every
-account's balance live in one process, behind one write-ahead log and one
-writer.
+A venue-cleared matching engine with one writer and a replayable write-ahead log.
 
 ## The core property
 
 **One command produces exactly one durable record, and that record describes
-the whole transition** - the hold taken, every fill with each maker's exact
-remainder, the collateral handed back, and where the taker ended up.
+the whole transition**, including fills, maker remainders and the taker's disposition.
 
 The engine plans against in-memory state, journals the plan, and only then
 applies it. Crucially, the live path and crash recovery call the *same* apply
@@ -17,22 +14,20 @@ have to be proven equivalent. So after a crash there are exactly two possible
 states: the record reached the log and the entire transition is present, or it
 did not and none of it is.
 
-There is no intermediate durable state: reservation, matching, settlement,
-collateral release, and any resting remainder are one transition. Venue
-retries are handled by a bounded per-venue dedupe window at command ingress.
+Matching and order outcomes share one durable transition. A bounded per-venue
+dedupe window handles retries. The venue owns accounting and settles fills
+from committed executions.
 
 ## Layout
 
 - `crates/wal` - append-only, group-commit write-ahead log with
   snapshot/replay recovery.
-- `crates/engine` - the fused venue domain: configuration, shared types,
-  allocation-free price/time-priority matching, accounting, durable records,
-  recovery, and snapshots. Matching and accounting remain isolated internal
-  modules behind the engine's single transition boundary.
+- `crates/engine` implements price-time matching, market configuration,
+  durable records, recovery and snapshots.
 - `crates/protocol` - allocation-free FIX SBE messages
   for trusted venue gateways and public market-data consumers.
 - `crates/transport` - polling UDP order ingress, committed acknowledgements,
-  committed balance reads, sequenced public and private event publication, and
+  sequenced public and private event publication, and
   WAL-derived replay.
 - `crates/consensus` - Raft integration (raft-rs): the WAL as the durable
   Raft log store, the TCP peer plane, the replica driver that turns quorum
@@ -198,7 +193,7 @@ cp config/venue.example.toml config/venue.toml
 `venue_id` is the stable owner of all durable state produced from that file.
 The WAL directory is bound to a BLAKE3 fingerprint of the venue id plus every
 market definition; startup compares it and **fails closed** on a mismatch
-rather than replaying orders under different asset ids, ticks, lots, or
+rather than replaying orders under different ticks, lots, or
 capacities.
 
 Gateway grants are loaded at startup. Deploy the same grants to all voters.
@@ -247,18 +242,9 @@ WAL directory, and start with a fresh one.
 
 ## Testing
 
-`crates/engine/tests/crash_consistency.rs` drives a full lifecycle, then
-truncates the log after every durable record in turn. At each boundary it
-asserts that recovery is deterministic, that value is exactly conserved
-(holdings equal net external funding, per asset), that every hold is backed by
-an open order owing exactly that amount, that a trade is all-or-nothing, that
-snapshotting preserves state, and that appending the records which never made
-it converges on the exact uninterrupted terminal state. It also covers a
-physically torn final write and a full command replay after a crash.
-
-Value conservation and hold backing are exact assertions over the engine's
-state, cheap enough for the crash-consistency suite to run after every single
-operation.
+`crates/engine/tests/crash_consistency.rs` truncates the log after every
+durable record. It checks determinism, complete execution and order
+transitions, checkpoint equivalence, restart and retry, and torn-tail repair.
 
 ## Trade-offs taken
 
@@ -271,10 +257,8 @@ operation.
   authentication, entitlement checks, and rate limits. It sends trusted,
   sequenced binary commands to Lightfin over the narrow protocol documented in
   `docs/protocol.md`.
-- **Private reads are projected.** Lightfin emits durable reservation, release,
-  fill, and funding effects for a venue-owned account projection. Direct
-  balance queries and snapshots are recovery/reconciliation tools, not the
-  normal user-facing read path.
+- **Venue-owned account views.** The venue builds user views from its ledger
+  and the private execution and outcome feed.
 - **Terminal order ids are not retained.** Open orders are the authority. A
   venue that reuses a terminal order id gets a fresh order rather than an
   `orderExpired` rejection.

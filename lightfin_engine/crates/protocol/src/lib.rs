@@ -87,19 +87,6 @@ pub struct CancelOrder {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Funding {
-    pub account_id: u64,
-    pub asset_id: u32,
-    pub amount: u128,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BalanceQuery {
-    pub account_id: u64,
-    pub asset_id: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum MarketStatus {
     Active = 1,
@@ -107,24 +94,11 @@ pub enum MarketStatus {
     Retired = 3,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ClearingMode {
-    #[default]
-    Spot = 1,
-    VenueCleared = 2,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarketDefinition {
     pub market_id: u16,
-    pub clearing: ClearingMode,
     /// UTF-8 names, zero padded to the fixed field width.
     pub symbol: [u8; 24],
-    pub base_asset_id: u32,
-    pub base_asset: [u8; 16],
-    pub quote_asset_id: u32,
-    pub quote_asset: [u8; 16],
     pub tick_size: u64,
     pub lot_size: u64,
     pub min_order_size: u64,
@@ -147,17 +121,12 @@ pub fn market_name(bytes: &[u8]) -> Result<&str, CodecError> {
 pub enum Request {
     Place(PlaceOrder),
     Cancel(CancelOrder),
-    Deposit(Funding),
-    Withdraw(Funding),
     Health,
     ListMarket(MarketDefinition),
     SetMarketStatus {
         market_id: u16,
         status: MarketStatus,
     },
-    /// Unsequenced, point-in-time read. It succeeds only when the returned
-    /// engine state is fully durable.
-    Balance(BalanceQuery),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +148,6 @@ pub enum RejectionCode {
     BelowMinimumSize = 4,
     AboveMaximumQuantity = 5,
     OutsidePriceCollar = 6,
-    InsufficientFunds = 7,
     DuplicateOrder = 8,
     OrderNotFound = 9,
     NotOrderOwner = 10,
@@ -188,8 +156,6 @@ pub enum RejectionCode {
     WouldTakeLiquidity = 13,
     NotFillable = 14,
     InvalidOrderOptions = 15,
-    InvalidAmount = 16,
-    BalanceOverflow = 17,
     OrderWorkLimit = 18,
     MarketUnavailable = 19,
     DuplicateMarket = 20,
@@ -208,14 +174,7 @@ pub enum Outcome {
     },
     Cancelled {
         order_sequence: u64,
-        released_amount: u128,
-    },
-    VenueCancelled {
-        order_sequence: u64,
         cancelled_quantity: u64,
-    },
-    Funded {
-        available_after: u128,
     },
     MarketChanged {
         market_id: u16,
@@ -254,15 +213,6 @@ pub struct EngineHealth {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BalanceSnapshot {
-    pub wal_sequence: u64,
-    pub account_id: u64,
-    pub asset_id: u32,
-    pub available: u128,
-    pub reserved: u128,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ProtocolErrorCode {
     Malformed = 1,
@@ -294,7 +244,6 @@ pub enum Response {
         leader: Option<SocketAddr>,
     },
     Health(EngineHealth),
-    Balance(BalanceSnapshot),
     ProtocolError(ProtocolErrorCode),
 }
 
@@ -348,58 +297,11 @@ pub struct EventFrame {
     pub event: MarketEvent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum LiquidityRole {
-    Maker = 1,
-    Taker = 2,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FundingDirection {
-    Deposit = 1,
-    Withdrawal = 2,
-}
-
 /// A private, account-scoped effect of one durable engine record. Consumers
 /// apply every event sharing a WAL sequence atomically. The event coordinate
 /// makes retries and replay idempotent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountEvent {
-    Reserved {
-        account_id: u64,
-        order_venue_id: u32,
-        order_sequence: u64,
-        reservation_id: u64,
-        asset_id: u32,
-        amount: u128,
-    },
-    Released {
-        account_id: u64,
-        order_venue_id: u32,
-        order_sequence: u64,
-        reservation_id: u64,
-        asset_id: u32,
-        amount: u128,
-    },
-    Fill {
-        account_id: u64,
-        order_venue_id: u32,
-        order_sequence: u64,
-        counterparty_venue_id: u32,
-        counterparty_order_sequence: u64,
-        market_id: u16,
-        side: Side,
-        liquidity: LiquidityRole,
-        debited_asset_id: u32,
-        debited_amount: u128,
-        credited_asset_id: u32,
-        credited_amount: u128,
-        price: u64,
-        quantity: u64,
-        executed_at_millis: u64,
-    },
     VenueExecution {
         fill_index: u32,
         market_id: u16,
@@ -442,12 +344,6 @@ pub enum AccountEvent {
         command_sequence: u64,
         reason: RejectionCode,
         detail: u16,
-    },
-    Funding {
-        account_id: u64,
-        asset_id: u32,
-        direction: FundingDirection,
-        amount: u128,
     },
 }
 
@@ -551,10 +447,6 @@ byte_enum!(Disposition, {
     4 => Disposition::Cancelled,
     5 => Disposition::PartiallyFilledCancelled,
 });
-byte_enum!(ClearingMode, {
-    1 => ClearingMode::Spot,
-    2 => ClearingMode::VenueCleared,
-});
 byte_enum!(MarketStatus, {
     1 => MarketStatus::Active,
     2 => MarketStatus::Paused,
@@ -567,7 +459,6 @@ byte_enum!(RejectionCode, {
     4 => RejectionCode::BelowMinimumSize,
     5 => RejectionCode::AboveMaximumQuantity,
     6 => RejectionCode::OutsidePriceCollar,
-    7 => RejectionCode::InsufficientFunds,
     8 => RejectionCode::DuplicateOrder,
     9 => RejectionCode::OrderNotFound,
     10 => RejectionCode::NotOrderOwner,
@@ -576,8 +467,6 @@ byte_enum!(RejectionCode, {
     13 => RejectionCode::WouldTakeLiquidity,
     14 => RejectionCode::NotFillable,
     15 => RejectionCode::InvalidOrderOptions,
-    16 => RejectionCode::InvalidAmount,
-    17 => RejectionCode::BalanceOverflow,
     18 => RejectionCode::OrderWorkLimit,
     19 => RejectionCode::MarketUnavailable,
     20 => RejectionCode::DuplicateMarket,
@@ -593,14 +482,6 @@ byte_enum!(ProtocolErrorCode, {
     5 => ProtocolErrorCode::EngineUnavailable,
     6 => ProtocolErrorCode::OutcomeExpired,
     7 => ProtocolErrorCode::Unauthorized,
-});
-byte_enum!(LiquidityRole, {
-    1 => LiquidityRole::Maker,
-    2 => LiquidityRole::Taker,
-});
-byte_enum!(FundingDirection, {
-    1 => FundingDirection::Deposit,
-    2 => FundingDirection::Withdrawal,
 });
 
 #[cfg(test)]
@@ -664,18 +545,7 @@ mod tests {
             order_sequence: 9,
             account_id: 123,
         }));
-        let funding = Funding {
-            account_id: 123,
-            asset_id: 8,
-            amount: u128::MAX - 1,
-        };
-        round_trip_request(Request::Deposit(funding));
-        round_trip_request(Request::Withdraw(funding));
         round_trip_request(Request::Health);
-        round_trip_request(Request::Balance(BalanceQuery {
-            account_id: 123,
-            asset_id: 8,
-        }));
     }
 
     #[test]
@@ -701,13 +571,7 @@ mod tests {
             wal_sequence: 99,
             outcome: Outcome::Cancelled {
                 order_sequence: 8,
-                released_amount: u128::MAX,
-            },
-        });
-        round_trip_response(Response::Committed {
-            wal_sequence: 99,
-            outcome: Outcome::Funded {
-                available_after: u128::MAX,
+                cancelled_quantity: 3,
             },
         });
         round_trip_response(Response::Committed {
@@ -746,64 +610,54 @@ mod tests {
             term: 5,
             leader_id: 2,
         }));
-        round_trip_response(Response::Balance(BalanceSnapshot {
-            wal_sequence: 99,
-            account_id: 123,
-            asset_id: 8,
-            available: u128::MAX - 1,
-            reserved: 1,
-        }));
         round_trip_response(Response::ProtocolError(ProtocolErrorCode::Malformed));
     }
 
     #[test]
     fn every_private_event_round_trips_under_one_mtu() {
-        round_trip_private_event(AccountEvent::Reserved {
-            account_id: 1,
-            order_venue_id: 2,
-            order_sequence: 3,
-            reservation_id: 4,
-            asset_id: 5,
-            amount: u128::MAX,
+        round_trip_private_event(AccountEvent::VenueExecution {
+            fill_index: 0,
+            market_id: 1,
+            maker_venue_id: 2,
+            maker_order_sequence: 3,
+            maker_account_id: 4,
+            taker_venue_id: 5,
+            taker_order_sequence: 6,
+            taker_account_id: 7,
+            aggressor_side: Side::Buy,
+            price: 8,
+            quantity: 9,
+            maker_remaining_quantity: 10,
+            executed_at_millis: 11,
         });
-        round_trip_private_event(AccountEvent::Released {
-            account_id: 1,
+        round_trip_private_event(AccountEvent::VenueOrderPlaced {
+            venue_id: 2,
+            command_sequence: 3,
+            order_sequence: 4,
+            account_id: 5,
+            market_id: 6,
+            side: Side::Sell,
+            price: 7,
+            filled_quantity: 8,
+            resting_quantity: 9,
+            disposition: Disposition::PartiallyFilledResting,
             order_venue_id: 2,
-            order_sequence: 3,
-            reservation_id: 4,
-            asset_id: 5,
-            amount: 6,
         });
-        for (side, liquidity) in [
-            (Side::Buy, LiquidityRole::Maker),
-            (Side::Sell, LiquidityRole::Taker),
-        ] {
-            round_trip_private_event(AccountEvent::Fill {
-                account_id: 1,
-                order_venue_id: 2,
-                order_sequence: 3,
-                counterparty_venue_id: 4,
-                counterparty_order_sequence: 5,
-                market_id: 6,
-                side,
-                liquidity,
-                debited_asset_id: 7,
-                debited_amount: u128::MAX,
-                credited_asset_id: 8,
-                credited_amount: u128::MAX - 1,
-                price: 9,
-                quantity: 10,
-                executed_at_millis: 11,
-            });
-        }
-        for direction in [FundingDirection::Deposit, FundingDirection::Withdrawal] {
-            round_trip_private_event(AccountEvent::Funding {
-                account_id: 1,
-                asset_id: 2,
-                direction,
-                amount: u128::MAX,
-            });
-        }
+        round_trip_private_event(AccountEvent::VenueOrderCancelled {
+            venue_id: 2,
+            command_sequence: 3,
+            order_sequence: 4,
+            account_id: 5,
+            market_id: 6,
+            cancelled_quantity: 7,
+            order_venue_id: 2,
+        });
+        round_trip_private_event(AccountEvent::CommandRejected {
+            venue_id: 2,
+            command_sequence: 3,
+            reason: RejectionCode::UnknownMarket,
+            detail: 4,
+        });
     }
 
     #[test]
@@ -814,11 +668,11 @@ mod tests {
             wal_sequence: 1,
             event_index: 0,
             event_count: 1,
-            event: AccountEvent::Funding {
-                account_id: 1,
-                asset_id: 1,
-                direction: FundingDirection::Deposit,
-                amount: 1,
+            event: AccountEvent::CommandRejected {
+                venue_id: 1,
+                command_sequence: 1,
+                reason: RejectionCode::NotOrderOwner,
+                detail: 0,
             },
         };
         let mut bytes = [0; MAX_DATAGRAM_LEN];

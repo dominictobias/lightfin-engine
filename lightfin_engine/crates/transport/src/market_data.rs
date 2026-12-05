@@ -2,7 +2,7 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 
 use engine::matching::OrderSide;
-use engine::{ClearingMode, Market, MarketChange, Record};
+use engine::{Market, MarketChange, Record};
 use lightfin_protocol::{self as wire, EventFrame, MarketEvent};
 use thiserror::Error;
 
@@ -226,10 +226,7 @@ pub fn visit_public_events(
             visitor(0, event);
             count = 1;
         }
-        Record::Binding { .. }
-        | Record::Deposited(_)
-        | Record::Withdrawn(_)
-        | Record::Rejected { .. } => {}
+        Record::Binding { .. } | Record::Rejected { .. } => {}
     }
     Ok(count)
 }
@@ -245,15 +242,7 @@ fn market_definition(market: &Market) -> Result<wire::MarketDefinition, wire::Co
     }
     Ok(wire::MarketDefinition {
         market_id: market.id.0,
-        clearing: match market.clearing {
-            ClearingMode::Spot => wire::ClearingMode::Spot,
-            ClearingMode::VenueCleared => wire::ClearingMode::VenueCleared,
-        },
         symbol: padded(&market.symbol)?,
-        base_asset_id: market.base_asset_id.0,
-        base_asset: padded(&market.base_asset)?,
-        quote_asset_id: market.quote_asset_id.0,
-        quote_asset: padded(&market.quote_asset)?,
         tick_size: market.tick_size,
         lot_size: market.lot_size,
         min_order_size: market.min_order_size,

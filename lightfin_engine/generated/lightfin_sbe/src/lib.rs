@@ -5,27 +5,16 @@
 
 use ::core::convert::TryInto;
 
-pub mod amount_codec;
-pub mod balance_request_codec;
-pub mod balance_response_codec;
 pub mod boolean;
 pub mod cancel_codec;
-pub mod clearing_mode;
 pub mod command_rejected_codec;
-pub mod committed_cancelled_codec;
-pub mod committed_funded_codec;
 pub mod committed_market_changed_codec;
 pub mod committed_placed_codec;
 pub mod committed_rejected_codec;
 pub mod committed_venue_cancelled_codec;
-pub mod deposit_codec;
 pub mod disposition;
-pub mod fill_codec;
-pub mod funding_direction;
-pub mod funding_event_codec;
 pub mod health_request_codec;
 pub mod health_response_codec;
-pub mod liquidity_role;
 pub mod list_market_codec;
 pub mod market_definition_codec;
 pub mod market_listed_codec;
@@ -41,8 +30,6 @@ pub mod place_codec;
 pub mod protocol_error_code;
 pub mod protocol_error_codec;
 pub mod rejection_code;
-pub mod released_codec;
-pub mod reserved_codec;
 pub mod set_market_status_codec;
 pub mod side;
 pub mod time_in_force;
@@ -50,11 +37,10 @@ pub mod trade_codec;
 pub mod venue_execution_codec;
 pub mod venue_order_cancelled_codec;
 pub mod venue_order_placed_codec;
-pub mod withdraw_codec;
 
 pub const SBE_SCHEMA_ID: u16 = 77;
-pub const SBE_SCHEMA_VERSION: u16 = 2;
-pub const SBE_SEMANTIC_VERSION: &str = "2.0";
+pub const SBE_SCHEMA_VERSION: u16 = 3;
+pub const SBE_SEMANTIC_VERSION: &str = "3.0";
 
 pub type SbeResult<T> = core::result::Result<T, SbeErr>;
 

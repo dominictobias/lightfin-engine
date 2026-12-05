@@ -13,11 +13,11 @@ use std::time::{Duration, Instant};
 
 use consensus::{DriverConfig, DriverError, Peer, ReplicaDriver, WalStorage};
 use engine::{
-    AccountId, Amount, AssetId, Command, CommandId, Commit, Engine, EngineConfig, Funding,
-    Proposal, ReadError, ReplicatedLog, SCALE, VenueConfig, VenueId, WalTuning,
+    AccountId, Command, CommandId, Commit, Engine, EngineConfig, MarketId, OrderId, OrderType,
+    PlaceOrder, Proposal, ReadError, ReplicatedLog, SCALE, Side, TimeInForce, VenueConfig, VenueId,
+    WalTuning,
 };
 
-const BTC: AssetId = AssetId(1);
 const ACCOUNT: AccountId = AccountId(10);
 const PROPOSAL_QUEUE: usize = 128;
 const DRIVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -28,10 +28,6 @@ venue_id = "torture-venue"
 [[market]]
 id = 1
 symbol = "BTC-USD"
-base_asset_id = 1
-base_asset = "BTC"
-quote_asset_id = 2
-quote_asset = "USD"
 tick_size = "0.01"
 lot_size = "0.0001"
 min_order_size = "0.0001"
@@ -73,13 +69,27 @@ fn free_addresses() -> Vec<(u64, SocketAddr)> {
         .collect()
 }
 
-fn deposit(sequence: u64, amount: u64) -> Command {
-    Command::Deposit(Funding {
-        cmd_id: CommandId::new(VenueId(1), sequence),
+const MARKET: MarketId = MarketId(1);
+
+fn resting_bid(sequence: u64, units: u64) -> Command {
+    let venue = VenueId(1);
+    Command::Place(PlaceOrder {
+        cmd_id: CommandId::new(venue, sequence),
+        order_id: OrderId::new(venue, sequence),
+        market_id: MARKET,
         account: ACCOUNT,
-        asset: BTC,
-        amount: Amount::from(amount * SCALE),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        time_in_force: TimeInForce::GoodTilCancelled,
+        price: 100 * SCALE,
+        quantity: units * SCALE,
+        post_only: false,
+        self_trade_prevention: false,
     })
+}
+
+fn resting_quantity(engine: &Engine) -> u128 {
+    engine.best_bid(MARKET).map_or(0, |(_, quantity)| quantity)
 }
 
 struct Node {
@@ -328,11 +338,11 @@ impl Cluster {
         self.nodes.push(Node::start(id, dir, addresses).await);
     }
 
-    fn assert_balance(&self, ids: &[u64], amount: u64) {
+    fn assert_resting_quantity(&self, ids: &[u64], amount: u64) {
         for id in ids {
             assert_eq!(
-                self.node(*id).engine.balance(ACCOUNT, BTC).available,
-                Amount::from(amount * SCALE),
+                resting_quantity(&self.node(*id).engine),
+                u128::from(amount * SCALE),
                 "node {id} has divergent externally observable state"
             );
         }
@@ -345,30 +355,30 @@ async fn partition_matrix_preserves_quorum_and_visibility() {
     let addresses = free_addresses();
     let mut cluster = Cluster::boot(root.path(), &addresses).await;
     cluster
-        .commit(1, deposit(1, 10), &[1, 2, 3])
+        .commit(1, resting_bid(1, 10), &[1, 2, 3])
         .await
         .confirm()
         .await
         .unwrap();
 
     // Follower isolated: the connected leader/follower pair remains
-    // available, and the isolated replica sees nothing until healing.
+    // visible, and the isolated replica sees nothing until healing.
     cluster.isolate(3, true);
     cluster
-        .commit(1, deposit(2, 5), &[1, 2])
+        .commit(1, resting_bid(2, 5), &[1, 2])
         .await
         .confirm()
         .await
         .unwrap();
-    cluster.assert_balance(&[1, 2], 15);
-    cluster.assert_balance(&[3], 10);
+    cluster.assert_resting_quantity(&[1, 2], 15);
+    cluster.assert_resting_quantity(&[3], 10);
     cluster.isolate(3, false);
     cluster
         .drive_until("isolated follower catches up", |cluster| {
             cluster.node(3).engine.applied_through() >= cluster.node(1).engine.applied_through()
         })
         .await;
-    cluster.assert_balance(&[1, 2, 3], 15);
+    cluster.assert_resting_quantity(&[1, 2, 3], 15);
 
     // Leader isolated: the majority elects a replacement, while check-quorum
     // deposes and rebuilds the old leader.
@@ -381,26 +391,26 @@ async fn partition_matrix_preserves_quorum_and_visibility() {
     let leader = cluster.ready_leader().unwrap();
     let majority = if leader == 2 { [2, 3] } else { [3, 2] };
     cluster
-        .commit(leader, deposit(3, 7), &majority)
+        .commit(leader, resting_bid(3, 7), &majority)
         .await
         .confirm()
         .await
         .unwrap();
-    cluster.assert_balance(&majority, 22);
-    cluster.assert_balance(&[1], 15);
+    cluster.assert_resting_quantity(&majority, 22);
+    cluster.assert_resting_quantity(&[1], 15);
     cluster.isolate(1, false);
     cluster
         .drive_until("old leader rejoins as follower", |cluster| {
-            cluster.node(1).engine.balance(ACCOUNT, BTC).available == Amount::from(22 * SCALE)
+            resting_quantity(&cluster.node(1).engine) == u128::from(22 * SCALE)
         })
         .await;
-    cluster.assert_balance(&[1, 2, 3], 22);
+    cluster.assert_resting_quantity(&[1, 2, 3], 22);
 
     // Full mesh loss: no pair can form a quorum, so speculative apply cannot
     // pass any committed-read or acknowledgement gate.
     let leader = cluster.ready_leader().unwrap();
     cluster.full_mesh_loss(true);
-    let speculative = cluster.submit(leader, deposit(4, 11));
+    let speculative = cluster.submit(leader, resting_bid(4, 11));
     let speculative_sequence = speculative.sequence;
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(300) {
@@ -413,11 +423,14 @@ async fn partition_matrix_preserves_quorum_and_visibility() {
             .iter()
             .all(|node| node.committed.load(Ordering::Acquire) < speculative_sequence)
     );
-    match cluster.node(leader).engine.committed_balance(ACCOUNT, BTC) {
+    match cluster.node(leader).engine.market_snapshot(MARKET) {
         Err(ReadError::NotCommitted { .. }) => {}
-        Ok(balance) => assert_eq!(
-            balance.balance.available,
-            Amount::from(22 * SCALE),
+        Ok(book) => assert_eq!(
+            book.bids
+                .iter()
+                .map(|order| u128::from(order.quantity))
+                .sum::<u128>(),
+            u128::from(22 * SCALE),
             "a rebuilt minority may expose only the old committed prefix"
         ),
         other => panic!("unexpected full-mesh read result: {other:?}"),
@@ -432,12 +445,12 @@ async fn partition_matrix_preserves_quorum_and_visibility() {
         .await;
     let leader = cluster.ready_leader().unwrap();
     cluster
-        .commit(leader, deposit(4, 11), &[1, 2, 3])
+        .commit(leader, resting_bid(4, 11), &[1, 2, 3])
         .await
         .confirm()
         .await
         .unwrap();
-    cluster.assert_balance(&[1, 2, 3], 33);
+    cluster.assert_resting_quantity(&[1, 2, 3], 33);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -446,7 +459,7 @@ async fn paused_leader_resumes_deposed_and_discards_speculation() {
     let addresses = free_addresses();
     let mut cluster = Cluster::boot(root.path(), &addresses).await;
     cluster
-        .commit(1, deposit(1, 10), &[1, 2, 3])
+        .commit(1, resting_bid(1, 10), &[1, 2, 3])
         .await
         .confirm()
         .await
@@ -454,9 +467,9 @@ async fn paused_leader_resumes_deposed_and_discards_speculation() {
 
     // SIGSTOP analogue: the process stops polling before its queued proposal
     // reaches raft, while the other two live processes keep ticking.
-    let speculative = cluster.submit(1, deposit(2, 5));
+    let speculative = cluster.submit(1, resting_bid(2, 5));
     assert!(matches!(
-        cluster.node(1).engine.committed_balance(ACCOUNT, BTC),
+        cluster.node(1).engine.market_snapshot(MARKET),
         Err(ReadError::NotCommitted { .. })
     ));
     cluster
@@ -473,7 +486,7 @@ async fn paused_leader_resumes_deposed_and_discards_speculation() {
         .find(|node| node.id != 1 && node.driver.leader_ready())
         .unwrap()
         .id;
-    cluster.assert_balance(&[leader], 10);
+    cluster.assert_resting_quantity(&[leader], 10);
     drop(speculative);
 
     // SIGCONT: queued higher-term traffic is processed before proposals, so
@@ -481,17 +494,16 @@ async fn paused_leader_resumes_deposed_and_discards_speculation() {
     cluster
         .drive_until("resumed old leader is deposed and rebuilt", |cluster| {
             !cluster.node(1).driver.is_leader()
-                && cluster.node(1).engine.balance(ACCOUNT, BTC).available
-                    == Amount::from(10 * SCALE)
+                && resting_quantity(&cluster.node(1).engine) == u128::from(10 * SCALE)
         })
         .await;
     cluster
-        .commit(leader, deposit(2, 5), &[1, 2, 3])
+        .commit(leader, resting_bid(2, 5), &[1, 2, 3])
         .await
         .confirm()
         .await
         .unwrap();
-    cluster.assert_balance(&[1, 2, 3], 15);
+    cluster.assert_resting_quantity(&[1, 2, 3], 15);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -501,7 +513,7 @@ async fn disk_stall_and_disk_full_fail_closed_on_each_role() {
     let root = tempfile::tempdir().unwrap();
     let addresses = free_addresses();
     let mut cluster = Cluster::boot(root.path(), &addresses).await;
-    let stalled = cluster.submit(1, deposit(1, 10));
+    let stalled = cluster.submit(1, resting_bid(1, 10));
     let sequence = stalled.sequence;
     let faults = cluster.node(1).storage.wal().fault_injector();
     let committed = cluster.node(1).committed.clone();
@@ -529,7 +541,7 @@ async fn disk_stall_and_disk_full_fail_closed_on_each_role() {
     // role catches up after its device resumes.
     let follower_faults = cluster.node(3).storage.wal().fault_injector();
     follower_faults.stall();
-    let commit = cluster.submit(1, deposit(2, 5));
+    let commit = cluster.submit(1, resting_bid(2, 5));
     let sequence = commit.sequence;
     let release = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -560,7 +572,7 @@ async fn disk_stall_and_disk_full_fail_closed_on_each_role() {
         .wal()
         .fault_injector()
         .fail_no_space();
-    let commit = cluster.submit(1, deposit(3, 7));
+    let commit = cluster.submit(1, resting_bid(3, 7));
     let sequence = commit.sequence;
     cluster.node_mut(1).pump().await.unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -592,7 +604,7 @@ async fn disk_stall_and_disk_full_fail_closed_on_each_role() {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     commit.confirm().await.unwrap();
-    cluster.assert_balance(&[1, 2], 22);
+    cluster.assert_resting_quantity(&[1, 2], 22);
 
     // Leader ENOSPC: the shared failure watermark rejects the would-be
     // acknowledgement and committed reads remain closed.
@@ -605,14 +617,14 @@ async fn disk_stall_and_disk_full_fail_closed_on_each_role() {
         .wal()
         .fault_injector()
         .fail_no_space();
-    let failed = cluster.submit(1, deposit(1, 10));
+    let failed = cluster.submit(1, resting_bid(1, 10));
     let sequence = failed.sequence;
     assert!(cluster.node_mut(1).pump().await.is_err());
     assert_eq!(cluster.node(1).failed.load(Ordering::Acquire), 1);
     assert!(failed.confirm().await.is_err());
     assert!(cluster.node(1).committed.load(Ordering::Acquire) < sequence);
     assert!(matches!(
-        cluster.node(1).engine.committed_balance(ACCOUNT, BTC),
+        cluster.node(1).engine.market_snapshot(MARKET),
         Err(ReadError::WalFailed)
     ));
 }
@@ -624,9 +636,9 @@ async fn crash_boundaries_and_rolling_restarts_preserve_the_ack_invariant() {
     let root = tempfile::tempdir().unwrap();
     let addresses = free_addresses();
     let mut cluster = Cluster::boot(root.path(), &addresses).await;
-    let proposed = cluster.submit(1, deposit(1, 5));
+    let proposed = cluster.submit(1, resting_bid(1, 5));
     assert!(matches!(
-        cluster.node(1).engine.committed_balance(ACCOUNT, BTC),
+        cluster.node(1).engine.market_snapshot(MARKET),
         Err(ReadError::NotCommitted { .. })
     ));
     drop(proposed);
@@ -637,14 +649,14 @@ async fn crash_boundaries_and_rolling_restarts_preserve_the_ack_invariant() {
         })
         .await;
     let leader = cluster.ready_leader().unwrap();
-    cluster.assert_balance(&[2, 3], 0);
+    cluster.assert_resting_quantity(&[2, 3], 0);
     cluster
-        .commit(leader, deposit(1, 5), &[2, 3])
+        .commit(leader, resting_bid(1, 5), &[2, 3])
         .await
         .confirm()
         .await
         .unwrap();
-    cluster.assert_balance(&[2, 3], 5);
+    cluster.assert_resting_quantity(&[2, 3], 5);
 
     // Locally durable but partitioned from quorum: its suffix is not visible
     // after the crash and the same venue command is safe to retry.
@@ -652,13 +664,13 @@ async fn crash_boundaries_and_rolling_restarts_preserve_the_ack_invariant() {
     let addresses = free_addresses();
     let mut cluster = Cluster::boot(root.path(), &addresses).await;
     cluster.isolate(1, true);
-    let durable = cluster.submit(1, deposit(1, 7));
+    let durable = cluster.submit(1, resting_bid(1, 7));
     let sequence = durable.sequence;
     cluster.node_mut(1).pump().await.unwrap();
     assert!(cluster.node(1).storage.last_log_index() >= sequence);
     assert!(cluster.node(1).committed.load(Ordering::Acquire) < sequence);
     assert!(matches!(
-        cluster.node(1).engine.committed_balance(ACCOUNT, BTC),
+        cluster.node(1).engine.market_snapshot(MARKET),
         Err(ReadError::NotCommitted { .. })
     ));
     drop(durable);
@@ -669,14 +681,14 @@ async fn crash_boundaries_and_rolling_restarts_preserve_the_ack_invariant() {
         })
         .await;
     let leader = cluster.ready_leader().unwrap();
-    cluster.assert_balance(&[2, 3], 0);
+    cluster.assert_resting_quantity(&[2, 3], 0);
     cluster
-        .commit(leader, deposit(1, 7), &[2, 3])
+        .commit(leader, resting_bid(1, 7), &[2, 3])
         .await
         .confirm()
         .await
         .unwrap();
-    cluster.assert_balance(&[2, 3], 7);
+    cluster.assert_resting_quantity(&[2, 3], 7);
 
     // Once acknowledged, the effect survives every permitted single-node
     // failure, including a rolling crash/restart of all three roles.
@@ -684,7 +696,7 @@ async fn crash_boundaries_and_rolling_restarts_preserve_the_ack_invariant() {
     let addresses = free_addresses();
     let mut cluster = Cluster::boot(root.path(), &addresses).await;
     cluster
-        .commit(1, deposit(1, 13), &[1, 2, 3])
+        .commit(1, resting_bid(1, 13), &[1, 2, 3])
         .await
         .confirm()
         .await
@@ -697,13 +709,13 @@ async fn crash_boundaries_and_rolling_restarts_preserve_the_ack_invariant() {
             })
             .await;
         let survivors: Vec<u64> = cluster.nodes.iter().map(|node| node.id).collect();
-        cluster.assert_balance(&survivors, 13);
+        cluster.assert_resting_quantity(&survivors, 13);
         cluster.restart(id, dir, &addresses).await;
         cluster
             .drive_until("restarted node reapplies acknowledged prefix", |cluster| {
-                cluster.node(id).engine.balance(ACCOUNT, BTC).available == Amount::from(13 * SCALE)
+                resting_quantity(&cluster.node(id).engine) == u128::from(13 * SCALE)
             })
             .await;
-        cluster.assert_balance(&[1, 2, 3], 13);
+        cluster.assert_resting_quantity(&[1, 2, 3], 13);
     }
 }

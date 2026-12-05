@@ -1,7 +1,6 @@
 # Example venue configuration.
 #
-# A single instance owns every market and every account, so this file contains
-# the venue identity and its markets.
+# This file contains the venue identity and matching parameters.
 #
 # Copy this to a local (gitignored) file and edit it for your venue:
 #   cp config/venue.example.toml config/venue.toml
@@ -10,7 +9,7 @@
 # Do not reuse it for another venue: the WAL directory is bound to a
 # fingerprint of the venue id plus every market definition below, and startup
 # refuses a log whose fingerprint does not match rather than reinterpreting
-# recorded prices under different ticks, lots, or asset ids.
+# recorded prices under different ticks or lots.
 
 venue_id = "example-venue"
 
@@ -19,33 +18,23 @@ venue_id = "example-venue"
 [[gateway]]
 venue_id = 1
 source_ips = ["127.0.0.1"]
-permissions = ["trading", "funding"]
+permissions = ["trading"]
 
 [[gateway]]
 venue_id = 7
 source_ips = ["127.0.0.1"]
-permissions = ["trading", "funding", "balance_read"]
+permissions = ["trading"]
 
 [[gateway]]
 venue_id = 8
 source_ips = ["127.0.0.1"]
-permissions = ["trading", "funding"]
+permissions = ["trading"]
 
 # Decimal fields are strings so base-10 precision survives parsing. They are
 # converted to the engine's 1e8 fixed point.
-#
-# tick_size * lot_size must be a whole multiple of 1e8. That is what makes
-# every fill's quote amount (price * quantity / 1e8) exact and non-zero, so
-# settlement leaves no truncation dust and no sub-unit maker remainder can
-# wedge a price level.
-
 [[market]]
 id = 1
 symbol = "BTC-USD"
-base_asset_id = 1
-base_asset = "BTC"
-quote_asset_id = 100
-quote_asset = "USD"
 tick_size = "0.01"
 lot_size = "0.0001"
 min_order_size = "0.001"
@@ -61,10 +50,6 @@ max_price_levels = 100000
 [[market]]
 id = 2
 symbol = "ETH-USD"
-base_asset_id = 2
-base_asset = "ETH"
-quote_asset_id = 100
-quote_asset = "USD"
 tick_size = "0.01"
 lot_size = "0.001"
 min_order_size = "0.01"
@@ -77,10 +62,6 @@ max_price_levels = 50000
 [[market]]
 id = 3
 symbol = "ETH-BTC"
-base_asset_id = 2
-base_asset = "ETH"
-quote_asset_id = 1
-quote_asset = "BTC"
 tick_size = "0.00001"
 lot_size = "0.001"
 min_order_size = "0.01"

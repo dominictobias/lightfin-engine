@@ -1,18 +1,14 @@
 //! The durable record format.
 //!
 //! Exactly one record is appended per accepted command, and that record
-//! describes the *whole* transition: the reservation it took, every fill it
-//! produced with each maker's exact remainder, the collateral it gave back,
-//! and where the taker ended up. Replaying it reproduces the books and the
-//! ledger together, without rerunning price discovery.
+//! describes fills, maker remainders, and the taker's disposition. Replay
+//! reproduces the books without rerunning price discovery.
 //!
 //! A trade has one durable boundary: the complete transition either survived
 //! or it did not.
 
 use crate::Market;
-use crate::accounting::{
-    AccountId, Amount, AssetId, CommandId, MarketId, OrderId, Price, Quantity, ReservationId,
-};
+use crate::ids::{AccountId, CommandId, MarketId, OrderId, Price, Quantity};
 use crate::matching::OrderSide;
 use serde::{Deserialize, Serialize};
 
@@ -20,19 +16,14 @@ use crate::error::{EngineError, Rejection};
 
 /// Bumped whenever the meaning of any record changes. Startup rejects an
 /// unrecognised version rather than reinterpreting old bytes.
-/// v2: amounts widened to u128 and the `NotionalOverflow` rejection removed.
-/// v3: records carry the account and asset identities required to derive the
-/// private account feed without consulting mutable engine state.
-/// v4: book transitions carry optional spot settlement.
-pub const RECORD_VERSION: u16 = 4;
+pub const RECORD_VERSION: u16 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum OrderType {
     Limit,
-    /// A market order. `price` carries the mandatory protection price: an
-    /// unbounded market notional cannot be reserved, so the collar both caps
-    /// the reservation and bounds how far the order may walk the book.
+    /// A market order. `price` carries the mandatory protection price: a
+    /// bound on how far the order may walk the book.
     Market,
 }
 
@@ -90,26 +81,13 @@ pub struct PlacedRecord {
     pub fills: Vec<RecordedFill>,
     /// Quantity left resting in the book, if any.
     pub resting_quantity: Quantity,
-    pub settlement: Option<SpotPlacement>,
     pub disposition: Disposition,
     /// Wall-clock at acceptance, journalled so replay reproduces the exact
     /// execution timestamps a venue was told - never re-read from the clock.
     pub executed_at_millis: u64,
 }
 
-/// Ledger effects of a spot placement. Venue-cleared orders have no hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpotPlacement {
-    pub reservation_id: ReservationId,
-    pub base_asset: AssetId,
-    pub quote_asset: AssetId,
-    pub reserved_asset: AssetId,
-    pub reserved_amount: Amount,
-    /// Price improvement and unused collateral for any cancelled remainder.
-    pub taker_release: Option<Amount>,
-}
-
-/// A cancellation and, for spot orders, the hold returned with it.
+/// A cancellation and the removed quantity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelledRecord {
     pub cmd_id: CommandId,
@@ -117,22 +95,6 @@ pub struct CancelledRecord {
     pub account: AccountId,
     pub market_id: MarketId,
     pub cancelled_quantity: Quantity,
-    pub settlement: Option<SpotCancellation>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpotCancellation {
-    pub reservation_id: ReservationId,
-    pub reserved_asset: AssetId,
-    pub released_amount: Amount,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FundingRecord {
-    pub cmd_id: CommandId,
-    pub account: AccountId,
-    pub asset: AssetId,
-    pub amount: Amount,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,8 +139,6 @@ pub enum Record {
     },
     Placed(PlacedRecord),
     Cancelled(CancelledRecord),
-    Deposited(FundingRecord),
-    Withdrawn(FundingRecord),
     /// A command that was refused. Journalled so a venue's retry replays the
     /// same answer instead of being matched a second time.
     Rejected {
@@ -197,7 +157,6 @@ impl Record {
             Record::Binding { .. } => None,
             Record::Placed(record) => Some(record.cmd_id),
             Record::Cancelled(record) => Some(record.cmd_id),
-            Record::Deposited(record) | Record::Withdrawn(record) => Some(record.cmd_id),
             Record::Rejected { cmd_id, .. } | Record::MarketChanged { cmd_id, .. } => Some(*cmd_id),
         }
     }
@@ -246,14 +205,6 @@ mod tests {
                 maker_remaining_quantity: 1,
             }],
             resting_quantity: 3,
-            settlement: Some(SpotPlacement {
-                reservation_id: ReservationId(6),
-                base_asset: AssetId(8),
-                quote_asset: AssetId(7),
-                reserved_asset: AssetId(7),
-                reserved_amount: 500,
-                taker_release: Some(2),
-            }),
             disposition: Disposition::PartiallyFilledResting,
             executed_at_millis: 1_700_000_000_000,
         })
@@ -278,22 +229,11 @@ mod tests {
                 order_id: OrderId::from_u64(2),
                 account: AccountId(3),
                 market_id: MarketId(4),
-                settlement: Some(SpotCancellation {
-                    reservation_id: ReservationId(6),
-                    reserved_asset: AssetId(7),
-                    released_amount: 300,
-                }),
                 cancelled_quantity: 3,
-            }),
-            Record::Deposited(FundingRecord {
-                cmd_id: CommandId::from_u64(10),
-                account: AccountId(3),
-                asset: AssetId(7),
-                amount: 1_000,
             }),
             Record::Rejected {
                 cmd_id: CommandId::from_u64(11),
-                rejection: Rejection::InsufficientFunds,
+                rejection: Rejection::InvalidQuantity,
             },
         ];
         for record in records {

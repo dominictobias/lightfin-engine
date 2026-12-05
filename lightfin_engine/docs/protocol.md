@@ -21,8 +21,7 @@ WebSocket, and FIX are the venue's responsibility.
   `Committed` response.
 - A timeout is not evidence of failure. The venue retransmits the identical
   command; Lightfin's durable command identity makes this idempotent.
-- Health and balance requests are unsequenced and do not participate in
-  command ordering.
+- Health requests are unsequenced.
 
 ## Gateway permissions
 
@@ -43,8 +42,6 @@ the permission for that request. Source ports can change between retries.
 | Permission | Requests |
 | --- | --- |
 | `trading` | Place and cancel |
-| `funding` | Deposit and withdraw |
-| `balance_read` | Unsequenced balance queries from a listed source IP |
 | `market_administration` | List markets and change market status |
 
 Use separate source IPs and stream IDs for gateways with different privileges.
@@ -62,7 +59,7 @@ startup and can use the existing WAL and sequence streams.
 
 ## Framing
 
-The [Lightfin SBE schema](../schema/lightfin.xml) defines every command, acknowledgement, public market event and private account effect. It uses FIX Simple Binary Encoding with Lightfin application templates. A venue may generate its own bindings or use the [shared client](../../sdk/go/README.md). Upgrade the engine, command senders and feed consumers together.
+The [Lightfin SBE schema](../schema/lightfin.xml) defines every command, acknowledgement, public market event and private account effect. It uses FIX Simple Binary Encoding with Lightfin application templates. A venue may generate its own bindings or use the [shared client](../../sdk/go/README.md).
 
 All integers are little-endian. Each UDP frame contains these fields.
 
@@ -72,18 +69,18 @@ All integers are little-endian. Each UDP frame contains these fields.
 | 4 | 2 | SBE fixed block length |
 | 6 | 2 | SBE template ID |
 | 8 | 2 | SBE schema ID (77) |
-| 10 | 2 | SBE schema version (2) |
+| 10 | 2 | SBE schema version (3) |
 | 12 | block length | Generated message body |
 
-The four-byte length prefix is Lightfin UDP framing. Pass offset 4 to an SBE message-header accessor and offset 12 to a body accessor. All templates in this revision have fixed blocks. Validate the frame boundary, schema, version, template, exact block length, required enum values and reserved fields before acting on a frame. A place order uses 64 bytes including framing. Price and quantity are unsigned integers scaled by 1e8. Amounts and balances use the same scale and store the low and high 64-bit words of an unsigned 128-bit integer.
+The four-byte length prefix is Lightfin UDP framing. Pass offset 4 to an SBE message-header accessor and offset 12 to a body accessor. All templates in this revision have fixed blocks. Validate the frame boundary, schema, version, template, exact block length, required enum values and reserved fields before acting on a frame. A place order uses 64 bytes including framing. Price and quantity are unsigned integers scaled by 1e8.
 
-Command and reply bodies start with the venue ID and command sequence. A durable reply includes the original WAL sequence. A successful placement uses `CommittedPlaced`. Spot cancellations use `CommittedCancelled` with the released amount. Venue-cleared cancellations use `CommittedVenueCancelled` (111) with the cancelled quantity. Funding, lifecycle and rejected commands have their own committed reply templates. A `ProtocolError` is a separate session-level reply. In particular, `OutcomeExpired` means a prior result has aged out of the engine's deduplication window and requires reconciliation. A `NotLeader` redirect carries address family 0 (unknown), 4 or 6, a port and sixteen address bytes. IPv4 uses the first four bytes.
+Command and reply bodies start with the venue ID and command sequence. A durable reply includes the original WAL sequence. A successful placement uses `CommittedPlaced`. Cancel uses `CommittedVenueCancelled` (111) with the cancelled quantity. Market lifecycle and rejected commands have their own committed reply templates. A `ProtocolError` is a separate session-level reply. In particular, `OutcomeExpired` means a prior result has aged out of the engine's deduplication window and requires reconciliation. A `NotLeader` redirect carries address family 0 (unknown), 4 or 6, a port and sixteen address bytes. IPv4 uses the first four bytes.
 
 ### Order work limits
 
 One `Place` may inspect up to 256 crossing makers, including a maker that
 triggers self-trade prevention. This caps a placement at 257 public events
-and 514 private events for spot or 257 for venue clearing. If the walk needs another maker or the encoded WAL
+and 257 private events. If the walk needs another maker or the encoded WAL
 payload exceeds 8 KiB, the entire placement receives `CommittedRejected`
 with reason `OrderWorkLimit` (18). The rejection consumes the command
 sequence, and retries within the deduplication window return its original WAL
@@ -108,13 +105,11 @@ business meaning.
 
 ## Market lifecycle
 
-`ListMarket` (`7`) opens a market with its ID, symbol, clearing mode, tick,
-lot, minimum order size, risk limits, and book capacities. Names are
-zero-padded UTF-8 with 24 bytes for the market symbol and 16 bytes for each
-asset. Use distinct base and quote assets for spot. Use zero asset IDs and
-zero-filled asset symbols for venue clearing. Live listings support up to
-1,000,000 order slots and 100,000 price levels per market. A listing takes
-effect as `Active`. Its clearing mode is fixed for the life of the market.
+`ListMarket` (`7`) opens a market with its ID, symbol, tick, lot,
+minimum order size, risk limits and book capacities. The symbol is
+zero-padded UTF-8, up to 24 bytes. Live listings support up to 1,000,000
+order slots and 100,000 price levels per market. A listing takes effect
+as `Active`. The venue defines assets and settlement outside Lightfin.
 
 `SetMarketStatus` (`8`) targets an existing market. The allowed transitions
 are `Active` to `Paused`, `Paused` to `Active`, and `Paused` to `Retired`.
@@ -128,10 +123,6 @@ after commit. Market-specific rejections carry the market ID in `detail`.
 A duplicate retry returns its original acknowledgement and WAL coordinate
 within the command retention window.
 
-Schema 2 requires matching versions of the voters, gateway codecs and feed
-consumers. Existing deployments need a drain and reseed because the
-[WAL and checkpoint formats changed](engine.md#durable-state-identity).
-
 ## Public market-data exhaust
 
 Public events use the same SBE framing followed by a stream epoch, packet
@@ -141,14 +132,13 @@ signals a publisher restart or leadership change. On either discontinuity,
 resume recovery from the last applied WAL cursor in the same WAL history.
 
 `(wal_sequence, event_index)` is the stable recovery coordinate. It avoids
-false gaps when a private funding command or rejection produces no public
+false gaps when a rejection produces no public
 event. Events are emitted only after their source WAL record is durable.
 
 The feed contains trades, newly resting orders, cancellations, `MarketListed`
 (`204`), and `MarketStatusChanged` (`205`). `MarketListed` carries the complete
 definition of the newly active market. Both lifecycle messages have event index
-zero and replay from the same committed record as live publication. The feed never
-contains account ids, balances, holds, or private rejection details. UDP
+zero and replay from the same committed record as live publication. UDP
 multicast remains best effort; consumers recover through a separately served
 snapshot and WAL-derived replay stream.
 
@@ -183,12 +173,6 @@ The private feed is the durable source for a venue-owned balance and execution
 projection. It contains account ids and must only be sent to trusted venue
 infrastructure. Each event is one of:
 
-- `Reserved`: move `amount` from available to reserved for an order;
-- `Released`: move `amount` from reserved back to available;
-- `Fill`: debit the stated asset and amount from reserved, credit the stated
-  asset and amount to available, and record the account's maker/taker
-  execution report;
-- `Funding` (304) adds a deposit to available or subtracts a withdrawal.
 - `VenueExecution` (305) reports one fill with both participants, the
   maker remainder, and a `fill_index` that matches the public trade index.
 - `VenueOrderPlaced` (306) reports the venue-cleared placement outcome
@@ -198,7 +182,7 @@ infrastructure. Each event is one of:
   quantity removed from the venue-cleared book.
 - `CommandRejected` (308) reports the command ID and business rejection
   for a committed rejection. Use the command ID to look up the outgoing
-  place, cancel, funding, or market action. Session errors are UDP responses.
+  place, cancel, or market action. Session errors are UDP responses.
 
 Private frames carry `stream_epoch`, contiguous `packet_sequence`,
 `wal_sequence`, `event_index`, and `event_count`. Every event with the same WAL
@@ -213,21 +197,13 @@ publication and `replay_private_events`, so recovery cannot reinterpret a
 transition differently. UDP remains best effort: a packet-sequence gap causes
 the consumer to stop applying live data and recover over a reliable channel.
 
-For bootstrap or repair, `Engine::account_snapshot(account)` returns every
-non-zero asset balance plus the account's open orders, with the exact
-remaining hold for each spot order. The snapshot carries one durable WAL
-sequence. Resume private replay with
-`RecoveryCursor::after_record(sequence)`. The Go venue example shows a
-transactional balance projection using this handoff and cursor repair.
-[Run the Go recovery example](../../venue_go_example/README.md#recover-a-private-balance-projection)
-
-`Engine::durable_balance` and the unsequenced UDP balance request provide the
-same durable point-in-time guarantee for one account/asset pair. They return
-`EngineUnavailable` rather than exposing applied-but-not-yet-fsynced state.
-
-The normal user read path should be the venue's projection, not a synchronous
-query against Lightfin's single writer. Snapshots and direct balance queries
-exist for bootstrap, reconciliation, and gap repair.
+`Engine::account_snapshot(account)` returns the account's open orders at one
+committed WAL sequence. Use it to reconcile working orders and quantities.
+Recover balance and position state from the venue ledger and replay
+executions after the ledger's saved cursor. If that cursor has expired,
+bridge the gap from a retained execution archive or a reconciled venue
+checkpoint. The Go example shows ledger updates in the same transaction as
+the replay cursor. [Go venue ledger recovery](../../venue_go_example/README.md#recover-the-venue-ledger)
 
 ## Runtime integration
 

@@ -58,18 +58,20 @@ fn main() -> anyhow::Result<()> {
             );
             let mut out = BufWriter::new(io::stdout().lock());
             writeln!(out, "wal_sequence\t{}", report.wal_sequence)?;
-            for (account, asset, balance) in report.balances {
+            for order in report.open_orders {
+                let side = match order.side {
+                    engine::Side::Buy => "buy",
+                    engine::Side::Sell => "sell",
+                };
                 writeln!(
                     out,
-                    "balance\t{account}\t{asset}\t{}\t{}",
-                    balance.available, balance.reserved
-                )?;
-            }
-            for (id, hold) in report.open_holds {
-                writeln!(
-                    out,
-                    "hold\t{}\t{}\t{}\t{}",
-                    id.0, hold.account, hold.asset, hold.remaining
+                    "order\t{}\t{}\t{}\t{side}\t{}\t{}\t{}",
+                    order.order_id,
+                    order.account,
+                    order.market_id,
+                    order.price,
+                    order.quantity,
+                    order.priority_sequence
                 )?;
             }
             for (venue, sequence) in report.gateway_high_watermarks {

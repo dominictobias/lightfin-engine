@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -6,14 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use engine::{
-    AccountId, AssetId, Engine, EngineConfig, GatewayConfig, GatewayPermission, ReplicatedLog,
-    VenueConfig, VenueId, WalTuning,
+    AccountId, Engine, EngineConfig, GatewayConfig, GatewayPermission, ReplicatedLog, VenueConfig,
+    VenueId, WalTuning,
 };
 use lightfin_protocol::{
-    AccountEvent, BalanceQuery, EventFrame, Frame, Funding, FundingDirection, LiquidityRole,
-    MAX_PACKED_DATAGRAM_LEN, MarketDefinition, MarketEvent, MarketStatus, OrderType, Outcome,
-    PlaceOrder, ProtocolErrorCode, Request, Response, Side, TimeInForce, decode_event,
-    decode_private_event, decode_response, encode_request, frames,
+    AccountEvent, EventFrame, Frame, MAX_PACKED_DATAGRAM_LEN, MarketDefinition, MarketEvent,
+    MarketStatus, OrderType, Outcome, PlaceOrder, ProtocolErrorCode, Request, Response, Side,
+    TimeInForce, decode_event, decode_private_event, decode_response, encode_request, frames,
 };
 use lightfin_transport::{
     MarketDataPublisher, PrivateDataPublisher, RecoveryCursor, ReplayError, UdpServer,
@@ -27,20 +25,16 @@ venue_id = "transport-test"
 [[gateway]]
 venue_id = 7
 source_ips = ["127.0.0.1"]
-permissions = ["trading", "funding", "balance_read"]
+permissions = ["trading"]
 
 [[gateway]]
 venue_id = 8
 source_ips = ["127.0.0.1"]
-permissions = ["trading", "funding"]
+permissions = ["trading"]
 
 [[market]]
 id = 1
 symbol = "BTC-USD"
-base_asset_id = 1
-base_asset = "BTC"
-quote_asset_id = 2
-quote_asset = "USD"
 tick_size = "0.01"
 lot_size = "0.0001"
 min_order_size = "0.0001"
@@ -81,14 +75,28 @@ async fn bounded_replay_reports_progress_across_eventless_records() {
     server.checkpoint().await.unwrap();
     let snapshot = server.engine().account_snapshot(AccountId(44)).unwrap();
     let first = snapshot.wal_sequence + 1;
-    exchange(&mut server, &sender, deposit(1, u128::from(engine::SCALE)));
+    let command = resting_sell(1, 1);
+    let Request::Place(mut invalid) = command.message else {
+        unreachable!()
+    };
+    invalid.quantity = 0;
+    exchange(
+        &mut server,
+        &sender,
+        Frame {
+            message: Request::Place(invalid),
+            ..command
+        },
+    );
     exchange(&mut server, &sender, resting_sell(2, 1));
     let log = server.engine().committed_log();
     let one_record = NonZeroU64::new(1).unwrap();
     let cursor = RecoveryCursor::after_record(snapshot.wal_sequence);
 
-    let page =
-        replay_public_batch(&log, cursor, one_record, |_| panic!("funding is private")).unwrap();
+    let page = replay_public_batch(&log, cursor, one_record, |_| {
+        panic!("a rejection is private")
+    })
+    .unwrap();
     assert_eq!(page.through, first);
     assert_eq!(page.committed_through, first + 1);
     assert_eq!(page.result.records_read, 1);
@@ -116,8 +124,14 @@ async fn bounded_replay_reports_progress_across_eventless_records() {
         after = RecoveryCursor::after_record(page.through);
     }
     assert_eq!(private.len(), 2);
-    assert!(matches!(private[0].event, AccountEvent::Funding { .. }));
-    assert!(matches!(private[1].event, AccountEvent::Reserved { .. }));
+    assert!(matches!(
+        private[0].event,
+        AccountEvent::CommandRejected { .. }
+    ));
+    assert!(matches!(
+        private[1].event,
+        AccountEvent::VenueOrderPlaced { .. }
+    ));
 
     server.checkpoint().await.unwrap();
     assert!(matches!(
@@ -148,7 +162,7 @@ async fn checkpointing_through_the_server_preserves_pending_durable_output() {
     .unwrap();
     let venue = venue();
     let mut bytes = [0; lightfin_protocol::MAX_DATAGRAM_LEN];
-    let request = deposit(1, u128::from(engine::SCALE));
+    let request = resting_sell(1, 1);
     let len = encode_request(&request, &mut bytes).unwrap();
     venue
         .send_to(&bytes[..len], server.local_addr().unwrap())
@@ -190,7 +204,7 @@ async fn checkpointing_through_the_server_preserves_pending_durable_output() {
         decode_response(&bytes[..len]).unwrap().message,
         Response::Committed {
             wal_sequence,
-            outcome: Outcome::Funded { .. },
+            outcome: Outcome::Placed { .. },
         } if wal_sequence == checkpoint_sequence
     ));
 }
@@ -241,7 +255,7 @@ fn uncommitted_replica_state_is_never_acknowledged_or_published() {
 
     let venue = venue();
     let mut bytes = [0; lightfin_protocol::MAX_DATAGRAM_LEN];
-    let len = encode_request(&deposit(1, 100), &mut bytes).unwrap();
+    let len = encode_request(&resting_sell(1, 1), &mut bytes).unwrap();
     venue
         .send_to(&bytes[..len], server.local_addr().unwrap())
         .unwrap();
@@ -258,7 +272,7 @@ fn uncommitted_replica_state_is_never_acknowledged_or_published() {
     assert_eq!(committed.load(Ordering::Acquire), 0);
 
     // Repeated polls cannot cross the commit gate: neither the command-plane
-    // acknowledgement nor its private funding event exists externally.
+    // acknowledgement nor its private placement event exists externally.
     for _ in 0..10 {
         server.poll(1_700_000_000_000).unwrap();
     }
@@ -320,19 +334,6 @@ async fn replay_ignores_a_persisted_trade_overwritten_after_failover() {
     let taker = AccountId(22);
     let quantity = engine::SCALE;
     let price = 100 * engine::SCALE;
-    for (sequence, account, asset, amount) in [(1, maker, 1, quantity), (2, taker, 2, price)] {
-        engine
-            .submit(
-                engine::Command::Deposit(engine::Funding {
-                    cmd_id: cmd_id(sequence),
-                    account,
-                    asset: AssetId(asset),
-                    amount: amount.into(),
-                }),
-                0,
-            )
-            .unwrap();
-    }
     let place = |sequence, account, side| {
         engine::Command::Place(engine::PlaceOrder {
             cmd_id: cmd_id(sequence),
@@ -349,7 +350,7 @@ async fn replay_ignores_a_persisted_trade_overwritten_after_failover() {
         })
     };
     let resting = engine
-        .submit(place(3, maker, engine::Side::Sell), 0)
+        .submit(place(1, maker, engine::Side::Sell), 0)
         .unwrap();
     for proposal in proposal_rx.try_iter() {
         assert_eq!(
@@ -360,7 +361,7 @@ async fn replay_ignores_a_persisted_trade_overwritten_after_failover() {
     committed.store(resting.sequence, Ordering::Release);
 
     let trade = engine
-        .submit(place(4, taker, engine::Side::Buy), 0)
+        .submit(place(2, taker, engine::Side::Buy), 0)
         .unwrap();
     let proposal = proposal_rx.try_recv().unwrap();
     assert_eq!(
@@ -393,7 +394,7 @@ async fn replay_ignores_a_persisted_trade_overwritten_after_failover() {
     );
     assert_eq!(public.len(), 1);
     assert!(matches!(public[0].event, MarketEvent::OrderRested { .. }));
-    assert_eq!(private.len(), 3); // Two deposits and the maker's reservation.
+    assert_eq!(private.len(), 1); // The maker placement.
     assert!(
         private
             .iter()
@@ -466,13 +467,13 @@ fn packed_commands_are_each_applied_and_their_acks_come_back_packed() {
     // be delimited: the complete frames apply, the fragment is malformed.
     let venue = venue();
     let mut datagram = [0; MAX_PACKED_DATAGRAM_LEN];
-    let mut len = encode_request(&deposit(1, 100), &mut datagram).unwrap();
+    let mut len = encode_request(&resting_sell(1, 1), &mut datagram).unwrap();
     let denied = Frame {
         venue_id: 99,
-        ..deposit(1, 100)
+        ..resting_sell(1, 1)
     };
     len += encode_request(&denied, &mut datagram[len..]).unwrap();
-    len += encode_request(&deposit(2, 200), &mut datagram[len..]).unwrap();
+    len += encode_request(&resting_sell(2, 2), &mut datagram[len..]).unwrap();
     datagram[len..len + 4].copy_from_slice(&64_u32.to_le_bytes());
     venue
         .send_to(&datagram[..len + 4], server.local_addr().unwrap())
@@ -537,18 +538,6 @@ fn exchange(server: &mut UdpServer, venue: &UdpSocket, request: Frame<Request>) 
     }
 }
 
-fn deposit(sequence: u64, amount: u128) -> Frame<Request> {
-    Frame {
-        venue_id: 7,
-        sequence,
-        message: Request::Deposit(Funding {
-            account_id: 44,
-            asset_id: 1,
-            amount,
-        }),
-    }
-}
-
 fn resting_sell(sequence: u64, order_sequence: u64) -> Frame<Request> {
     Frame {
         venue_id: 7,
@@ -568,107 +557,45 @@ fn resting_sell(sequence: u64, order_sequence: u64) -> Frame<Request> {
     }
 }
 
-fn apply_private_event(balances: &mut HashMap<(u64, u32), (u128, u128)>, event: AccountEvent) {
-    match event {
-        AccountEvent::Reserved {
-            account_id,
-            asset_id,
-            amount,
-            ..
-        } => {
-            let balance = balances.entry((account_id, asset_id)).or_default();
-            balance.0 -= amount;
-            balance.1 += amount;
-        }
-        AccountEvent::Released {
-            account_id,
-            asset_id,
-            amount,
-            ..
-        } => {
-            let balance = balances.entry((account_id, asset_id)).or_default();
-            balance.1 -= amount;
-            balance.0 += amount;
-        }
-        AccountEvent::Fill {
-            account_id,
-            debited_asset_id,
-            debited_amount,
-            credited_asset_id,
-            credited_amount,
-            ..
-        } => {
-            balances
-                .entry((account_id, debited_asset_id))
-                .or_default()
-                .1 -= debited_amount;
-            balances
-                .entry((account_id, credited_asset_id))
-                .or_default()
-                .0 += credited_amount;
-        }
-        AccountEvent::Funding {
-            account_id,
-            asset_id,
-            direction,
-            amount,
-        } => {
-            let available = &mut balances.entry((account_id, asset_id)).or_default().0;
-            match direction {
-                FundingDirection::Deposit => *available += amount,
-                FundingDirection::Withdrawal => *available -= amount,
-            }
-        }
-        AccountEvent::VenueExecution { .. }
-        | AccountEvent::VenueOrderPlaced { .. }
-        | AccountEvent::VenueOrderCancelled { .. }
-        | AccountEvent::CommandRejected { .. } => {}
-    }
-}
-
 #[test]
 fn commands_are_acknowledged_only_after_durability_and_gaps_are_not_applied() {
     let dir = tempfile::tempdir().unwrap();
     let mut server = server(dir.path());
     let venue = venue();
 
-    let first = exchange(&mut server, &venue, deposit(1, 100));
+    let first = exchange(&mut server, &venue, resting_sell(1, 1));
     let first_wal_sequence = match first.message {
         Response::Committed {
             wal_sequence,
-            outcome: Outcome::Funded { available_after },
+            outcome: Outcome::Placed {
+                resting_quantity, ..
+            },
         } => {
-            assert_eq!(available_after, 100);
+            assert_eq!(resting_quantity, engine::SCALE);
             assert!(wal_sequence <= server.engine().commit_sequence());
             wal_sequence
         }
         response => panic!("unexpected response: {response:?}"),
     };
 
-    let gap = exchange(&mut server, &venue, deposit(3, 999));
+    let gap = exchange(&mut server, &venue, resting_sell(3, 3));
     assert_eq!(
         gap.message,
         Response::NotApplied {
             expected_sequence: 2
         }
     );
-    assert_eq!(
-        server.engine().balance(AccountId(44), AssetId(1)).available,
-        100
-    );
 
-    let second = exchange(&mut server, &venue, deposit(2, 25));
+    let second = exchange(&mut server, &venue, resting_sell(2, 2));
     assert!(matches!(
         second.message,
         Response::Committed {
-            outcome: Outcome::Funded {
-                available_after: 125
-            },
+            outcome: Outcome::Placed { .. },
             ..
         }
     ));
 
-    let duplicate = exchange(&mut server, &venue, deposit(1, 100));
+    let duplicate = exchange(&mut server, &venue, resting_sell(1, 1));
     assert_eq!(duplicate, first);
     assert_eq!(
         match duplicate.message {
@@ -688,13 +615,13 @@ fn recovered_engine_resumes_each_venues_expected_sequence() {
     {
         let mut server = server(dir.path());
         assert!(matches!(
-            exchange(&mut server, &venue, deposit(1, 10)).message,
+            exchange(&mut server, &venue, resting_sell(1, 1)).message,
             Response::Committed { .. }
         ));
     }
 
     let mut recovered = server(dir.path());
-    let gap = exchange(&mut recovered, &venue, deposit(3, 10));
+    let gap = exchange(&mut recovered, &venue, resting_sell(3, 3));
     assert_eq!(
         gap.message,
         Response::NotApplied {
@@ -702,11 +629,9 @@ fn recovered_engine_resumes_each_venues_expected_sequence() {
         }
     );
     assert!(matches!(
-        exchange(&mut recovered, &venue, deposit(2, 10)).message,
+        exchange(&mut recovered, &venue, resting_sell(2, 2)).message,
         Response::Committed {
-            outcome: Outcome::Funded {
-                available_after: 20
-            },
+            outcome: Outcome::Placed { .. },
             ..
         }
     ));
@@ -751,7 +676,7 @@ fn zero_venue_and_sequence_are_refused_without_touching_state() {
     let mut server = server(dir.path());
     let venue = venue();
 
-    let mut invalid = deposit(1, 10);
+    let mut invalid = resting_sell(1, 1);
     invalid.venue_id = 0;
     assert_eq!(
         exchange(&mut server, &venue, invalid).message,
@@ -762,15 +687,14 @@ fn zero_venue_and_sequence_are_refused_without_touching_state() {
 
 #[test]
 fn gateway_source_and_permissions_are_checked_before_sequencing_and_redirects() {
-    use GatewayPermission::{Funding, MarketAdministration, Trading};
+    use GatewayPermission::{MarketAdministration, Trading};
 
     let dir = tempfile::tempdir().unwrap();
     let mut config = engine_config(dir.path());
     config.venue.gateways = [
         (7, "::ffff:127.0.0.1", Trading),
-        (8, "127.0.0.1", Funding),
-        (9, "127.0.0.1", MarketAdministration),
-        (10, "127.0.0.2", Funding),
+        (8, "127.0.0.1", MarketAdministration),
+        (9, "127.0.0.2", Trading),
     ]
     .map(|(id, source, permission)| GatewayConfig {
         venue_id: VenueId(id),
@@ -785,82 +709,33 @@ fn gateway_source_and_permissions_are_checked_before_sequencing_and_redirects() 
     )
     .unwrap();
     let venue = venue();
-    let funded = deposit(1, u128::from(engine::SCALE));
-    let cancel = Frame {
-        venue_id: 8,
-        sequence: 1,
-        message: Request::Cancel(lightfin_protocol::CancelOrder {
-            order_sequence: 1,
-            account_id: 44,
-        }),
-    };
-    let balance = Frame {
-        venue_id: 0,
-        sequence: 1,
-        message: Request::Balance(BalanceQuery {
-            account_id: 44,
-            asset_id: 1,
-        }),
-    };
-    let denied = [
-        funded,
-        Frame {
-            sequence: 99,
-            ..funded
-        },
-        Frame {
-            venue_id: 9,
-            ..funded
-        },
-        Frame {
-            venue_id: 10,
-            ..funded
-        },
-        Frame {
-            venue_id: 11,
-            ..funded
-        },
-        cancel,
-        balance,
-    ];
+    let order = resting_sell(1, 1);
     let unauthorized = Response::ProtocolError(ProtocolErrorCode::Unauthorized);
     for is_leader in [false, true] {
         server.set_leader(is_leader);
-        server.set_confirm_reads(true);
-        for request in denied {
+        for venue_id in [8, 9, 10] {
+            let request = Frame {
+                venue_id,
+                sequence: 99,
+                ..order
+            };
             assert_eq!(exchange(&mut server, &venue, request).message, unauthorized);
+            assert_eq!(server.engine().next_sequence(VenueId(venue_id)), 1);
         }
-        assert!(server.take_unsubmitted_read_tokens().is_empty());
     }
-    assert_eq!(server.counters().unauthorized_requests, 14);
+    assert_eq!(server.counters().unauthorized_requests, 6);
     assert_eq!(server.counters().commands_submitted, 0);
     assert_eq!(server.counters().gaps_rejected, 0);
-    for id in 7..=11 {
-        assert_eq!(server.engine().next_sequence(VenueId(id)), 1);
-    }
 
-    let funded = Frame {
-        venue_id: 8,
-        ..funded
-    };
-    let receipt = exchange(&mut server, &venue, funded);
+    let receipt = exchange(&mut server, &venue, order);
     assert!(matches!(
         receipt.message,
         Response::Committed {
-            outcome: Outcome::Funded { .. },
-            ..
-        }
-    ));
-    assert_eq!(exchange(&mut server, &venue, cancel).message, unauthorized);
-    assert_eq!(server.counters().duplicate_commands, 0);
-    assert_eq!(exchange(&mut server, &venue, funded), receipt);
-    assert!(matches!(
-        exchange(&mut server, &venue, resting_sell(1, 1)).message,
-        Response::Committed {
             outcome: Outcome::Placed { .. },
             ..
-        }
+        },
     ));
+    assert_eq!(exchange(&mut server, &venue, order), receipt);
 
     drop(server);
     let mut config = engine_config(dir.path());
@@ -871,11 +746,8 @@ fn gateway_source_and_permissions_are_checked_before_sequencing_and_redirects() 
         UdpServerConfig::default(),
     )
     .unwrap();
-    assert_eq!(reopened.engine().next_sequence(VenueId(8)), 2);
-    assert_eq!(
-        exchange(&mut reopened, &venue, funded).message,
-        unauthorized
-    );
+    assert_eq!(reopened.engine().next_sequence(VenueId(7)), 2);
+    assert_eq!(exchange(&mut reopened, &venue, order).message, unauthorized);
 }
 
 #[test]
@@ -907,12 +779,7 @@ fn only_market_administration_can_publish_lifecycle_changes() {
     let sender = venue();
     let mut definition = MarketDefinition {
         market_id: 2,
-        clearing: lightfin_protocol::ClearingMode::Spot,
         symbol: [0; 24],
-        base_asset_id: 1,
-        base_asset: [0; 16],
-        quote_asset_id: 3,
-        quote_asset: [0; 16],
         tick_size: 1_000_000,
         lot_size: 10_000,
         min_order_size: 10_000,
@@ -923,8 +790,6 @@ fn only_market_administration_can_publish_lifecycle_changes() {
         max_price_levels: 16,
     };
     definition.symbol[..7].copy_from_slice(b"BTC-EUR");
-    definition.base_asset[..3].copy_from_slice(b"BTC");
-    definition.quote_asset[..3].copy_from_slice(b"EUR");
     let list = Request::ListMarket(definition);
     let pause = Request::SetMarketStatus {
         market_id: 2,
@@ -1025,23 +890,9 @@ async fn public_events_are_sequenced_and_sent_only_for_durable_market_changes() 
     let mut server = server(dir.path()).with_market_data(publisher);
     let venue = venue();
 
-    assert!(matches!(
-        exchange(
-            &mut server,
-            &venue,
-            deposit(1, u128::from(10 * engine::SCALE))
-        )
-        .message,
-        Response::Committed { .. }
-    ));
     let mut bytes = [0; lightfin_protocol::MAX_DATAGRAM_LEN];
-    assert_eq!(
-        receiver.recv_from(&mut bytes).unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock,
-        "private funding leaked onto the public feed"
-    );
 
-    let placed = exchange(&mut server, &venue, resting_sell(2, 10));
+    let placed = exchange(&mut server, &venue, resting_sell(1, 10));
     let placed_wal = match placed.message {
         Response::Committed { wal_sequence, .. } => wal_sequence,
         response => panic!("unexpected response: {response:?}"),
@@ -1070,7 +921,7 @@ async fn public_events_are_sequenced_and_sent_only_for_durable_market_changes() 
         &venue,
         Frame {
             venue_id: 7,
-            sequence: 3,
+            sequence: 2,
             message: Request::Cancel(lightfin_protocol::CancelOrder {
                 order_sequence: 10,
                 account_id: 44,
@@ -1127,7 +978,7 @@ async fn public_events_are_sequenced_and_sent_only_for_durable_market_changes() 
         Err(lightfin_transport::ReplayError::CursorUnavailable { first_available, .. })
             if first_available == boundary + 1
     ));
-    let placed = exchange(&mut server, &venue, resting_sell(4, 11));
+    let placed = exchange(&mut server, &venue, resting_sell(3, 11));
     assert!(
         matches!(placed.message, Response::Committed { wal_sequence, .. } if wal_sequence == boundary + 1)
     );
@@ -1140,312 +991,9 @@ async fn public_events_are_sequenced_and_sent_only_for_durable_market_changes() 
     }
 }
 
-#[test]
-fn private_events_are_durable_replayable_and_support_balance_bootstrap() {
-    let dir = tempfile::tempdir().unwrap();
-    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-    receiver.set_nonblocking(true).unwrap();
-    let publisher = PrivateDataPublisher::new(
-        UdpSocket::bind("127.0.0.1:0").unwrap(),
-        receiver.local_addr().unwrap(),
-        77,
-    )
-    .unwrap();
-    let mut server = server(dir.path()).with_private_data(publisher);
-    let venue = venue();
-
-    let seller_deposit = exchange(
-        &mut server,
-        &venue,
-        Frame {
-            venue_id: 7,
-            sequence: 1,
-            message: Request::Deposit(Funding {
-                account_id: 44,
-                asset_id: 1,
-                amount: u128::from(2 * engine::SCALE),
-            }),
-        },
-    );
-    assert!(matches!(seller_deposit.message, Response::Committed { .. }));
-    assert!(matches!(
-        exchange(&mut server, &venue, resting_sell(2, 10)).message,
-        Response::Committed { .. }
-    ));
-    assert!(matches!(
-        exchange(
-            &mut server,
-            &venue,
-            Frame {
-                venue_id: 8,
-                sequence: 1,
-                message: Request::Deposit(Funding {
-                    account_id: 55,
-                    asset_id: 2,
-                    amount: u128::from(200 * engine::SCALE),
-                }),
-            },
-        )
-        .message,
-        Response::Committed { .. }
-    ));
-    let trade = exchange(
-        &mut server,
-        &venue,
-        Frame {
-            venue_id: 8,
-            sequence: 2,
-            message: Request::Place(PlaceOrder {
-                order_sequence: 20,
-                account_id: 55,
-                market_id: 1,
-                side: Side::Buy,
-                order_type: OrderType::Limit,
-                time_in_force: TimeInForce::ImmediateOrCancel,
-                post_only: false,
-                self_trade_prevention: false,
-                price: 100 * engine::SCALE,
-                quantity: engine::SCALE,
-            }),
-        },
-    );
-    let trade_wal = match trade.message {
-        Response::Committed { wal_sequence, .. } => wal_sequence,
-        response => panic!("unexpected response: {response:?}"),
-    };
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut live = Vec::new();
-    let mut bytes = [0; MAX_PACKED_DATAGRAM_LEN];
-    let mut saw_packed_events = false;
-    while live.len() < 6 {
-        match receiver.recv_from(&mut bytes) {
-            Ok((len, _)) => {
-                let before = live.len();
-                live.extend(
-                    frames(&bytes[..len])
-                        .map(|frame| decode_private_event(frame.unwrap()).unwrap()),
-                );
-                saw_packed_events |= live.len() - before > 1;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out awaiting private events"
-                );
-                std::thread::yield_now();
-            }
-            Err(error) => panic!("private receive failed: {error}"),
-        }
-    }
-    assert!(saw_packed_events);
-    assert_eq!(
-        live[0].event,
-        AccountEvent::Funding {
-            account_id: 44,
-            asset_id: 1,
-            direction: FundingDirection::Deposit,
-            amount: u128::from(2 * engine::SCALE),
-        }
-    );
-    assert!(matches!(
-        live[1].event,
-        AccountEvent::Reserved { account_id: 44, .. }
-    ));
-    assert_eq!(live[3].wal_sequence, trade_wal);
-    assert_eq!(live[3].event_index, 0);
-    assert_eq!(live[3].event_count, 3);
-    assert!(matches!(
-        live[4].event,
-        AccountEvent::Fill {
-            account_id: 44,
-            side: Side::Sell,
-            liquidity: LiquidityRole::Maker,
-            debited_asset_id: 1,
-            credited_asset_id: 2,
-            ..
-        }
-    ));
-    assert!(matches!(
-        live[5].event,
-        AccountEvent::Fill {
-            account_id: 55,
-            side: Side::Buy,
-            liquidity: LiquidityRole::Taker,
-            debited_asset_id: 2,
-            credited_asset_id: 1,
-            ..
-        }
-    ));
-
-    let snapshot = server.engine().account_snapshot(AccountId(55)).unwrap();
-    assert_eq!(snapshot.wal_sequence, trade_wal);
-    assert_eq!(snapshot.balances.len(), 2);
-    assert_eq!(snapshot.balances[0].asset, AssetId(1));
-    assert_eq!(
-        snapshot.balances[0].balance.available,
-        u128::from(engine::SCALE)
-    );
-    assert_eq!(snapshot.balances[1].asset, AssetId(2));
-    assert_eq!(
-        snapshot.balances[1].balance.available,
-        u128::from(100 * engine::SCALE)
-    );
-
-    let queried = exchange(
-        &mut server,
-        &venue,
-        Frame {
-            venue_id: 99,
-            sequence: 123,
-            message: Request::Balance(BalanceQuery {
-                account_id: 55,
-                asset_id: 2,
-            }),
-        },
-    );
-    assert!(matches!(
-        queried.message,
-        Response::Balance(lightfin_protocol::BalanceSnapshot {
-            wal_sequence,
-            account_id: 55,
-            asset_id: 2,
-            available,
-            reserved: 0,
-        }) if wal_sequence == trade_wal && available == u128::from(100 * engine::SCALE)
-    ));
-
-    assert!(matches!(
-        exchange(&mut server, &venue, resting_sell(3, 11)).message,
-        Response::Committed { .. }
-    ));
-    let open_snapshot = server.engine().account_snapshot(AccountId(44)).unwrap();
-    assert_eq!(open_snapshot.open_orders.len(), 1);
-    assert_eq!(open_snapshot.open_orders[0].order.order_id.sequence, 11);
-    let hold = open_snapshot.open_orders[0].hold.unwrap();
-    assert_eq!(hold.reserved_asset, AssetId(1));
-    assert_eq!(hold.reserved_amount, u128::from(engine::SCALE));
-    assert!(matches!(
-        exchange(
-            &mut server,
-            &venue,
-            Frame {
-                venue_id: 7,
-                sequence: 4,
-                message: Request::Cancel(lightfin_protocol::CancelOrder {
-                    order_sequence: 11,
-                    account_id: 44,
-                }),
-            },
-        )
-        .message,
-        Response::Committed { .. }
-    ));
-    assert!(matches!(
-        exchange(
-            &mut server,
-            &venue,
-            Frame {
-                venue_id: 8,
-                sequence: 3,
-                message: Request::Withdraw(Funding {
-                    account_id: 55,
-                    asset_id: 2,
-                    amount: u128::from(50 * engine::SCALE),
-                }),
-            },
-        )
-        .message,
-        Response::Committed { .. }
-    ));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while live.len() < 9 {
-        match receiver.recv_from(&mut bytes) {
-            Ok((len, _)) => live.extend(
-                frames(&bytes[..len]).map(|frame| decode_private_event(frame.unwrap()).unwrap()),
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out awaiting private events"
-                );
-                std::thread::yield_now();
-            }
-            Err(error) => panic!("private receive failed: {error}"),
-        }
-    }
-    assert!(matches!(live[6].event, AccountEvent::Reserved { .. }));
-    assert!(matches!(live[7].event, AccountEvent::Released { .. }));
-    assert!(matches!(
-        live[8].event,
-        AccountEvent::Funding {
-            direction: FundingDirection::Withdrawal,
-            ..
-        }
-    ));
-
-    let mut projected = HashMap::new();
-    for frame in &live {
-        apply_private_event(&mut projected, frame.event);
-    }
-    for (account, asset) in [(44, 1), (44, 2), (55, 1), (55, 2)] {
-        let actual = server.engine().balance(AccountId(account), AssetId(asset));
-        assert_eq!(
-            projected
-                .get(&(account, asset))
-                .copied()
-                .unwrap_or_default(),
-            (actual.available, actual.reserved)
-        );
-    }
-
-    let mut replayed = Vec::new();
-    let log = server.engine().committed_log();
-    let result = replay_private_events(&log, None, |event| replayed.push(event)).unwrap();
-    assert_eq!(result.events_visited, live.len());
-    for (live, replayed) in live.iter().zip(&replayed) {
-        assert_eq!(replayed.wal_sequence, live.wal_sequence);
-        assert_eq!(replayed.event_index, live.event_index);
-        assert_eq!(replayed.event_count, live.event_count);
-        assert_eq!(replayed.event, live.event);
-    }
-
-    let mut after_maker = Vec::new();
-    replay_private_events(
-        &log,
-        Some(RecoveryCursor::after_event(trade_wal, 1)),
-        |event| after_maker.push(event),
-    )
-    .unwrap();
-    assert_eq!(after_maker.len(), 4);
-    assert_eq!(after_maker[0].event_index, 2);
-
-    let mut one_record = Vec::new();
-    let page = replay_private_batch(
-        &log,
-        RecoveryCursor::after_record(trade_wal - 1),
-        NonZeroU64::MIN,
-        |event| one_record.push(event),
-    )
-    .unwrap();
-    assert_eq!(page.through, trade_wal);
-    assert_eq!(page.result.records_read, 1);
-    assert!(one_record.len() > 1);
-    assert_eq!(one_record.len(), one_record[0].event_count as usize);
-
-    let mut after_snapshot = Vec::new();
-    replay_private_events(
-        &log,
-        Some(RecoveryCursor::after_record(snapshot.wal_sequence)),
-        |event| after_snapshot.push(event),
-    )
-    .unwrap();
-    assert_eq!(after_snapshot.len(), 3);
-}
-
 #[tokio::test]
 async fn venue_cleared_execution_and_outcomes_survive_replay_and_restart() {
-    use lightfin_protocol::{ClearingMode, Disposition, RejectionCode};
+    use lightfin_protocol::{Disposition, RejectionCode};
 
     let dir = tempfile::tempdir().unwrap();
     let mut config = engine_config(dir.path());
@@ -1479,12 +1027,7 @@ async fn venue_cleared_execution_and_outcomes_survive_replay_and_restart() {
     symbol[..8].copy_from_slice(b"BTC-PERP");
     let market = MarketDefinition {
         market_id: 2,
-        clearing: ClearingMode::VenueCleared,
         symbol,
-        base_asset_id: 0,
-        base_asset: [0; 16],
-        quote_asset_id: 0,
-        quote_asset: [0; 16],
         tick_size: 5,
         lot_size: 1,
         min_order_size: 1,
@@ -1578,20 +1121,9 @@ async fn venue_cleared_execution_and_outcomes_survive_replay_and_restart() {
         Response::ProtocolError(ProtocolErrorCode::OutcomeExpired)
     );
     let snapshot = server.engine().account_snapshot(AccountId(44)).unwrap();
-    assert!(snapshot.balances.is_empty());
     assert_eq!(snapshot.open_orders.len(), 1);
-    let open_order = snapshot.open_orders[0];
-    assert_eq!(open_order.order.order_id.sequence, 12);
-    assert_eq!(open_order.order.quantity, 3);
-    assert_eq!(open_order.hold, None);
-    assert!(
-        server
-            .engine()
-            .reconciliation()
-            .unwrap()
-            .open_holds
-            .is_empty()
-    );
+    assert_eq!(snapshot.open_orders[0].order_id.sequence, 12);
+    assert_eq!(snapshot.open_orders[0].quantity, 3);
 
     let mut bytes = [0; MAX_PACKED_DATAGRAM_LEN];
     let mut live = Vec::new();
@@ -1719,7 +1251,7 @@ async fn venue_cleared_execution_and_outcomes_survive_replay_and_restart() {
         response.message,
         Response::Committed {
             wal_sequence: snapshot.wal_sequence + 1,
-            outcome: Outcome::VenueCancelled {
+            outcome: Outcome::Cancelled {
                 order_sequence: 12,
                 cancelled_quantity: 3
             },
@@ -1767,18 +1299,13 @@ fn a_non_leader_redirects_commands_and_answers_health() {
 
     // A command to a non-leader is redirected, not served; engine state is
     // untouched.
-    let redirect = exchange(&mut server, &venue, deposit(1, 100));
+    let redirect = exchange(&mut server, &venue, resting_sell(1, 1));
     assert_eq!(
         redirect.message,
         Response::NotLeader {
             term: 7,
             leader: Some(leader_addr),
         }
-    );
-    assert_eq!(
-        server.engine().balance(AccountId(44), AssetId(1)).available,
-        0,
-        "a redirected command never reaches the engine"
     );
 
     // Health is still answered by a non-leader, reporting the leader so a
@@ -1805,141 +1332,12 @@ fn a_non_leader_redirects_commands_and_answers_health() {
     // committed as a fresh command.
     server.set_leadership(true, 8, 1, None);
     assert!(server.is_leader());
-    let served = exchange(&mut server, &venue, deposit(1, 100));
+    let served = exchange(&mut server, &venue, resting_sell(1, 1));
     assert!(matches!(
         served.message,
         Response::Committed {
-            outcome: Outcome::Funded {
-                available_after: 100
-            },
+            outcome: Outcome::Placed { .. },
             ..
         }
     ));
-    assert_eq!(
-        server.engine().balance(AccountId(44), AssetId(1)).available,
-        100
-    );
-}
-
-#[test]
-fn a_committed_read_is_served_only_after_readindex_confirmation() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut server = server(dir.path());
-    let venue = venue();
-    // Replicated-style: reads need a ReadIndex confirmation, and this node
-    // leads.
-    server.set_confirm_reads(true);
-    server.set_leadership(true, 1, 1, None);
-
-    // Fund the account so the read has something to return.
-    let dep = exchange(&mut server, &venue, deposit(1, 100));
-    assert!(matches!(dep.message, Response::Committed { .. }));
-
-    // Send a balance query. It is queued, not answered, until confirmed.
-    let query = Frame {
-        venue_id: 7,
-        sequence: 0,
-        message: Request::Balance(lightfin_protocol::BalanceQuery {
-            account_id: 44,
-            asset_id: 1,
-        }),
-    };
-    let mut bytes = [0; lightfin_protocol::MAX_DATAGRAM_LEN];
-    let len = encode_request(&query, &mut bytes).unwrap();
-    venue
-        .send_to(&bytes[..len], server.local_addr().unwrap())
-        .unwrap();
-    // Poll until the query is ingested, asserting it is never answered.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let polled = server.poll(0).unwrap();
-        match venue.recv_from(&mut bytes) {
-            Ok(_) => panic!("served a committed read before ReadIndex confirmation"),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(error) => panic!("receive failed: {error}"),
-        }
-        if polled.received > 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "server did not receive the query"
-        );
-    }
-    // A few more polls: still no answer without a confirmation.
-    for _ in 0..3 {
-        server.poll(0).unwrap();
-        assert!(matches!(
-            venue.recv_from(&mut bytes),
-            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
-        ));
-    }
-
-    // The server surfaces the read's token for the driver; confirm it.
-    let tokens = server.take_unsubmitted_read_tokens();
-    assert_eq!(tokens.len(), 1, "the queued read should need one ReadIndex");
-    server.confirm_read(tokens[0], server.engine().commit_sequence());
-
-    // Now a poll serves the balance.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        server.poll(0).unwrap();
-        match venue.recv_from(&mut bytes) {
-            Ok((n, _)) => {
-                let response = decode_response(&bytes[..n]).unwrap();
-                match response.message {
-                    Response::Balance(balance) => {
-                        assert_eq!(balance.available, 100);
-                        assert_eq!(balance.account_id, 44);
-                        break;
-                    }
-                    other => panic!("unexpected response: {other:?}"),
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(error) => panic!("receive failed: {error}"),
-        }
-        assert!(Instant::now() < deadline, "confirmed read was never served");
-    }
-
-    // Losing leadership redirects any further in-flight read. Re-encode the
-    // query: `bytes` now holds the previous response.
-    let len = encode_request(&query, &mut bytes).unwrap();
-    venue
-        .send_to(&bytes[..len], server.local_addr().unwrap())
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        if server.poll(0).unwrap().received > 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "server did not receive the query"
-        );
-    }
-    let leader: SocketAddr = "127.0.0.1:9000".parse().unwrap();
-    server.set_leadership(false, 2, 3, Some(leader));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        server.poll(0).unwrap();
-        match venue.recv_from(&mut bytes) {
-            Ok((n, _)) => {
-                assert_eq!(
-                    decode_response(&bytes[..n]).unwrap().message,
-                    Response::NotLeader {
-                        term: 2,
-                        leader: Some(leader),
-                    }
-                );
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(error) => panic!("receive failed: {error}"),
-        }
-        assert!(
-            Instant::now() < deadline,
-            "in-flight read was not redirected"
-        );
-    }
 }

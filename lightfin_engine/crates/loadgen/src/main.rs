@@ -53,14 +53,6 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     market_id: u16,
 
-    /// Base (inventory) asset id — the market's base asset. Funded to the maker.
-    #[arg(long, default_value_t = 1)]
-    base_asset: u32,
-
-    /// Quote (cash) asset id — the market's quote asset. Funded to the taker.
-    #[arg(long, default_value_t = 100)]
-    quote_asset: u32,
-
     /// Limit price as a decimal (scaled by 1e8). Within the market's price band.
     #[arg(long, default_value = "1000.00")]
     price: String,
@@ -71,7 +63,7 @@ struct Args {
     quantity: String,
 
     /// Use the server's venue TOML to seed and trade all markets. Requires a
-    /// fresh benchmark cluster. Single-market price, quantity, and asset flags
+    /// fresh benchmark cluster. Single-market price and quantity flags
     /// apply only to the default alternating workload.
     #[arg(long)]
     book_config: Option<PathBuf>,
@@ -143,8 +135,7 @@ fn main() -> anyhow::Result<()> {
                 .map_err(|error| anyhow!("--quantity: {error}"))?,
         }
     };
-    let funding = workload.funding(&args);
-    let first_seq = 1 + funding.len() as u64;
+    let first_seq = 1_u64;
     ensure!(
         first_seq
             .checked_add(workload.seed_orders())
@@ -162,18 +153,6 @@ fn main() -> anyhow::Result<()> {
         args.peers.clone()
     };
 
-    eprintln!("discovering leader and funding accounts…");
-    for (index, deposit) in funding.into_iter().enumerate() {
-        await_funded(
-            &socket,
-            &mut leader,
-            &candidates,
-            args.venue_id,
-            1 + index as u64,
-            deposit,
-        )?;
-    }
-    eprintln!("leader = {leader}; funded. driving load…");
     if let Workload::Deep(books) = &workload {
         books.describe();
     }
@@ -196,25 +175,6 @@ enum Workload {
 }
 
 impl Workload {
-    fn funding(&self, args: &Args) -> Vec<wire::Funding> {
-        let deposit = |account_id, asset_id| wire::Funding {
-            account_id,
-            asset_id,
-            amount: u128::MAX / 4,
-        };
-        match self {
-            Self::Alternating { .. } => vec![
-                deposit(args.maker, args.base_asset),
-                deposit(args.taker, args.quote_asset),
-            ],
-            Self::Deep(books) => books
-                .assets()
-                .into_iter()
-                .flat_map(|asset| [deposit(args.maker, asset), deposit(args.taker, asset)])
-                .collect(),
-        }
-    }
-
     fn seed_orders(&self) -> u64 {
         match self {
             Self::Alternating { .. } => 0,
@@ -552,103 +512,6 @@ fn run_load(
         not_leader,
         latencies_us: latencies,
     })
-}
-
-/// Sends a deposit as `(venue, sequence)` and blocks until it commits, handling
-/// `NotLeader` (switch leader / rotate candidates) and transient
-/// `EngineUnavailable`. Used for funding and leader discovery.
-fn await_funded(
-    socket: &UdpSocket,
-    leader: &mut SocketAddr,
-    candidates: &[SocketAddr],
-    venue_id: u32,
-    sequence: u64,
-    funding: wire::Funding,
-) -> anyhow::Result<()> {
-    let mut send_buf = [0u8; wire::MAX_COMMAND_DATAGRAM_LEN];
-    let mut recv_buf = [0u8; wire::MAX_PACKED_DATAGRAM_LEN];
-    let mut cand_idx = 0usize;
-    let overall_deadline = Instant::now() + Duration::from_secs(30);
-
-    loop {
-        let frame = wire::Frame {
-            venue_id,
-            sequence,
-            message: wire::Request::Deposit(funding),
-        };
-        let len = wire::encode_request(&frame, &mut send_buf)
-            .map_err(|e| anyhow!("encoding command: {e:?}"))?;
-        socket
-            .send_to(&send_buf[..len], *leader)
-            .context("send_to")?;
-
-        let resend_at = Instant::now() + Duration::from_millis(500);
-        'wait: loop {
-            if Instant::now() > resend_at {
-                break; // resend
-            }
-            match socket.recv_from(&mut recv_buf) {
-                Ok((n, _)) => {
-                    for frame in wire::frames(&recv_buf[..n]) {
-                        let Ok(frame) = frame else {
-                            break;
-                        };
-                        let Ok(response) = wire::decode_response(frame) else {
-                            continue;
-                        };
-                        if response.sequence != sequence {
-                            continue;
-                        }
-                        match response.message {
-                            wire::Response::Committed {
-                                outcome: wire::Outcome::Funded { .. },
-                                ..
-                            } => return Ok(()),
-                            wire::Response::Committed { outcome, .. } => {
-                                bail!(
-                                    "unexpected funding outcome for sequence {sequence}: {outcome:?}"
-                                );
-                            }
-                            // expected past us ⇒ already applied on an earlier try.
-                            wire::Response::NotApplied { expected_sequence }
-                                if expected_sequence > sequence =>
-                            {
-                                return Ok(());
-                            }
-                            wire::Response::NotApplied { .. } => break 'wait,
-                            wire::Response::NotLeader { leader: to, .. } => {
-                                match to {
-                                    Some(addr) => *leader = addr,
-                                    None if !candidates.is_empty() => {
-                                        cand_idx = (cand_idx + 1) % candidates.len();
-                                        *leader = candidates[cand_idx];
-                                    }
-                                    None => {}
-                                }
-                                break 'wait;
-                            }
-                            wire::Response::ProtocolError(
-                                wire::ProtocolErrorCode::EngineUnavailable,
-                            ) => break 'wait,
-                            wire::Response::ProtocolError(code) => {
-                                bail!("protocol error {code:?} while funding sequence {sequence}")
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_micros(200));
-                }
-                Err(e) => return Err(e).context("recv_from"),
-            }
-        }
-        if Instant::now() > overall_deadline {
-            bail!(
-                "no Committed ack for sequence {sequence} within 30s — is a leader up and reachable at {leader}?"
-            );
-        }
-    }
 }
 
 fn open_socket(bufsize: usize) -> anyhow::Result<UdpSocket> {

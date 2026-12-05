@@ -161,7 +161,7 @@ cargo build --release -p lightfin-server -p lightfin-loadgen
 # Use the same market definitions and command-plane grants on every voter.
 cp config/venue.example.toml venue.toml
 # Before copying, set source_ips for gateway venue_id 1 to the private IPs
-# of the hosts that will run loadgen. Its commands need trading and funding.
+# of the hosts that will run loadgen. Its commands need the trading grant.
 
 for H in <N2_IP> <N3_IP>; do
   scp target/release/lightfin target/release/lightfin-loadgen venue.toml "$H":

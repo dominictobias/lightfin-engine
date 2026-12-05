@@ -23,15 +23,15 @@ func (m *ListMarket) sbePositionPtr() *uint64 {
 }
 
 const (
-	ListMarketSbeBlockLength     uint16 = uint16(135)
+	ListMarketSbeBlockLength     uint16 = uint16(94)
 	ListMarketSbeTemplateID      uint16 = uint16(7)
 	ListMarketSbeSchemaID        uint16 = uint16(77)
-	ListMarketSbeSchemaVersion   uint16 = uint16(2)
-	ListMarketSbeSemanticVersion string = "2.0"
+	ListMarketSbeSchemaVersion   uint16 = uint16(3)
+	ListMarketSbeSemanticVersion string = "3.0"
 )
 
 func (m *ListMarket) SbeBlockLength() uint16 {
-	return uint16(135)
+	return uint16(94)
 }
 
 func (m *ListMarket) SbeBlockAndHeaderLength() uint64 {
@@ -47,11 +47,11 @@ func (m *ListMarket) SbeSchemaId() uint16 {
 }
 
 func (m *ListMarket) SbeSchemaVersion() uint16 {
-	return uint16(2)
+	return uint16(3)
 }
 
 func (m *ListMarket) SbeSemanticVersion() string {
-	return "2.0"
+	return "3.0"
 }
 
 func (m *ListMarket) SbeSemanticType() string {
