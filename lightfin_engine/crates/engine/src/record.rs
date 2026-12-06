@@ -63,7 +63,7 @@ pub struct RecordedFill {
     pub maker_remaining_quantity: Quantity,
 }
 
-/// A complete, accepted order-placement transition.
+/// The match plan of an accepted placement or replacement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacedRecord {
     pub cmd_id: CommandId,
@@ -85,6 +85,14 @@ pub struct PlacedRecord {
     /// Wall-clock at acceptance, journalled so replay reproduces the exact
     /// execution timestamps a venue was told - never re-read from the clock.
     pub executed_at_millis: u64,
+}
+
+/// One atomic replacement of an existing resting order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmendedRecord {
+    pub replacement: PlacedRecord,
+    pub previous_quantity: Quantity,
+    pub priority_retained: bool,
 }
 
 /// A cancellation and the removed quantity.
@@ -149,6 +157,7 @@ pub enum Record {
         cmd_id: CommandId,
         change: MarketChange,
     },
+    Amended(AmendedRecord),
 }
 
 impl Record {
@@ -157,8 +166,20 @@ impl Record {
             Record::Binding { .. } => None,
             Record::Placed(record) => Some(record.cmd_id),
             Record::Cancelled(record) => Some(record.cmd_id),
+            Record::Amended(record) => Some(record.replacement.cmd_id),
             Record::Rejected { cmd_id, .. } | Record::MarketChanged { cmd_id, .. } => Some(*cmd_id),
         }
+    }
+}
+
+impl AmendedRecord {
+    pub(crate) fn retains_priority(
+        old_price: Price,
+        old_quantity: Quantity,
+        new_price: Price,
+        new_quantity: Quantity,
+    ) -> bool {
+        old_price == new_price && new_quantity <= old_quantity
     }
 }
 

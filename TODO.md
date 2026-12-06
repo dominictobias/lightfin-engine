@@ -29,14 +29,6 @@ collector cache. Authorized operators can manage market lifecycle.
   reconciliation results for open orders and gateway sequence
   watermarks, and require explicit operator approval before reopening ingress.
 
-## Shared trading features
-
-- **Add atomic amend/cancel-replace.** Apply the venue-authorized replacement and update the book
-  in one durable transition, leaving the original live if the replacement
-  fails. Preserve FIFO on same-price reductions in remaining quantity and
-  assign new priority on price changes or size increases. Carry the result
-  through the protocol, feeds and SDK.
-
 ## Venue SDKs
 
 - **Defer additional venue SDKs until the venue-facing APIs stabilize.** Other

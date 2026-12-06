@@ -21,6 +21,7 @@ pub enum RejectionCode {
     InvalidMarketDefinition = 0x15_u8,
     InvalidMarketTransition = 0x16_u8,
     MarketHasOpenOrders = 0x17_u8,
+    WouldSelfTrade = 0x18_u8,
     #[default]
     NullVal = 0xff_u8,
 }
@@ -48,6 +49,7 @@ impl From<u8> for RejectionCode {
             0x15_u8 => Self::InvalidMarketDefinition,
             0x16_u8 => Self::InvalidMarketTransition,
             0x17_u8 => Self::MarketHasOpenOrders,
+            0x18_u8 => Self::WouldSelfTrade,
             _ => Self::NullVal,
         }
     }
@@ -76,6 +78,7 @@ impl From<RejectionCode> for u8 {
             RejectionCode::InvalidMarketDefinition => 0x15_u8,
             RejectionCode::InvalidMarketTransition => 0x16_u8,
             RejectionCode::MarketHasOpenOrders => 0x17_u8,
+            RejectionCode::WouldSelfTrade => 0x18_u8,
             RejectionCode::NullVal => 0xff_u8,
         }
     }
@@ -106,6 +109,7 @@ impl core::str::FromStr for RejectionCode {
             "InvalidMarketDefinition" => Ok(Self::InvalidMarketDefinition),
             "InvalidMarketTransition" => Ok(Self::InvalidMarketTransition),
             "MarketHasOpenOrders" => Ok(Self::MarketHasOpenOrders),
+            "WouldSelfTrade" => Ok(Self::WouldSelfTrade),
             _ => Ok(Self::NullVal),
         }
     }
@@ -134,6 +138,7 @@ impl core::fmt::Display for RejectionCode {
             Self::InvalidMarketDefinition => write!(f, "InvalidMarketDefinition"),
             Self::InvalidMarketTransition => write!(f, "InvalidMarketTransition"),
             Self::MarketHasOpenOrders => write!(f, "MarketHasOpenOrders"),
+            Self::WouldSelfTrade => write!(f, "WouldSelfTrade"),
             Self::NullVal => write!(f, "NullVal"),
         }
     }

@@ -49,6 +49,8 @@ pub enum Rejection {
     InvalidMarketTransition(MarketId),
     #[error("market {0} still has open orders")]
     MarketHasOpenOrders(MarketId),
+    #[error("the replacement would self-trade")]
+    WouldSelfTrade,
 }
 
 /// Errors that are *not* durable outcomes: they mean the caller misused the

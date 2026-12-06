@@ -44,6 +44,7 @@ outcome. [Gateway protocol](protocol.md)
 | --- | --- |
 | `VenueExecution` | Decode the actual match price and contract quantity. Apply both account legs using `aggressorSide` for the taker and the opposite side for the maker. Update the working maker to `makerRemainingQuantity` and deduplicate by `(history, walSequence, fillIndex)`. |
 | `VenueOrderPlaced` | Finalize the taker's working reservation after the executions in that record. Use `restingQuantity` to retain exposure for the live remainder and release unused coverage. |
+| `VenueOrderAmended` | Resolve the pending replacement using its command ID. Apply the executions and reconcile the original and replacement reservations in the same transaction, keeping coverage for the actual remainder at the replacement price. |
 | `VenueOrderCancelled` | Release the committed `cancelledQuantity` from the working reservation after applying any preceding fills. |
 | `CommandRejected` | Resolve the outgoing command by `(venueId, commandSequence)`. Release a rejected placement's pending reservation. For a rejected cancel, retain exposure according to the order's already committed history. |
 | `MarketListed`, `MarketStatusChanged` | Apply the public catalog change in WAL order. Use the lifecycle receipt's WAL sequence as a boundary for private replay, even when that record has zero private events. |

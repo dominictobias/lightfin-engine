@@ -11,15 +11,22 @@ fn published_venue_vectors_round_trip() {
             .collect();
         let mut out = [0; MAX_DATAGRAM_LEN];
         let size = match name {
-            "Place" | "Cancel" | "HealthRequest" | "ListMarket" | "SetMarketStatus" => {
+            "Place" | "Cancel" | "Amend" | "HealthRequest" | "ListMarket" | "SetMarketStatus" => {
                 let command = decode_request(&bytes).unwrap();
                 assert_eq!((command.venue_id, command.sequence), (7, 42));
                 encode_request(&command, &mut out)
             }
-            "Trade" | "OrderRested" | "OrderCancelled" | "MarketListed" | "MarketStatusChanged" => {
-                encode_event(&decode_event(&bytes).unwrap(), &mut out)
-            }
-            "VenueExecution" | "VenueOrderPlaced" | "VenueOrderCancelled" | "CommandRejected" => {
+            "Trade"
+            | "OrderRested"
+            | "OrderCancelled"
+            | "OrderAmended"
+            | "MarketListed"
+            | "MarketStatusChanged" => encode_event(&decode_event(&bytes).unwrap(), &mut out),
+            "VenueExecution"
+            | "VenueOrderPlaced"
+            | "VenueOrderCancelled"
+            | "VenueOrderAmended"
+            | "CommandRejected" => {
                 encode_private_event(&decode_private_event(&bytes).unwrap(), &mut out)
             }
             _ => encode_response(&decode_response(&bytes).unwrap(), &mut out),

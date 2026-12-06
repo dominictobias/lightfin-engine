@@ -87,6 +87,18 @@ pub struct CancelOrder {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmendOrder {
+    /// The order id is (frame.venue_id, order_sequence) and stays the same.
+    pub order_sequence: u64,
+    pub account_id: u64,
+    pub price: u64,
+    /// Desired remaining quantity, before any replacement fills.
+    pub quantity: u64,
+    pub post_only: bool,
+    pub self_trade_prevention: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum MarketStatus {
     Active = 1,
@@ -121,6 +133,7 @@ pub fn market_name(bytes: &[u8]) -> Result<&str, CodecError> {
 pub enum Request {
     Place(PlaceOrder),
     Cancel(CancelOrder),
+    Amend(AmendOrder),
     Health,
     ListMarket(MarketDefinition),
     SetMarketStatus {
@@ -162,6 +175,7 @@ pub enum RejectionCode {
     InvalidMarketDefinition = 21,
     InvalidMarketTransition = 22,
     MarketHasOpenOrders = 23,
+    WouldSelfTrade = 24,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +189,13 @@ pub enum Outcome {
     Cancelled {
         order_sequence: u64,
         cancelled_quantity: u64,
+    },
+    Amended {
+        order_sequence: u64,
+        previous_quantity: u64,
+        filled_quantity: u64,
+        resting_quantity: u64,
+        priority_retained: bool,
     },
     MarketChanged {
         market_id: u16,
@@ -282,6 +303,16 @@ pub enum MarketEvent {
         order_sequence: u64,
         cancelled_quantity: u64,
     },
+    OrderAmended {
+        market_id: u16,
+        side: Side,
+        order_venue_id: u32,
+        order_sequence: u64,
+        price: u64,
+        previous_quantity: u64,
+        resting_quantity: u64,
+        priority_retained: bool,
+    },
 }
 
 /// Multicast sequence plus its exact durable source coordinate.
@@ -338,6 +369,20 @@ pub enum AccountEvent {
         market_id: u16,
         cancelled_quantity: u64,
         order_venue_id: u32,
+    },
+    VenueOrderAmended {
+        venue_id: u32,
+        command_sequence: u64,
+        order_venue_id: u32,
+        order_sequence: u64,
+        account_id: u64,
+        market_id: u16,
+        side: Side,
+        price: u64,
+        previous_quantity: u64,
+        filled_quantity: u64,
+        resting_quantity: u64,
+        priority_retained: bool,
     },
     CommandRejected {
         venue_id: u32,
@@ -473,6 +518,7 @@ byte_enum!(RejectionCode, {
     21 => RejectionCode::InvalidMarketDefinition,
     22 => RejectionCode::InvalidMarketTransition,
     23 => RejectionCode::MarketHasOpenOrders,
+    24 => RejectionCode::WouldSelfTrade,
 });
 byte_enum!(ProtocolErrorCode, {
     1 => ProtocolErrorCode::Malformed,

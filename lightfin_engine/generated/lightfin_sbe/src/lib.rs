@@ -5,9 +5,11 @@
 
 use ::core::convert::TryInto;
 
+pub mod amend_codec;
 pub mod boolean;
 pub mod cancel_codec;
 pub mod command_rejected_codec;
+pub mod committed_amended_codec;
 pub mod committed_market_changed_codec;
 pub mod committed_placed_codec;
 pub mod committed_rejected_codec;
@@ -23,6 +25,7 @@ pub mod market_status_changed_codec;
 pub mod message_header_codec;
 pub mod not_applied_codec;
 pub mod not_leader_codec;
+pub mod order_amended_codec;
 pub mod order_cancelled_codec;
 pub mod order_rested_codec;
 pub mod order_type;
@@ -35,6 +38,7 @@ pub mod side;
 pub mod time_in_force;
 pub mod trade_codec;
 pub mod venue_execution_codec;
+pub mod venue_order_amended_codec;
 pub mod venue_order_cancelled_codec;
 pub mod venue_order_placed_codec;
 

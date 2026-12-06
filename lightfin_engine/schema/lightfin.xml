@@ -72,6 +72,7 @@
       <validValue name="InvalidMarketDefinition">21</validValue>
       <validValue name="InvalidMarketTransition">22</validValue>
       <validValue name="MarketHasOpenOrders">23</validValue>
+      <validValue name="WouldSelfTrade">24</validValue>
     </enum>
     <enum name="ProtocolErrorCode" encodingType="uint8">
       <validValue name="Malformed">1</validValue>
@@ -118,6 +119,16 @@
     <field name="sequence" id="2" type="uint64"/>
     <field name="marketId" id="3" type="uint16"/>
     <field name="status" id="4" type="MarketStatus"/>
+  </sbe:message>
+  <sbe:message name="Amend" id="9">
+    <field name="venueId" id="1" type="uint32"/>
+    <field name="sequence" id="2" type="uint64"/>
+    <field name="orderSequence" id="3" type="uint64"/>
+    <field name="accountId" id="4" type="uint64"/>
+    <field name="price" id="5" type="uint64"/>
+    <field name="quantity" id="6" type="uint64"/>
+    <field name="postOnly" id="7" type="Boolean"/>
+    <field name="selfTradePrevention" id="8" type="Boolean"/>
   </sbe:message>
   <sbe:message name="CommittedPlaced" id="101">
     <field name="venueId" id="1" type="uint32"/>
@@ -183,6 +194,16 @@
     <field name="orderSequence" id="4" type="uint64"/>
     <field name="cancelledQuantity" id="5" type="uint64"/>
   </sbe:message>
+  <sbe:message name="CommittedAmended" id="112">
+    <field name="venueId" id="1" type="uint32"/>
+    <field name="sequence" id="2" type="uint64"/>
+    <field name="walSequence" id="3" type="uint64"/>
+    <field name="orderSequence" id="4" type="uint64"/>
+    <field name="previousQuantity" id="5" type="uint64"/>
+    <field name="filledQuantity" id="6" type="uint64"/>
+    <field name="restingQuantity" id="7" type="uint64"/>
+    <field name="priorityRetained" id="8" type="Boolean"/>
+  </sbe:message>
 
   <sbe:message name="Trade" id="201">
     <field name="streamEpoch" id="1" type="uint64"/>
@@ -236,6 +257,20 @@
     <field name="eventIndex" id="4" type="uint32"/>
     <field name="marketId" id="5" type="uint16"/>
     <field name="status" id="6" type="MarketStatus"/>
+  </sbe:message>
+  <sbe:message name="OrderAmended" id="206">
+    <field name="streamEpoch" id="1" type="uint64"/>
+    <field name="packetSequence" id="2" type="uint64"/>
+    <field name="walSequence" id="3" type="uint64"/>
+    <field name="eventIndex" id="4" type="uint32"/>
+    <field name="marketId" id="5" type="uint16"/>
+    <field name="side" id="6" type="Side"/>
+    <field name="orderVenueId" id="7" type="uint32"/>
+    <field name="orderSequence" id="8" type="uint64"/>
+    <field name="price" id="9" type="uint64"/>
+    <field name="previousQuantity" id="10" type="uint64"/>
+    <field name="restingQuantity" id="11" type="uint64"/>
+    <field name="priorityRetained" id="12" type="Boolean"/>
   </sbe:message>
   <sbe:message name="VenueExecution" id="305">
     <field name="streamEpoch" id="1" type="uint64"/>
@@ -299,5 +334,24 @@
     <field name="commandSequence" id="7" type="uint64"/>
     <field name="reason" id="8" type="RejectionCode"/>
     <field name="detail" id="9" type="uint16"/>
+  </sbe:message>
+  <sbe:message name="VenueOrderAmended" id="309">
+    <field name="streamEpoch" id="1" type="uint64"/>
+    <field name="packetSequence" id="2" type="uint64"/>
+    <field name="walSequence" id="3" type="uint64"/>
+    <field name="eventIndex" id="4" type="uint32"/>
+    <field name="eventCount" id="5" type="uint32"/>
+    <field name="venueId" id="6" type="uint32"/>
+    <field name="commandSequence" id="7" type="uint64"/>
+    <field name="orderVenueId" id="8" type="uint32"/>
+    <field name="orderSequence" id="9" type="uint64"/>
+    <field name="accountId" id="10" type="uint64"/>
+    <field name="marketId" id="11" type="uint16"/>
+    <field name="side" id="12" type="Side"/>
+    <field name="price" id="13" type="uint64"/>
+    <field name="previousQuantity" id="14" type="uint64"/>
+    <field name="filledQuantity" id="15" type="uint64"/>
+    <field name="restingQuantity" id="16" type="uint64"/>
+    <field name="priorityRetained" id="17" type="Boolean"/>
   </sbe:message>
 </sbe:messageSchema>

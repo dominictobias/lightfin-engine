@@ -2,6 +2,7 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 
 use engine::matching::OrderSide;
+use engine::record::AmendedRecord;
 use engine::{Market, MarketChange, Record};
 use lightfin_protocol::{self as wire, EventFrame, MarketEvent};
 use thiserror::Error;
@@ -166,7 +167,11 @@ pub fn visit_public_events(
 ) -> Result<usize, PublishError> {
     let mut count = 0;
     match record {
-        Record::Placed(placed) => {
+        Record::Placed(placed)
+        | Record::Amended(AmendedRecord {
+            replacement: placed,
+            ..
+        }) => {
             for (index, fill) in placed.fills.iter().enumerate() {
                 let event_index = u32::try_from(index).map_err(|_| PublishError::TooManyEvents)?;
                 visitor(
@@ -186,20 +191,30 @@ pub fn visit_public_events(
                 );
                 count += 1;
             }
-            if placed.resting_quantity != 0 {
-                let event_index =
-                    u32::try_from(placed.fills.len()).map_err(|_| PublishError::TooManyEvents)?;
-                visitor(
-                    event_index,
-                    MarketEvent::OrderRested {
-                        market_id: placed.market_id.0,
-                        side: side(placed.side),
-                        order_venue_id: placed.order_id.venue.0,
-                        order_sequence: placed.order_id.sequence,
-                        price: placed.price,
-                        quantity: placed.resting_quantity,
-                    },
-                );
+            let order_event = match record {
+                Record::Amended(amended) => Some(MarketEvent::OrderAmended {
+                    market_id: placed.market_id.0,
+                    side: side(placed.side),
+                    order_venue_id: placed.order_id.venue.0,
+                    order_sequence: placed.order_id.sequence,
+                    price: placed.price,
+                    previous_quantity: amended.previous_quantity,
+                    resting_quantity: placed.resting_quantity,
+                    priority_retained: amended.priority_retained,
+                }),
+                _ if placed.resting_quantity != 0 => Some(MarketEvent::OrderRested {
+                    market_id: placed.market_id.0,
+                    side: side(placed.side),
+                    order_venue_id: placed.order_id.venue.0,
+                    order_sequence: placed.order_id.sequence,
+                    price: placed.price,
+                    quantity: placed.resting_quantity,
+                }),
+                _ => None,
+            };
+            if let Some(event) = order_event {
+                let event_index = u32::try_from(count).map_err(|_| PublishError::TooManyEvents)?;
+                visitor(event_index, event);
                 count += 1;
             }
         }

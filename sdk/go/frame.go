@@ -67,6 +67,8 @@ func Decode(b []byte) (Message, error) {
 		return view(new(sbe.Place), &h, b)
 	case sbe.CancelSbeTemplateID:
 		return view(new(sbe.Cancel), &h, b)
+	case sbe.AmendSbeTemplateID:
+		return view(new(sbe.Amend), &h, b)
 
 	case sbe.HealthRequestSbeTemplateID:
 		return view(new(sbe.HealthRequest), &h, b)
@@ -95,6 +97,8 @@ func Decode(b []byte) (Message, error) {
 		return view(new(sbe.Trade), &h, b)
 	case sbe.OrderRestedSbeTemplateID:
 		return view(new(sbe.OrderRested), &h, b)
+	case sbe.OrderAmendedSbeTemplateID:
+		return view(new(sbe.OrderAmended), &h, b)
 	case sbe.OrderCancelledSbeTemplateID:
 		return view(new(sbe.OrderCancelled), &h, b)
 	case sbe.MarketListedSbeTemplateID:
@@ -108,10 +112,14 @@ func Decode(b []byte) (Message, error) {
 		return view(new(sbe.VenueOrderCancelled), &h, b)
 	case sbe.VenueOrderPlacedSbeTemplateID:
 		return view(new(sbe.VenueOrderPlaced), &h, b)
+	case sbe.VenueOrderAmendedSbeTemplateID:
+		return view(new(sbe.VenueOrderAmended), &h, b)
 	case sbe.VenueExecutionSbeTemplateID:
 		return view(new(sbe.VenueExecution), &h, b)
 	case sbe.CommittedVenueCancelledSbeTemplateID:
 		return view(new(sbe.CommittedVenueCancelled), &h, b)
+	case sbe.CommittedAmendedSbeTemplateID:
+		return view(new(sbe.CommittedAmended), &h, b)
 	}
 	return nil, fmt.Errorf("%w: unknown template %d", errFrame, h.TemplateId())
 }
@@ -216,6 +224,20 @@ func (b *Batch) Cancel(order, account uint64) {
 	appendRequest(b, new(sbe.Cancel)).SetOrderSequence(order).SetAccountId(account)
 }
 
+// Amendment replaces the resting limit price and remaining quantity under the
+// same order ID. Quantity is measured before any fills from the replacement.
+type Amendment struct {
+	OrderSequence, AccountID      uint64
+	Price, Quantity               uint64
+	PostOnly, SelfTradePrevention bool
+}
+
+func (b *Batch) Amend(a Amendment) {
+	appendRequest(b, new(sbe.Amend)).SetOrderSequence(a.OrderSequence).SetAccountId(a.AccountID).
+		SetPrice(a.Price).SetQuantity(a.Quantity).SetPostOnly(flag(a.PostOnly)).
+		SetSelfTradePrevention(flag(a.SelfTradePrevention))
+}
+
 // DecodeBatch returns generated views of complete length-prefixed SBE frames.
 func DecodeBatch(data []byte) ([]Message, error) {
 	var messages []Message
@@ -263,6 +285,9 @@ func validFields(m Message) bool {
 			validEnum(v.PostOnlyRaw(), sbe.LookupBoolean) &&
 			validEnum(v.SelfTradePreventionRaw(), sbe.LookupBoolean) &&
 			v.Padding() == 0
+	case *sbe.Amend:
+		return validEnum(v.PostOnlyRaw(), sbe.LookupBoolean) &&
+			validEnum(v.SelfTradePreventionRaw(), sbe.LookupBoolean)
 	case *sbe.ListMarket:
 		return validMarketDefinition(v.Definition())
 	case *sbe.MarketListed:
@@ -275,6 +300,8 @@ func validFields(m Message) bool {
 		return validEnum(v.StatusRaw(), sbe.LookupMarketStatus)
 	case *sbe.CommittedPlaced:
 		return validEnum(v.DispositionRaw(), sbe.LookupDisposition)
+	case *sbe.CommittedAmended:
+		return validEnum(v.PriorityRetainedRaw(), sbe.LookupBoolean)
 	case *sbe.CommittedRejected:
 		return validEnum(v.ReasonRaw(), sbe.LookupRejectionCode)
 	case *sbe.NotLeader:
@@ -289,6 +316,9 @@ func validFields(m Message) bool {
 		return validEnum(v.AggressorSideRaw(), sbe.LookupSide)
 	case *sbe.OrderRested:
 		return validEnum(v.SideRaw(), sbe.LookupSide)
+	case *sbe.OrderAmended:
+		return validEnum(v.SideRaw(), sbe.LookupSide) &&
+			validEnum(v.PriorityRetainedRaw(), sbe.LookupBoolean)
 
 	case *sbe.VenueExecution:
 		return validEnum(v.AggressorSideRaw(), sbe.LookupSide) &&
@@ -299,6 +329,10 @@ func validFields(m Message) bool {
 			v.EventIndex() < v.EventCount()
 	case *sbe.VenueOrderCancelled:
 		return v.EventIndex() < v.EventCount()
+	case *sbe.VenueOrderAmended:
+		return validEnum(v.SideRaw(), sbe.LookupSide) &&
+			validEnum(v.PriorityRetainedRaw(), sbe.LookupBoolean) &&
+			v.EventIndex() < v.EventCount()
 	case *sbe.CommandRejected:
 		return validEnum(v.ReasonRaw(), sbe.LookupRejectionCode) &&
 			v.EventIndex() < v.EventCount()
@@ -336,6 +370,8 @@ func (b *Batch) AppendCommands(template []byte) error {
 		case *sbe.Place:
 			v.SetVenueId(b.venue).SetSequence(seq)
 		case *sbe.Cancel:
+			v.SetVenueId(b.venue).SetSequence(seq)
+		case *sbe.Amend:
 			v.SetVenueId(b.venue).SetSequence(seq)
 
 		case *sbe.ListMarket:

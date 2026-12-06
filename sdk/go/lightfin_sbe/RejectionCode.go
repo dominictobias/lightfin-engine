@@ -31,6 +31,7 @@ const (
 	RejectionCode_InvalidMarketDefinition RejectionCode = RejectionCode(uint8(21))
 	RejectionCode_InvalidMarketTransition RejectionCode = RejectionCode(uint8(22))
 	RejectionCode_MarketHasOpenOrders     RejectionCode = RejectionCode(uint8(23))
+	RejectionCode_WouldSelfTrade          RejectionCode = RejectionCode(uint8(24))
 	RejectionCode_NULL_VALUE              RejectionCode = RejectionCode(uint8(255))
 )
 
@@ -78,6 +79,8 @@ func LookupRejectionCode(value uint8) (RejectionCode, error) {
 		return RejectionCode_InvalidMarketTransition, nil
 	case uint8(23):
 		return RejectionCode_MarketHasOpenOrders, nil
+	case uint8(24):
+		return RejectionCode_WouldSelfTrade, nil
 	case uint8(255):
 		return RejectionCode_NULL_VALUE, nil
 	}
@@ -127,6 +130,8 @@ func (value RejectionCode) String() string {
 		return "InvalidMarketTransition"
 	case RejectionCode_MarketHasOpenOrders:
 		return "MarketHasOpenOrders"
+	case RejectionCode_WouldSelfTrade:
+		return "WouldSelfTrade"
 	case RejectionCode_NULL_VALUE:
 		return "NULL_VALUE"
 	}

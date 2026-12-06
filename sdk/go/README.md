@@ -35,7 +35,14 @@ original sequence and use `Exchange`, or pass the encoded templates through
 decode as `*sbe.CommittedMarketChanged`. Public feed consumers receive
 `*sbe.MarketListed` and `*sbe.MarketStatusChanged`. [Market lifecycle](../../lightfin_engine/docs/protocol.md#market-lifecycle)
 
-A successful cancel replies with `*sbe.CommittedVenueCancelled`. The private feed exposes
+A successful cancel replies with `*sbe.CommittedVenueCancelled`.
+`Batch.Amend(Amendment{...})` replaces a resting order's price and remaining
+quantity under the same order ID. The successful reply decodes as
+`*sbe.CommittedAmended`. Public and private feed consumers receive
+`*sbe.OrderAmended` and `*sbe.VenueOrderAmended` after any replacement fills
+from the same WAL record. [Amendment contract](../../lightfin_engine/docs/protocol.md#atomic-amendment)
+
+The private feed also exposes
 `*sbe.VenueExecution`, `*sbe.VenueOrderPlaced`,
 `*sbe.VenueOrderCancelled` and `*sbe.CommandRejected`.
 Use the venue outbox's original command identity to resolve outcomes during

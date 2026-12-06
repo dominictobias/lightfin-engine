@@ -334,7 +334,7 @@ impl OrderBook {
         incoming: IncomingOrder,
         fills: &mut [Fill],
     ) -> Result<ExecutionReport, MatchError> {
-        self.preview_fills_with_limit(incoming, fills, usize::MAX)
+        self.preview_fills_with_limit(incoming, fills, usize::MAX, false)
     }
 
     pub(crate) fn preview_fills_with_limit(
@@ -342,8 +342,23 @@ impl OrderBook {
         incoming: IncomingOrder,
         fills: &mut [Fill],
         maker_visit_limit: usize,
+        replacing: bool,
     ) -> Result<ExecutionReport, MatchError> {
-        let (plan, will_rest) = self.preflight(incoming, fills.len(), maker_visit_limit)?;
+        let (plan, will_rest) = if replacing {
+            let index = *self
+                .order_index
+                .get(&incoming.order_id)
+                .ok_or(MatchError::OrderNotFound)?;
+            let original = &self.orders[index as usize];
+            debug_assert_eq!(original.side, incoming.side);
+            self.check_acceptance(incoming, true)?;
+            // The original is on the same side, so removing it only affects
+            // resting capacity. Its level is freed only if it is the sole order.
+            let frees_level = self.levels[original.level as usize].order_count == 1;
+            self.preflight_plan(incoming, fills.len(), maker_visit_limit, true, frees_level)?
+        } else {
+            self.preflight(incoming, fills.len(), maker_visit_limit)?
+        };
         let mut remaining = incoming.quantity;
         let mut fill_count = 0;
         'levels: for &level_index in self.opposite_levels(incoming.side) {
@@ -382,8 +397,9 @@ impl OrderBook {
         incoming: IncomingOrder,
         fills: &mut [Fill],
     ) -> Result<ExecutionReport, MatchError> {
-        self.check_acceptance(incoming)?;
-        let (plan, will_rest) = self.preflight_plan(incoming, fills.len(), usize::MAX)?;
+        self.check_acceptance(incoming, false)?;
+        let (plan, will_rest) =
+            self.preflight_plan(incoming, fills.len(), usize::MAX, false, false)?;
 
         let mut remaining = incoming.quantity;
         let mut fill_count = 0;
@@ -575,9 +591,9 @@ impl OrderBook {
     /// Common acceptance checks shared by [`Self::preflight`] and
     /// [`Self::execute`]. These are O(1) and must pass before any book
     /// mutation.
-    fn check_acceptance(&self, incoming: IncomingOrder) -> Result<(), MatchError> {
+    fn check_acceptance(&self, incoming: IncomingOrder, replacing: bool) -> Result<(), MatchError> {
         self.validate(incoming)?;
-        if self.order_index.contains_key(&incoming.order_id) {
+        if !replacing && self.order_index.contains_key(&incoming.order_id) {
             return Err(MatchError::DuplicateOrder);
         }
         if incoming.post_only && self.best_crossing_level(incoming).is_some() {
@@ -592,8 +608,8 @@ impl OrderBook {
         fill_capacity: usize,
         maker_visit_limit: usize,
     ) -> Result<(MatchPlan, bool), MatchError> {
-        self.check_acceptance(incoming)?;
-        self.preflight_plan(incoming, fill_capacity, maker_visit_limit)
+        self.check_acceptance(incoming, false)?;
+        self.preflight_plan(incoming, fill_capacity, maker_visit_limit, false, false)
     }
 
     /// Post-acceptance preflight: computes the match plan and validates
@@ -603,6 +619,8 @@ impl OrderBook {
         incoming: IncomingOrder,
         fill_capacity: usize,
         maker_visit_limit: usize,
+        frees_order: bool,
+        frees_level: bool,
     ) -> Result<(MatchPlan, bool), MatchError> {
         let plan = self.plan(incoming, maker_visit_limit)?;
         if incoming.time_in_force == TimeInForce::FillOrKill
@@ -625,10 +643,14 @@ impl OrderBook {
             && incoming.time_in_force == TimeInForce::GoodTilCancelled;
         if will_rest {
             let price = incoming.limit_price().expect("resting orders are limits");
-            if self.free_order == NONE && plan.makers_removed == 0 {
+            if !frees_order && self.free_order == NONE && plan.makers_removed == 0 {
                 return Err(MatchError::OrderCapacity);
             }
-            if !self.has_level(price) && self.free_level == NONE && plan.levels_removed == 0 {
+            if !frees_level
+                && !self.has_level(price)
+                && self.free_level == NONE
+                && plan.levels_removed == 0
+            {
                 return Err(MatchError::PriceLevelCapacity);
             }
         }
@@ -1339,10 +1361,12 @@ mod tests {
         }];
 
         assert_eq!(
-            book.preview_fills_with_limit(taker, &mut fills, 1),
+            book.preview_fills_with_limit(taker, &mut fills, 1, false),
             Err(MatchError::MakerVisitLimit)
         );
-        let report = book.preview_fills_with_limit(taker, &mut fills, 2).unwrap();
+        let report = book
+            .preview_fills_with_limit(taker, &mut fills, 2, false)
+            .unwrap();
         assert_eq!(report.fill_count, 1);
         assert_eq!(report.status, ExecutionStatus::PartiallyFilledCancelled);
         assert!(report.self_trade_prevented);

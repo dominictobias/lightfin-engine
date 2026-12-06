@@ -15,7 +15,7 @@ use ahash::AHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Rejection;
-use crate::record::{Disposition, MarketChange, MarketStatus, PlacedRecord, Record};
+use crate::record::{AmendedRecord, Disposition, MarketChange, MarketStatus, PlacedRecord, Record};
 
 const MARKET_SYMBOL_BYTES: usize = 24;
 // Limit the book allocation a single live listing can request on every voter.
@@ -69,6 +69,17 @@ impl Books {
 
     pub fn get_mut(&mut self, market_id: MarketId) -> Option<&mut OrderBook> {
         self.markets.get_mut(&market_id)?.book.as_mut()
+    }
+
+    fn active_book_mut(&mut self, market_id: MarketId) -> Result<&mut OrderBook, String> {
+        let market = self
+            .markets
+            .get_mut(&market_id)
+            .ok_or_else(|| format!("unknown market {market_id}"))?;
+        if market.status != MarketStatus::Active {
+            return Err(format!("order entry in inactive market {market_id}"));
+        }
+        Ok(market.book.as_mut().expect("active market has a book"))
     }
 
     pub(crate) fn validate_change(&self, change: &MarketChange) -> Result<(), Rejection> {
@@ -153,6 +164,13 @@ pub enum Outcome {
     MarketChanged {
         market_id: MarketId,
         status: MarketStatus,
+    },
+    Amended {
+        order_id: OrderId,
+        previous_quantity: Quantity,
+        filled_quantity: Quantity,
+        resting_quantity: Quantity,
+        priority_retained: bool,
     },
 }
 
@@ -394,7 +412,20 @@ impl EngineState {
                     return Err("binding record does not match the configured venue".to_string());
                 }
             }
-            Record::Placed(placed) => self.apply_placed(books, placed, sequence)?,
+            Record::Placed(placed) => {
+                self.apply_placed(books.active_book_mut(placed.market_id)?, placed, sequence)?;
+                self.commands.record(
+                    placed.cmd_id,
+                    Outcome::Placed {
+                        order_id: placed.order_id,
+                        filled_quantity: placed.fills.iter().map(|fill| fill.quantity).sum(),
+                        resting_quantity: placed.resting_quantity,
+                        disposition: placed.disposition,
+                    },
+                    sequence,
+                );
+            }
+            Record::Amended(amended) => self.apply_amended(books, amended, sequence)?,
             Record::Cancelled(cancelled) => {
                 let open = self
                     .open_orders
@@ -474,20 +505,10 @@ impl EngineState {
 
     fn apply_placed(
         &mut self,
-        books: &mut Books,
+        book: &mut OrderBook,
         placed: &PlacedRecord,
         sequence: u64,
     ) -> Result<(), String> {
-        let market = books
-            .market(placed.market_id)
-            .ok_or_else(|| format!("unknown market {}", placed.market_id))?;
-        if market.status != MarketStatus::Active {
-            return Err(format!("placement in inactive market {}", placed.market_id));
-        }
-        let book = books
-            .get_mut(placed.market_id)
-            .expect("active market has a book");
-
         for fill in &placed.fills {
             let maker = *self
                 .open_orders
@@ -544,14 +565,75 @@ impl EngineState {
             );
         }
 
-        let filled: Quantity = placed.fills.iter().map(|fill| fill.quantity).sum();
+        Ok(())
+    }
+
+    fn apply_amended(
+        &mut self,
+        books: &mut Books,
+        amended: &AmendedRecord,
+        sequence: u64,
+    ) -> Result<(), String> {
+        let replacement = &amended.replacement;
+        let order_id = replacement.order_id;
+        let original = self
+            .open_orders
+            .get_mut(&order_id)
+            .ok_or_else(|| format!("amendment of unknown order {order_id}"))?;
+        if original.account != replacement.account
+            || original.market_id != replacement.market_id
+            || original.side != replacement.side
+            || original.quantity != amended.previous_quantity
+            || replacement.cmd_id.venue != order_id.venue
+            || amended.priority_retained
+                != AmendedRecord::retains_priority(
+                    original.price,
+                    original.quantity,
+                    replacement.price,
+                    replacement.quantity,
+                )
+        {
+            return Err(format!("amendment does not match open order {order_id}"));
+        }
+        let book = books.active_book_mut(original.market_id)?;
+        let filled_quantity = replacement
+            .fills
+            .iter()
+            .try_fold(0u64, |total, fill| total.checked_add(fill.quantity))
+            .ok_or_else(|| format!("amendment fill overflow for {order_id}"))?;
+        if replacement.quantity == 0
+            || filled_quantity.checked_add(replacement.resting_quantity)
+                != Some(replacement.quantity)
+            || (amended.priority_retained && !replacement.fills.is_empty())
+        {
+            return Err(format!("invalid amendment quantities for {order_id}"));
+        }
+        if amended.priority_retained {
+            let reduction = original.quantity - replacement.resting_quantity;
+            if reduction > 0 {
+                let remaining = book
+                    .consume(order_id, reduction)
+                    .map_err(|error| format!("reduce {order_id}: {error:?}"))?;
+                if remaining != replacement.resting_quantity {
+                    return Err(format!("amendment remainder disagrees for {order_id}"));
+                }
+                original.quantity = remaining;
+            }
+        } else {
+            book.cancel(order_id)
+                .map_err(|error| format!("replace {order_id}: {error:?}"))?;
+            self.open_orders.remove(&order_id);
+            self.apply_placed(book, replacement, sequence)?;
+        }
+
         self.commands.record(
-            placed.cmd_id,
-            Outcome::Placed {
-                order_id: placed.order_id,
-                filled_quantity: filled,
-                resting_quantity: placed.resting_quantity,
-                disposition: placed.disposition,
+            replacement.cmd_id,
+            Outcome::Amended {
+                order_id,
+                previous_quantity: amended.previous_quantity,
+                filled_quantity,
+                resting_quantity: replacement.resting_quantity,
+                priority_retained: amended.priority_retained,
             },
             sequence,
         );

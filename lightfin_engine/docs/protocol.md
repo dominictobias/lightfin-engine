@@ -41,7 +41,7 @@ the permission for that request. Source ports can change between retries.
 
 | Permission | Requests |
 | --- | --- |
-| `trading` | Place and cancel |
+| `trading` | Place, cancel, and amend |
 | `market_administration` | List markets and change market status |
 
 Use separate source IPs and stream IDs for gateways with different privileges.
@@ -86,6 +86,31 @@ with reason `OrderWorkLimit` (18). The rejection consumes the command
 sequence, and retries within the deduplication window return its original WAL
 position. The same rule applies to GTC, IOC and fill-or-kill orders. These
 budgets apply alongside the market's `max_order_quantity`.
+
+### Atomic amendment
+
+`Amend` (9) replaces the price and remaining quantity of an open order in
+an active market. It uses a fresh command sequence and the existing order
+sequence in the same gateway stream. The account must own the order. The
+replacement keeps its order ID, market, and side, and is a GTC limit order
+with the request's post-only and self-trade prevention flags.
+
+`quantity` is the desired working quantity at sequencing time, before any
+replacement fills. It excludes prior fills. Same-price reductions and
+unchanged quantities retain FIFO priority. A price change or size increase
+gains new priority if any quantity rests. The usual price, size, and maker
+work limits apply. A business rejection leaves the original order and any
+potential makers untouched. If self-trade prevention would halt the
+replacement, the whole command is rejected with `WouldSelfTrade` (24), even
+if the planner had already found fills against other accounts.
+
+`CommittedAmended` (112) reports the original remaining quantity at
+sequencing, the quantity filled by the replacement, the actual resting
+quantity, and whether priority was retained. A zero resting quantity means
+the replacement filled completely. Retrying the same command returns its
+original committed outcome and WAL sequence within the deduplication window.
+Update all voters and feed consumers to builds that support these templates
+before submitting the first amendment.
 
 ### Packing
 
@@ -135,12 +160,18 @@ resume recovery from the last applied WAL cursor in the same WAL history.
 false gaps when a rejection produces no public
 event. Events are emitted only after their source WAL record is durable.
 
-The feed contains trades, newly resting orders, cancellations, `MarketListed`
-(`204`), and `MarketStatusChanged` (`205`). `MarketListed` carries the complete
+The feed contains trades, newly resting orders, cancellations, amendments,
+`MarketListed` (`204`), and `MarketStatusChanged` (`205`). `MarketListed` carries the complete
 definition of the newly active market. Both lifecycle messages have event index
 zero and replay from the same committed record as live publication. UDP
 multicast remains best effort; consumers recover through a separately served
 snapshot and WAL-derived replay stream.
+
+`OrderAmended` (206) follows any trades from the same WAL record. Update
+the existing order to the reported price and resting quantity. When
+`priorityRetained` is false, remove its old entry and insert any remainder
+at the tail of the new price level. A zero resting quantity removes the
+order. The event also reports the original remaining quantity.
 
 `Engine::market_snapshot(market_id)` supplies that bootstrap snapshot at an
 exact durable WAL sequence. It contains the market status, public order IDs,
@@ -180,9 +211,13 @@ infrastructure. Each event is one of:
   filled quantity, resting quantity, and disposition.
 - `VenueOrderCancelled` (307) reports the command and order IDs and the
   quantity removed from the venue-cleared book.
+- `VenueOrderAmended` (309) follows any replacement executions. It reports
+  the command and order IDs, account, market, side, replacement price,
+  original remaining quantity, replacement fills and remainder, and
+  whether the replacement retained its priority.
 - `CommandRejected` (308) reports the command ID and business rejection
   for a committed rejection. Use the command ID to look up the outgoing
-  place, cancel, or market action. Session errors are UDP responses.
+  place, cancel, amend, or market action. Session errors are UDP responses.
 
 Private frames carry `stream_epoch`, contiguous `packet_sequence`,
 `wal_sequence`, `event_index`, and `event_count`. Every event with the same WAL

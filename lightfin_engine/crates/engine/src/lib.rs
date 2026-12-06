@@ -67,7 +67,7 @@ pub use ids::{
     AccountId, CommandId, LevelQuantity, MarketId, OrderId, Price, Quantity, SCALE, VenueId,
 };
 pub use matching::OrderSide as Side;
-use record::{CancelledRecord, PlacedRecord, RecordedFill};
+use record::{AmendedRecord, CancelledRecord, PlacedRecord, RecordedFill};
 pub use record::{Disposition, MarketChange, MarketStatus, OrderType, Record, TimeInForce};
 use state::Books;
 pub use state::{EngineState, Lookup, OpenOrder, Outcome};
@@ -76,11 +76,11 @@ pub use state::{EngineState, Lookup, OpenOrder, Outcome};
 /// meaning of durable state changes in a way old logs must not be read under.
 const STATE_SCHEMA: &str = "lightfin.single-instance.state.v6";
 
-/// Maximum crossing makers a placement may inspect, including a maker that
+/// Maximum crossing makers a placement or amendment may inspect, including a maker that
 /// halts matching through self-trade prevention.
 pub const MAX_MAKER_VISITS_PER_ORDER: usize = 256;
 
-/// Maximum encoded WAL payload of a newly planned placement.
+/// Maximum encoded WAL payload of a newly planned placement or amendment.
 pub const MAX_PLACED_RECORD_BYTES: usize = 8 * 1024;
 
 /// A sequenced venue command.
@@ -88,6 +88,7 @@ pub const MAX_PLACED_RECORD_BYTES: usize = 8 * 1024;
 pub enum Command {
     Place(PlaceOrder),
     Cancel(CancelOrder),
+    Amend(AmendOrder),
     Market {
         cmd_id: CommandId,
         change: MarketChange,
@@ -99,6 +100,7 @@ impl Command {
         match self {
             Command::Place(place) => place.cmd_id,
             Command::Cancel(cancel) => cancel.cmd_id,
+            Command::Amend(amend) => amend.cmd_id,
             Command::Market { cmd_id, .. } => *cmd_id,
         }
     }
@@ -125,6 +127,19 @@ pub struct CancelOrder {
     pub cmd_id: CommandId,
     pub order_id: OrderId,
     pub account: AccountId,
+}
+
+/// Replace the price and remaining quantity of a resting limit order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmendOrder {
+    pub cmd_id: CommandId,
+    pub order_id: OrderId,
+    pub account: AccountId,
+    pub price: Price,
+    /// The desired quantity at sequencing time, before any replacement fills.
+    pub quantity: Quantity,
+    pub post_only: bool,
+    pub self_trade_prevention: bool,
 }
 
 /// A journaled command, with the commitment its acknowledgement owes.
@@ -910,8 +925,9 @@ impl Engine {
         }
 
         let record = match command {
-            Command::Place(place) => self.plan_place(place, now_millis),
+            Command::Place(place) => self.plan_place(place, now_millis, None).map(Record::Placed),
             Command::Cancel(cancel) => self.plan_cancel(cancel),
+            Command::Amend(amend) => self.plan_amend(amend, now_millis),
             Command::Market { cmd_id, change } => self
                 .books
                 .validate_change(&change)
@@ -941,16 +957,17 @@ impl Engine {
         let bytes = record::encode(&record)?;
         // Postcard uses variable-width fields, so a plan within the maker
         // limit can still exceed the payload budget.
-        let (record, bytes) = match record {
-            Record::Placed(placed) if bytes.len() > MAX_PLACED_RECORD_BYTES => {
-                let rejected = Record::Rejected {
-                    cmd_id: placed.cmd_id,
-                    rejection: Rejection::OrderWorkLimit,
-                };
-                let bytes = record::encode(&rejected)?;
-                (rejected, bytes)
-            }
-            _ => (record, bytes),
+        let (record, bytes) = if bytes.len() > MAX_PLACED_RECORD_BYTES
+            && matches!(record, Record::Placed(_) | Record::Amended(_))
+        {
+            let rejected = Record::Rejected {
+                cmd_id: record.cmd_id().expect("orders have command IDs"),
+                rejection: Rejection::OrderWorkLimit,
+            };
+            let bytes = record::encode(&rejected)?;
+            (rejected, bytes)
+        } else {
+            (record, bytes)
         };
         let bytes: Arc<[u8]> = bytes.into();
         let (sequence, progress) = match &mut self.journal {
@@ -997,8 +1014,51 @@ impl Engine {
         }))
     }
 
+    fn plan_amend(&mut self, amend: AmendOrder, now_millis: u64) -> Result<Record, Rejection> {
+        let original = *self
+            .state
+            .open_order(&amend.order_id)
+            .ok_or(Rejection::OrderNotFound)?;
+        if original.account != amend.account || original.order_id.venue != amend.cmd_id.venue {
+            return Err(Rejection::NotOrderOwner);
+        }
+        let priority_retained = AmendedRecord::retains_priority(
+            original.price,
+            original.quantity,
+            amend.price,
+            amend.quantity,
+        );
+        let replacement = self.plan_place(
+            PlaceOrder {
+                cmd_id: amend.cmd_id,
+                order_id: original.order_id,
+                account: original.account,
+                market_id: original.market_id,
+                side: original.side,
+                order_type: OrderType::Limit,
+                time_in_force: TimeInForce::GoodTilCancelled,
+                price: amend.price,
+                quantity: amend.quantity,
+                post_only: amend.post_only,
+                self_trade_prevention: amend.self_trade_prevention,
+            },
+            now_millis,
+            Some(priority_retained),
+        )?;
+        Ok(Record::Amended(AmendedRecord {
+            replacement,
+            previous_quantity: original.quantity,
+            priority_retained,
+        }))
+    }
+
     /// Validates an order and computes its complete match plan.
-    fn plan_place(&mut self, place: PlaceOrder, now_millis: u64) -> Result<Record, Rejection> {
+    fn plan_place(
+        &mut self,
+        place: PlaceOrder,
+        now_millis: u64,
+        amend_priority_retained: Option<bool>,
+    ) -> Result<PlacedRecord, Rejection> {
         let market = self
             .books
             .market(place.market_id)
@@ -1011,7 +1071,7 @@ impl Engine {
         // An order id that is still open anywhere on the venue cannot be
         // reused. The book below only detects a duplicate within its own
         // market; this also prevents aliasing the order across two markets.
-        if self.state.open_order(&place.order_id).is_some() {
+        if amend_priority_retained.is_none() && self.state.open_order(&place.order_id).is_some() {
             return Err(Rejection::DuplicateOrder);
         }
 
@@ -1037,9 +1097,27 @@ impl Engine {
 
         let book = market.book.as_ref().expect("active market has a book");
 
-        let report = book
-            .preview_fills_with_limit(incoming, &mut self.fills, MAX_MAKER_VISITS_PER_ORDER)
-            .map_err(map_match_error)?;
+        let report = if amend_priority_retained == Some(true) {
+            // An unchanged price already rests, so a reduction cannot cross.
+            matching::ExecutionReport {
+                status: matching::ExecutionStatus::Resting,
+                filled_quantity: 0,
+                resting_quantity: place.quantity,
+                fill_count: 0,
+                self_trade_prevented: false,
+            }
+        } else {
+            book.preview_fills_with_limit(
+                incoming,
+                &mut self.fills,
+                MAX_MAKER_VISITS_PER_ORDER,
+                amend_priority_retained.is_some(),
+            )
+            .map_err(map_match_error)?
+        };
+        if amend_priority_retained.is_some() && report.self_trade_prevented {
+            return Err(Rejection::WouldSelfTrade);
+        }
 
         let mut fills = Vec::with_capacity(report.fill_count);
         for fill in &self.fills[..report.fill_count] {
@@ -1057,7 +1135,7 @@ impl Engine {
             });
         }
 
-        let placed = PlacedRecord {
+        Ok(PlacedRecord {
             cmd_id: place.cmd_id,
             order_id: place.order_id,
             account: place.account,
@@ -1083,8 +1161,7 @@ impl Engine {
                 }
             },
             executed_at_millis: now_millis,
-        };
-        Ok(Record::Placed(placed))
+        })
     }
 
     /// Establishes a durable checkpoint, writes a snapshot of engine state at

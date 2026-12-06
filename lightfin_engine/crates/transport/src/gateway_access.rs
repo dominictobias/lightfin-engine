@@ -23,7 +23,9 @@ impl GatewayAccess {
     pub(crate) fn allows(&self, frame: &Frame<Request>, source: IpAddr) -> bool {
         let source = source.to_canonical();
         let permission = match frame.message {
-            Request::Place(_) | Request::Cancel(_) => GatewayPermission::Trading,
+            Request::Place(_) | Request::Cancel(_) | Request::Amend(_) => {
+                GatewayPermission::Trading
+            }
             Request::ListMarket(_) | Request::SetMarketStatus { .. } => {
                 GatewayPermission::MarketAdministration
             }

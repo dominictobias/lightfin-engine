@@ -133,6 +133,16 @@ pub fn encode_request(frame: &Frame<Request>, output: &mut [u8]) -> Result<usize
             e.order_sequence(v.order_sequence);
             e.account_id(v.account_id);
         }),
+        Request::Amend(v) => encode!(output, amend_codec, AmendEncoder, |e| {
+            e.venue_id(frame.venue_id);
+            e.sequence(frame.sequence);
+            e.order_sequence(v.order_sequence);
+            e.account_id(v.account_id);
+            e.price(v.price);
+            e.quantity(v.quantity);
+            e.post_only((v.post_only as u8).into());
+            e.self_trade_prevention((v.self_trade_prevention as u8).into());
+        }),
         Request::ListMarket(v) => encode!(output, list_market_codec, ListMarketEncoder, |e| {
             e.venue_id(frame.venue_id);
             e.sequence(frame.sequence);
@@ -197,6 +207,21 @@ pub fn decode_request(input: &[u8]) -> Result<Frame<Request>, CodecError> {
                 venue_id: d.venue_id(),
                 sequence: d.sequence(),
                 message: Request::Health,
+            })
+        }
+        sbe::amend_codec::SBE_TEMPLATE_ID => {
+            let d = decoder!(h, amend_codec, AmendDecoder);
+            Ok(Frame {
+                venue_id: d.venue_id(),
+                sequence: d.sequence(),
+                message: Request::Amend(AmendOrder {
+                    order_sequence: d.order_sequence(),
+                    account_id: d.account_id(),
+                    price: d.price(),
+                    quantity: d.quantity(),
+                    post_only: boolean(d.post_only())?,
+                    self_trade_prevention: boolean(d.self_trade_prevention())?,
+                }),
             })
         }
         sbe::list_market_codec::SBE_TEMPLATE_ID => {
@@ -264,6 +289,31 @@ pub fn encode_response(frame: &Frame<Response>, output: &mut [u8]) -> Result<usi
                 e.wal_sequence(wal_sequence);
                 e.order_sequence(order_sequence);
                 e.cancelled_quantity(cancelled_quantity);
+            }
+        ),
+        Response::Committed {
+            wal_sequence,
+            outcome:
+                Outcome::Amended {
+                    order_sequence,
+                    previous_quantity,
+                    filled_quantity,
+                    resting_quantity,
+                    priority_retained,
+                },
+        } => encode!(
+            output,
+            committed_amended_codec,
+            CommittedAmendedEncoder,
+            |e| {
+                e.venue_id(frame.venue_id);
+                e.sequence(frame.sequence);
+                e.wal_sequence(wal_sequence);
+                e.order_sequence(order_sequence);
+                e.previous_quantity(previous_quantity);
+                e.filled_quantity(filled_quantity);
+                e.resting_quantity(resting_quantity);
+                e.priority_retained((priority_retained as u8).into());
             }
         ),
         Response::Committed {
@@ -385,6 +435,23 @@ pub fn decode_response(input: &[u8]) -> Result<Frame<Response>, CodecError> {
                 },
             })
         }
+        sbe::committed_amended_codec::SBE_TEMPLATE_ID => {
+            let d = decoder!(h, committed_amended_codec, CommittedAmendedDecoder);
+            Ok(Frame {
+                venue_id: d.venue_id(),
+                sequence: d.sequence(),
+                message: Response::Committed {
+                    wal_sequence: d.wal_sequence(),
+                    outcome: Outcome::Amended {
+                        order_sequence: d.order_sequence(),
+                        previous_quantity: d.previous_quantity(),
+                        filled_quantity: d.filled_quantity(),
+                        resting_quantity: d.resting_quantity(),
+                        priority_retained: boolean(d.priority_retained())?,
+                    },
+                },
+            })
+        }
         sbe::committed_rejected_codec::SBE_TEMPLATE_ID => {
             let d = decoder!(h, committed_rejected_codec, CommittedRejectedDecoder);
             Ok(Frame {
@@ -473,6 +540,29 @@ pub fn decode_response(input: &[u8]) -> Result<Frame<Response>, CodecError> {
 
 pub fn encode_event(frame: &EventFrame, output: &mut [u8]) -> Result<usize, CodecError> {
     match frame.event {
+        MarketEvent::OrderAmended {
+            market_id,
+            side,
+            order_venue_id,
+            order_sequence,
+            price,
+            previous_quantity,
+            resting_quantity,
+            priority_retained,
+        } => encode!(output, order_amended_codec, OrderAmendedEncoder, |e| {
+            e.stream_epoch(frame.stream_epoch);
+            e.packet_sequence(frame.packet_sequence);
+            e.wal_sequence(frame.wal_sequence);
+            e.event_index(frame.event_index);
+            e.market_id(market_id);
+            e.side((side as u8).into());
+            e.order_venue_id(order_venue_id);
+            e.order_sequence(order_sequence);
+            e.price(price);
+            e.previous_quantity(previous_quantity);
+            e.resting_quantity(resting_quantity);
+            e.priority_retained((priority_retained as u8).into());
+        }),
         MarketEvent::MarketListed(definition) => {
             encode!(output, market_listed_codec, MarketListedEncoder, |e| {
                 e.stream_epoch(frame.stream_epoch);
@@ -614,6 +704,25 @@ pub fn decode_event(input: &[u8]) -> Result<EventFrame, CodecError> {
                 },
             })
         }
+        sbe::order_amended_codec::SBE_TEMPLATE_ID => {
+            let d = decoder!(h, order_amended_codec, OrderAmendedDecoder);
+            Ok(EventFrame {
+                stream_epoch: d.stream_epoch(),
+                packet_sequence: d.packet_sequence(),
+                wal_sequence: d.wal_sequence(),
+                event_index: d.event_index(),
+                event: MarketEvent::OrderAmended {
+                    market_id: d.market_id(),
+                    side: Side::try_from(d.side() as u8)?,
+                    order_venue_id: d.order_venue_id(),
+                    order_sequence: d.order_sequence(),
+                    price: d.price(),
+                    previous_quantity: d.previous_quantity(),
+                    resting_quantity: d.resting_quantity(),
+                    priority_retained: boolean(d.priority_retained())?,
+                },
+            })
+        }
         sbe::market_listed_codec::SBE_TEMPLATE_ID => {
             let d = decoder!(h, market_listed_codec, MarketListedDecoder);
             Ok(EventFrame {
@@ -742,6 +851,43 @@ pub fn encode_private_event(
                 e.order_venue_id(order_venue_id);
             }
         ),
+        AccountEvent::VenueOrderAmended {
+            venue_id,
+            command_sequence,
+            order_venue_id,
+            order_sequence,
+            account_id,
+            market_id,
+            side,
+            price,
+            previous_quantity,
+            filled_quantity,
+            resting_quantity,
+            priority_retained,
+        } => encode!(
+            output,
+            venue_order_amended_codec,
+            VenueOrderAmendedEncoder,
+            |e| {
+                e.stream_epoch(frame.stream_epoch);
+                e.packet_sequence(frame.packet_sequence);
+                e.wal_sequence(frame.wal_sequence);
+                e.event_index(frame.event_index);
+                e.event_count(frame.event_count);
+                e.venue_id(venue_id);
+                e.command_sequence(command_sequence);
+                e.order_venue_id(order_venue_id);
+                e.order_sequence(order_sequence);
+                e.account_id(account_id);
+                e.market_id(market_id);
+                e.side((side as u8).into());
+                e.price(price);
+                e.previous_quantity(previous_quantity);
+                e.filled_quantity(filled_quantity);
+                e.resting_quantity(resting_quantity);
+                e.priority_retained((priority_retained as u8).into());
+            }
+        ),
         AccountEvent::CommandRejected {
             venue_id,
             command_sequence,
@@ -841,6 +987,33 @@ pub fn decode_private_event(input: &[u8]) -> Result<PrivateEventFrame, CodecErro
                     market_id: d.market_id(),
                     cancelled_quantity: d.cancelled_quantity(),
                     order_venue_id: d.order_venue_id(),
+                },
+            })
+        }
+        sbe::venue_order_amended_codec::SBE_TEMPLATE_ID => {
+            let d = decoder!(h, venue_order_amended_codec, VenueOrderAmendedDecoder);
+            if d.event_index() >= d.event_count() {
+                return Err(CodecError::InvalidField);
+            }
+            Ok(PrivateEventFrame {
+                stream_epoch: d.stream_epoch(),
+                packet_sequence: d.packet_sequence(),
+                wal_sequence: d.wal_sequence(),
+                event_index: d.event_index(),
+                event_count: d.event_count(),
+                event: AccountEvent::VenueOrderAmended {
+                    venue_id: d.venue_id(),
+                    command_sequence: d.command_sequence(),
+                    order_venue_id: d.order_venue_id(),
+                    order_sequence: d.order_sequence(),
+                    account_id: d.account_id(),
+                    market_id: d.market_id(),
+                    side: Side::try_from(d.side() as u8)?,
+                    price: d.price(),
+                    previous_quantity: d.previous_quantity(),
+                    filled_quantity: d.filled_quantity(),
+                    resting_quantity: d.resting_quantity(),
+                    priority_retained: boolean(d.priority_retained())?,
                 },
             })
         }

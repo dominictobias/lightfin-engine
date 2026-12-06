@@ -8,6 +8,7 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 
 use engine::matching::OrderSide;
+use engine::record::AmendedRecord;
 use engine::record::Record;
 use lightfin_protocol::{self as wire, AccountEvent, PrivateEventFrame};
 use thiserror::Error;
@@ -178,7 +179,11 @@ pub fn visit_private_events(
         index += 1;
     };
     match record {
-        Record::Placed(placed) => {
+        Record::Placed(placed)
+        | Record::Amended(AmendedRecord {
+            replacement: placed,
+            ..
+        }) => {
             let mut filled_quantity = 0;
             for (fill_index, fill) in placed.fills.iter().enumerate() {
                 filled_quantity += fill.quantity;
@@ -198,18 +203,34 @@ pub fn visit_private_events(
                     executed_at_millis: placed.executed_at_millis,
                 });
             }
-            emit(AccountEvent::VenueOrderPlaced {
-                venue_id: placed.cmd_id.venue.0,
-                command_sequence: placed.cmd_id.sequence,
-                order_venue_id: placed.order_id.venue.0,
-                order_sequence: placed.order_id.sequence,
-                account_id: placed.account.0,
-                market_id: placed.market_id.0,
-                side: wire_side(placed.side),
-                price: placed.price,
-                filled_quantity,
-                resting_quantity: placed.resting_quantity,
-                disposition: wire_disposition(placed.disposition),
+            emit(match record {
+                Record::Amended(amended) => AccountEvent::VenueOrderAmended {
+                    venue_id: placed.cmd_id.venue.0,
+                    command_sequence: placed.cmd_id.sequence,
+                    order_venue_id: placed.order_id.venue.0,
+                    order_sequence: placed.order_id.sequence,
+                    account_id: placed.account.0,
+                    market_id: placed.market_id.0,
+                    side: wire_side(placed.side),
+                    price: placed.price,
+                    previous_quantity: amended.previous_quantity,
+                    filled_quantity,
+                    resting_quantity: placed.resting_quantity,
+                    priority_retained: amended.priority_retained,
+                },
+                _ => AccountEvent::VenueOrderPlaced {
+                    venue_id: placed.cmd_id.venue.0,
+                    command_sequence: placed.cmd_id.sequence,
+                    order_venue_id: placed.order_id.venue.0,
+                    order_sequence: placed.order_id.sequence,
+                    account_id: placed.account.0,
+                    market_id: placed.market_id.0,
+                    side: wire_side(placed.side),
+                    price: placed.price,
+                    filled_quantity,
+                    resting_quantity: placed.resting_quantity,
+                    disposition: wire_disposition(placed.disposition),
+                },
             });
         }
         Record::Cancelled(cancelled) => {
@@ -240,7 +261,11 @@ pub fn visit_private_events(
 
 fn private_event_count(record: &Record) -> Result<u32, PrivatePublishError> {
     let count = match record {
-        Record::Placed(placed) => placed
+        Record::Placed(placed)
+        | Record::Amended(AmendedRecord {
+            replacement: placed,
+            ..
+        }) => placed
             .fills
             .len()
             .checked_add(1)

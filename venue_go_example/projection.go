@@ -249,6 +249,13 @@ func applyBalanceEvent(ledger *bolt.Bucket, event privateEvent) error {
 		return updateOrder(ledger, e.OrderVenueId(), e.OrderSequence(), 0, 0, &remaining)
 	case *sbe.VenueOrderCancelled:
 		return updateOrder(ledger, e.OrderVenueId(), e.OrderSequence(), 0, 0, &zero)
+	case *sbe.VenueOrderAmended:
+		venue := binary.BigEndian.AppendUint32(nil, e.OrderVenueId())
+		if ledger.Bucket(ordersBucket).Get(venue) != nil {
+			return fmt.Errorf("no amendment reservation for demo order %d/%d",
+				e.OrderVenueId(), e.OrderSequence())
+		}
+		return nil
 	case *sbe.CommandRejected:
 		for _, order := range demoOrders {
 			if e.VenueId() == order.venue && e.CommandSequence() == 1 {

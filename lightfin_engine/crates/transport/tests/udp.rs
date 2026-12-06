@@ -558,6 +558,165 @@ fn resting_sell(sequence: u64, order_sequence: u64) -> Frame<Request> {
 }
 
 #[test]
+fn crossing_amendment_has_one_receipt_and_matching_live_and_replayed_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let sender = venue();
+    let receiver = || {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        socket
+    };
+    let public = receiver();
+    let private = receiver();
+    let mut server = server(dir.path())
+        .with_market_data(
+            MarketDataPublisher::new(receiver(), public.local_addr().unwrap(), 1).unwrap(),
+        )
+        .with_private_data(
+            PrivateDataPublisher::new(receiver(), private.local_addr().unwrap(), 1).unwrap(),
+        );
+    exchange(&mut server, &sender, resting_sell(1, 10));
+    let Request::Place(mut bid) = resting_sell(1, 20).message else {
+        unreachable!();
+    };
+    bid.side = Side::Buy;
+    bid.account_id = 55;
+    bid.price = 90 * engine::SCALE;
+    exchange(
+        &mut server,
+        &sender,
+        Frame {
+            venue_id: 8,
+            sequence: 1,
+            message: Request::Place(bid),
+        },
+    );
+    let amend = Frame {
+        venue_id: 8,
+        sequence: 2,
+        message: Request::Amend(lightfin_protocol::AmendOrder {
+            order_sequence: 20,
+            account_id: 55,
+            price: 100 * engine::SCALE,
+            quantity: 2 * engine::SCALE,
+            post_only: false,
+            self_trade_prevention: true,
+        }),
+    };
+    let receipt = exchange(&mut server, &sender, amend);
+    let Response::Committed {
+        wal_sequence,
+        outcome,
+    } = receipt.message
+    else {
+        panic!("expected committed amendment, got {receipt:?}");
+    };
+    assert_eq!(
+        outcome,
+        Outcome::Amended {
+            order_sequence: 20,
+            previous_quantity: engine::SCALE,
+            filled_quantity: engine::SCALE,
+            resting_quantity: engine::SCALE,
+            priority_retained: false,
+        }
+    );
+    assert_eq!(exchange(&mut server, &sender, amend), receipt);
+    assert_eq!(server.engine().commit_sequence(), wal_sequence);
+
+    let log = server.engine().committed_log();
+    let cursor = Some(RecoveryCursor::after_record(wal_sequence - 1));
+    let mut public_replay = Vec::new();
+    replay_public_events(&log, cursor, |frame| {
+        public_replay.push((frame.event_index, frame.event));
+    })
+    .unwrap();
+    let mut private_replay = Vec::new();
+    replay_private_events(&log, cursor, |frame| {
+        private_replay.push((frame.event_index, frame.event_count, frame.event));
+    })
+    .unwrap();
+    assert!(matches!(
+        public_replay.as_slice(),
+        [
+            (
+                0,
+                MarketEvent::Trade {
+                    maker_order_sequence: 10,
+                    taker_order_sequence: 20,
+                    ..
+                }
+            ),
+            (
+                1,
+                MarketEvent::OrderAmended {
+                    order_sequence: 20,
+                    resting_quantity: engine::SCALE,
+                    priority_retained: false,
+                    ..
+                }
+            ),
+        ]
+    ));
+    assert!(matches!(
+        private_replay.as_slice(),
+        [
+            (0, 2, AccountEvent::VenueExecution { fill_index: 0, .. }),
+            (
+                1,
+                2,
+                AccountEvent::VenueOrderAmended {
+                    order_sequence: 20,
+                    command_sequence: 2,
+                    account_id: 55,
+                    filled_quantity: engine::SCALE,
+                    resting_quantity: engine::SCALE,
+                    ..
+                }
+            ),
+        ]
+    ));
+
+    let mut bytes = [0; MAX_PACKED_DATAGRAM_LEN];
+    let mut public_live = Vec::new();
+    while public_live.len() < public_replay.len() {
+        let len = public.recv(&mut bytes).unwrap();
+        for frame in frames(&bytes[..len]) {
+            let event = decode_event(frame.unwrap()).unwrap();
+            if event.wal_sequence == wal_sequence {
+                public_live.push((event.event_index, event.event));
+            }
+        }
+    }
+    let mut private_live = Vec::new();
+    while private_live.len() < private_replay.len() {
+        let len = private.recv(&mut bytes).unwrap();
+        for frame in frames(&bytes[..len]) {
+            let event = decode_private_event(frame.unwrap()).unwrap();
+            if event.wal_sequence == wal_sequence {
+                private_live.push((event.event_index, event.event_count, event.event));
+            }
+        }
+    }
+    assert_eq!(public_live, public_replay);
+    assert_eq!(private_live, private_replay);
+
+    drop(server);
+    let mut restarted = self::server(dir.path());
+    assert_eq!(exchange(&mut restarted, &sender, amend), receipt);
+    let book = restarted
+        .engine()
+        .market_snapshot(engine::MarketId(1))
+        .unwrap();
+    assert!(book.asks.is_empty());
+    assert_eq!(book.bids.len(), 1);
+    assert_eq!(book.bids[0].price, 100 * engine::SCALE);
+    assert_eq!(book.bids[0].quantity, engine::SCALE);
+}
+
+#[test]
 fn commands_are_acknowledged_only_after_durability_and_gaps_are_not_applied() {
     let dir = tempfile::tempdir().unwrap();
     let mut server = server(dir.path());

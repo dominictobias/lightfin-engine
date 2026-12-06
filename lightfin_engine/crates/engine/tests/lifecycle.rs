@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use engine::{
-    AccountId, Command, Disposition, Engine, EngineError, MAX_MAKER_VISITS_PER_ORDER,
+    AccountId, AmendOrder, Command, Disposition, Engine, EngineError, MAX_MAKER_VISITS_PER_ORDER,
     MAX_PLACED_RECORD_BYTES, MarketChange, MarketId, MarketSnapshotOrder, MarketStatus, Outcome,
     ReadError, Record, Rejection, Side, TimeInForce, VenueConfig,
 };
@@ -27,6 +27,216 @@ async fn a_resting_order_is_visible_on_the_book() {
         .unwrap();
 
     assert_eq!(engine.best_ask(MARKET), Some((price(100), qty(2) as u128)));
+}
+
+#[tokio::test]
+async fn amendment_fifo_and_receipts_survive_wal_replay_and_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let mut engine = Engine::open(config.clone()).unwrap();
+    for sequence in 1..=2 {
+        engine
+            .submit_committed(limit(
+                cmd(1, sequence),
+                order(1, sequence),
+                SELLER,
+                Side::Sell,
+                price(100),
+                qty(3),
+            ))
+            .await
+            .unwrap();
+    }
+    engine
+        .submit_committed(with_tif(
+            limit(cmd(2, 1), order(2, 1), BUYER, Side::Buy, price(100), qty(1)),
+            TimeInForce::ImmediateOrCancel,
+        ))
+        .await
+        .unwrap();
+    let amendment = |sequence, new_price, quantity| {
+        Command::Amend(AmendOrder {
+            cmd_id: cmd(1, sequence),
+            order_id: order(1, 1),
+            account: SELLER,
+            price: price(new_price),
+            quantity: qty(quantity),
+            post_only: false,
+            self_trade_prevention: true,
+        })
+    };
+    let reduce = amendment(3, 100, 1);
+    let mut commit = engine.submit(reduce.clone(), 0).unwrap();
+    let reduced_wal = commit.sequence;
+    assert!(matches!(commit.take_record(), Some(Record::Amended(_))));
+    let reduced = commit.confirm().await.unwrap();
+    assert_eq!(
+        reduced,
+        Outcome::Amended {
+            order_id: order(1, 1),
+            previous_quantity: qty(2),
+            filled_quantity: 0,
+            resting_quantity: qty(1),
+            priority_retained: true,
+        }
+    );
+    drop(engine);
+
+    let mut engine = Engine::open(config.clone()).unwrap();
+    let mut receipt = engine.submit(reduce, 1).unwrap();
+    assert_eq!(receipt.sequence, reduced_wal);
+    assert!(receipt.take_record().is_none());
+    assert_eq!(receipt.confirm().await.unwrap(), reduced);
+    let first_ask = |engine: &Engine| engine.market_snapshot(MARKET).unwrap().asks[0];
+    assert_eq!(first_ask(&engine).order_id, order(1, 1));
+    assert_eq!(first_ask(&engine).quantity, qty(1));
+    assert!(matches!(
+        engine.submit_committed(amendment(4, 100, 2)).await.unwrap(),
+        Outcome::Amended {
+            priority_retained: false,
+            ..
+        }
+    ));
+    assert_eq!(first_ask(&engine).order_id, order(1, 2));
+    assert!(matches!(
+        engine.submit_committed(amendment(5, 99, 1)).await.unwrap(),
+        Outcome::Amended {
+            priority_retained: false,
+            ..
+        }
+    ));
+    // Rejoining an existing price joins its tail, even with a size reduction.
+    assert!(matches!(
+        engine.submit_committed(amendment(6, 100, 1)).await.unwrap(),
+        Outcome::Amended {
+            priority_retained: false,
+            ..
+        }
+    ));
+    let snapshot = engine.market_snapshot(MARKET).unwrap();
+    assert_eq!(snapshot.asks[0].order_id, order(1, 2));
+    engine.checkpoint().await.unwrap();
+    drop(engine);
+    let engine = Engine::open(config).unwrap();
+    assert_eq!(engine.market_snapshot(MARKET).unwrap(), snapshot);
+}
+
+#[tokio::test]
+async fn amendment_rejections_leave_both_sides_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.venue.markets[0].max_orders = 4;
+    config.venue.markets[0].max_price_levels = 3;
+    let mut engine = Engine::open(config).unwrap();
+    for (venue, sequence, account, side, level) in [
+        (1, 1, SELLER, Side::Buy, 90),
+        (2, 1, BUYER, Side::Sell, 100),
+        (1, 2, SELLER, Side::Sell, 101),
+        (2, 2, BUYER, Side::Buy, 90),
+    ] {
+        engine
+            .submit_committed(limit(
+                cmd(venue, sequence),
+                order(venue, sequence),
+                account,
+                side,
+                price(level),
+                qty(1),
+            ))
+            .await
+            .unwrap();
+    }
+    let before = engine.market_snapshot(MARKET).unwrap();
+    let amendment = AmendOrder {
+        cmd_id: cmd(1, 3),
+        order_id: order(1, 1),
+        account: SELLER,
+        price: price(101),
+        quantity: qty(3),
+        post_only: false,
+        self_trade_prevention: true,
+    };
+    for (amend, reason) in [
+        (
+            AmendOrder {
+                account: BUYER,
+                ..amendment
+            },
+            Rejection::NotOrderOwner,
+        ),
+        (
+            AmendOrder {
+                cmd_id: cmd(1, 4),
+                post_only: true,
+                ..amendment
+            },
+            Rejection::WouldTakeLiquidity,
+        ),
+        (
+            AmendOrder {
+                cmd_id: cmd(1, 5),
+                ..amendment
+            },
+            Rejection::WouldSelfTrade,
+        ),
+        (
+            AmendOrder {
+                cmd_id: cmd(1, 6),
+                price: price(95),
+                ..amendment
+            },
+            Rejection::PriceLevelCapacity,
+        ),
+    ] {
+        assert_eq!(
+            engine
+                .submit_committed(Command::Amend(amend))
+                .await
+                .unwrap(),
+            Outcome::Rejected(reason)
+        );
+        let snapshot = engine.market_snapshot(MARKET).unwrap();
+        assert_eq!(snapshot.bids, before.bids);
+        assert_eq!(snapshot.asks, before.asks);
+    }
+    // At capacity, reinserting at the same level can use the original slot.
+    assert!(matches!(
+        engine
+            .submit_committed(Command::Amend(AmendOrder {
+                cmd_id: cmd(1, 7),
+                price: price(90),
+                ..amendment
+            }))
+            .await
+            .unwrap(),
+        Outcome::Amended {
+            priority_retained: false,
+            ..
+        }
+    ));
+    let book = engine.market_snapshot(MARKET).unwrap();
+    assert_eq!(book.bids[0].order_id, order(2, 2));
+    assert_eq!(book.bids[1].order_id, order(1, 1));
+    // Repricing the sole order at a level frees both an order and a level.
+    assert!(matches!(
+        engine
+            .submit_committed(Command::Amend(AmendOrder {
+                cmd_id: cmd(1, 8),
+                order_id: order(1, 2),
+                price: price(102),
+                ..amendment
+            }))
+            .await
+            .unwrap(),
+        Outcome::Amended {
+            priority_retained: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        engine.market_snapshot(MARKET).unwrap().asks[1].price,
+        price(102)
+    );
 }
 
 #[tokio::test]

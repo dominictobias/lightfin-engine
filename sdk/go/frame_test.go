@@ -34,6 +34,22 @@ func TestVenueVectors(t *testing.T) {
 			b.Place(Order{OrderSequence: 99, AccountID: 123, MarketID: 1, Side: sbe.Side_Sell, OrderType: sbe.OrderType_Limit, TimeInForce: sbe.TimeInForce_ImmediateOrCancel, SelfTradePrevention: true, Price: 10000000000, Quantity: 100000000})
 		case *sbe.Cancel:
 			b.Cancel(99, 123)
+		case *sbe.Amend:
+			b.Amend(Amendment{OrderSequence: 99, AccountID: 123, Price: 10_000_000_000,
+				Quantity: 100_000_000, SelfTradePrevention: true})
+			bound, err := Commands(9, 12, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			items, venue, first, err := requests(bound.Bytes())
+			if err != nil || venue != 9 || first != 12 || len(items) != 1 ||
+				!matches(items[0].kind, sbe.CommittedAmendedSbeTemplateID) {
+				t.Fatalf("amendment routing: %d:%d %v", venue, first, err)
+			}
+			if size, err := ReplyCapacity(bound.Bytes()); err != nil ||
+				size != BodyOffset+int(sbe.CommittedAmendedSbeBlockLength) {
+				t.Fatalf("amendment reply capacity: %d %v", size, err)
+			}
 		case *sbe.HealthRequest:
 			appendRequest(b, new(sbe.HealthRequest))
 		case *sbe.ListMarket:
@@ -52,6 +68,18 @@ func TestVenueVectors(t *testing.T) {
 		case *sbe.CommittedVenueCancelled:
 			if !matches(sbe.CancelSbeTemplateID, v.SbeTemplateId()) || v.CancelledQuantity() != 19 {
 				t.Fatal("venue-cleared cancellation reply")
+			}
+		case *sbe.CommittedAmended:
+			if v.PreviousQuantity() != 19 || v.FilledQuantity() != 5 || v.RestingQuantity() != 25 {
+				t.Fatal("committed amendment quantities")
+			}
+		case *sbe.OrderAmended:
+			if v.OrderSequence() != 99 || v.RestingQuantity() != 25 || v.PriorityRetained() != sbe.Boolean_False {
+				t.Fatal("public amendment effect")
+			}
+		case *sbe.VenueOrderAmended:
+			if v.CommandSequence() != 42 || v.AccountId() != 321 || v.EventCount() != 2 || v.EventIndex() != 1 {
+				t.Fatal("private amendment effect")
 			}
 		case *sbe.VenueExecution:
 			if v.FillIndex() != 0 || v.MakerAccountId() != 123 || v.TakerAccountId() != 321 || v.MakerRemainingQuantity() != 15 {

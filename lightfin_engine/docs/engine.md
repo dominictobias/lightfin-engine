@@ -180,7 +180,6 @@ One `(venue, sequence)` lookup covers the complete command outcome.
 ## Not implemented
 
 - Stop-limit / stop-market, and good-til-date. See the README for why.
-- Amend / cancel-replace.
 - Auction uncrossing.
 - A public REST/WebSocket/FIX API or a reliable replay/snapshot server; these
   belong to the venue-facing process.

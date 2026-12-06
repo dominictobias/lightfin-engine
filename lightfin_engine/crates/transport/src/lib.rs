@@ -10,9 +10,9 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 
 use engine::{
-    AccountId, CancelOrder, Command, CommandId, Disposition, Engine, EngineError, Market,
-    MarketChange, MarketId, MarketStatus, OrderId, OrderType, Outcome, PlaceOrder, Rejection, Side,
-    TimeInForce, VenueId,
+    AccountId, AmendOrder, CancelOrder, Command, CommandId, Disposition, Engine, EngineError,
+    Market, MarketChange, MarketId, MarketStatus, OrderId, OrderType, Outcome, PlaceOrder,
+    Rejection, Side, TimeInForce, VenueId,
 };
 use lightfin_protocol as wire;
 use thiserror::Error;
@@ -764,6 +764,15 @@ fn to_engine_command(
             order_id: OrderId::new(venue, cancel.order_sequence),
             account: AccountId(cancel.account_id),
         })),
+        wire::Request::Amend(amend) => Ok(Command::Amend(AmendOrder {
+            cmd_id,
+            order_id: OrderId::new(venue, amend.order_sequence),
+            account: AccountId(amend.account_id),
+            price: amend.price,
+            quantity: amend.quantity,
+            post_only: amend.post_only,
+            self_trade_prevention: amend.self_trade_prevention,
+        })),
         wire::Request::ListMarket(v) => {
             let name = |bytes: &[u8]| {
                 wire::market_name(bytes)
@@ -839,6 +848,19 @@ fn committed_response(
                     order_sequence: order_id.sequence,
                     cancelled_quantity,
                 },
+                Outcome::Amended {
+                    order_id,
+                    previous_quantity,
+                    filled_quantity,
+                    resting_quantity,
+                    priority_retained,
+                } => wire::Outcome::Amended {
+                    order_sequence: order_id.sequence,
+                    previous_quantity,
+                    filled_quantity,
+                    resting_quantity,
+                    priority_retained,
+                },
                 Outcome::MarketChanged { market_id, status } => wire::Outcome::MarketChanged {
                     market_id: market_id.0,
                     status: wire_market_status(status),
@@ -897,5 +919,6 @@ fn rejection_code(rejection: Rejection) -> wire::RejectionCode {
         Rejection::InvalidMarketDefinition(_) => wire::RejectionCode::InvalidMarketDefinition,
         Rejection::InvalidMarketTransition(_) => wire::RejectionCode::InvalidMarketTransition,
         Rejection::MarketHasOpenOrders(_) => wire::RejectionCode::MarketHasOpenOrders,
+        Rejection::WouldSelfTrade => wire::RejectionCode::WouldSelfTrade,
     }
 }
