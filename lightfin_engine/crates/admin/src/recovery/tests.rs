@@ -62,6 +62,7 @@ esac
         recovery_binary,
         operators: HashSet::from(["requester".into()]),
         approvers: HashSet::from(["approver".into()]),
+        approvals_required: ApprovalRequirements::default(),
         plans: BTreeMap::from([
             (
                 "cluster".into(),
@@ -106,7 +107,7 @@ async fn approve_as(ops: Arc<Operations>, id: &str, operator: &'static str) -> R
         State(Some(ops)),
         headers(operator),
         Path(id.into()),
-        Json(Approval {
+        Json(IngressApproval {
             reopen_ingress: true,
         }),
     )
@@ -128,6 +129,21 @@ async fn wait(ops: &Operations, id: &str, phase: Phase) -> Arc<Job> {
     })
     .await
     .expect("worker did not reach expected phase")
+}
+
+fn write_legacy_approval(jobs: &FsPath, operator: &str) -> Result<()> {
+    let path = jobs.join("restore.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let job = record["job"].as_object_mut().unwrap();
+    job.remove("launch_approval");
+    job.remove("ingress_approval");
+    job.insert("phase".into(), serde_json::json!("approved"));
+    job.insert(
+        "approved".into(),
+        serde_json::json!({ "operator": operator, "at_ms": 100 }),
+    );
+    fs::write(path, serde_json::to_vec(&record)?)?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -187,17 +203,23 @@ async fn ingress_requires_matching_records_and_a_durable_authorized_approval() -
     worker.abort();
     let _ = worker.await;
     drop(ops);
+    write_legacy_approval(&jobs, "requester")?;
     let ops = Operations::open(cfg.clone(), ui.path())?;
+    wait(&ops, "restore", Phase::AwaitingApproval).await;
     assert!(!workspace.join("ingress").exists());
     let approved = approve_as(ops.clone(), "restore", "approver").await;
     assert_eq!(approved.status(), StatusCode::ACCEPTED);
     let approval: serde_json::Value =
         serde_json::from_slice(&to_bytes(approved.into_body(), 4096).await?)?;
     assert_eq!(approval["requested"]["operator"], "requester");
-    assert_eq!(approval["approved"]["operator"], "approver");
+    assert_eq!(
+        approval["ingress_approval"]["decisions"][0]["operator"],
+        "approver"
+    );
     assert_eq!(approval["phase"], "approved");
     assert!(!workspace.join("ingress").exists());
     drop(ops);
+    write_legacy_approval(&jobs, "approver")?;
     let ops = Operations::open(cfg, ui.path())?;
     let worker = tokio::spawn(ops.clone().run());
     wait(&ops, "restore", Phase::Complete).await;
@@ -208,6 +230,130 @@ async fn ingress_requires_matching_records_and_a_durable_authorized_approval() -
         StatusCode::ACCEPTED
     );
     assert_eq!(fs::read_to_string(workspace.join("ingress"))?, "opened\n");
+    worker.abort();
+    let _ = worker.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_stages_require_separate_votes_and_persist_partial_approval() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let ui = tempfile::tempdir()?;
+    let mut cfg = fixture(temp.path())?;
+    cfg.approvers.extend(["requester".into(), "second".into()]);
+    cfg.approvals_required.restore_cluster = 2;
+    cfg.approvals_required.reopen_ingress = 2;
+    let jobs = cfg.jobs_dir.clone();
+    let ops = Operations::open(cfg.clone(), ui.path())?;
+    let worker = tokio::spawn(ops.clone().run());
+    let approve_launch_as = |ops, operator| {
+        approve_launch(
+            State(Some(ops)),
+            headers(operator),
+            Path("restore".into()),
+            Json(Approval { approve: true }),
+        )
+    };
+
+    assert_eq!(
+        submit(ops.clone(), "restore", "cluster").await.status(),
+        StatusCode::ACCEPTED
+    );
+    wait(&ops, "restore", Phase::AwaitingLaunchApproval).await;
+    assert_eq!(
+        approve_launch_as(ops.clone(), "outsider").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        approve_launch_as(ops.clone(), "requester").await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        approve_launch_as(ops.clone(), "approver").await.status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        approve_launch_as(ops.clone(), "approver").await.status(),
+        StatusCode::ACCEPTED
+    );
+    let job = wait(&ops, "restore", Phase::AwaitingLaunchApproval).await;
+    assert_eq!(job.launch_approval.decisions.len(), 1);
+    assert!(!jobs.join("work-restore").exists());
+    assert_eq!(
+        approve_as(ops.clone(), "restore", "second").await.status(),
+        StatusCode::CONFLICT
+    );
+
+    worker.abort();
+    let _ = worker.await;
+    drop(ops);
+    // Lowering the configured requirements only affects new jobs.
+    cfg.approvals_required = ApprovalRequirements::default();
+    let ops = Operations::open(cfg, ui.path())?;
+    let worker = tokio::spawn(ops.clone().run());
+    let job = wait(&ops, "restore", Phase::AwaitingLaunchApproval).await;
+    assert_eq!(job.launch_approval.required, 2);
+    assert_eq!(job.launch_approval.decisions.len(), 1);
+    assert_eq!(
+        approve_launch_as(ops.clone(), "second").await.status(),
+        StatusCode::ACCEPTED
+    );
+    let job = wait(&ops, "restore", Phase::AwaitingApproval).await;
+    let ingress = job.ingress_approval.as_ref().unwrap();
+    assert_eq!(ingress.required, 2);
+    assert!(ingress.decisions.is_empty());
+    assert_eq!(
+        approve_as(ops.clone(), "restore", "approver")
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        approve_as(ops.clone(), "restore", "approver")
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    wait(&ops, "restore", Phase::AwaitingApproval).await;
+    let ingress = jobs.join("work-restore/ingress");
+    assert!(!ingress.exists());
+    assert_eq!(
+        approve_as(ops.clone(), "restore", "second").await.status(),
+        StatusCode::ACCEPTED
+    );
+    wait(&ops, "restore", Phase::Complete).await;
+    assert_eq!(fs::read_to_string(ingress)?, "opened\n");
+    worker.abort();
+    let _ = worker.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_ingress_approvals_still_requires_successful_reconciliation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let ui = tempfile::tempdir()?;
+    let mut cfg = fixture(temp.path())?;
+    cfg.approvers.clear();
+    cfg.approvals_required.reopen_ingress = 0;
+    let jobs = cfg.jobs_dir.clone();
+    let ops = Operations::open(cfg, ui.path())?;
+    let worker = tokio::spawn(ops.clone().run());
+
+    assert_eq!(
+        submit(ops.clone(), "mismatch", "cluster").await.status(),
+        StatusCode::ACCEPTED
+    );
+    wait(&ops, "mismatch", Phase::Mismatch).await;
+    assert!(!jobs.join("work-mismatch/ingress").exists());
+    assert_eq!(
+        submit(ops.clone(), "restore", "cluster").await.status(),
+        StatusCode::ACCEPTED
+    );
+    wait(&ops, "restore", Phase::Complete).await;
+    assert_eq!(
+        fs::read_to_string(jobs.join("work-restore/ingress"))?,
+        "opened\n"
+    );
     worker.abort();
     let _ = worker.await;
     Ok(())

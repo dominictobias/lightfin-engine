@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
 
+import type { Approvals } from '../src/components/ApprovalStatus'
+
 const timestamp = 1_800_000_000_000
 const definition = {
   market_id: 42,
@@ -21,6 +23,7 @@ type Receipt = {
     submitted_at_ms: number
     gateway_sequence: string
     action: unknown
+    approval: Approvals
   }
   committed:
     | null
@@ -32,6 +35,9 @@ type Receipt = {
 
 test.beforeEach(async ({ context }) => {
   await context.route('/api/**', route => route.abort('blockedbyclient'))
+  await context.route('/api/auth', route =>
+    route.fulfill({ json: { enabled: false, account: null } }),
+  )
   await context.route('/api/status', route => route.fulfill({ status: 503 }))
   await context.route('/api/markets', route =>
     route.fulfill({
@@ -40,6 +46,7 @@ test.beforeEach(async ({ context }) => {
         catalog_configured: false,
         catalog_stale: false,
         can_manage: false,
+        operator: null,
         recent_actions: [],
         pending_problem: null,
       },
@@ -65,6 +72,7 @@ test('lists, pauses, resumes, and retires a market after commit', async ({
         catalog_configured: true,
         catalog_stale: false,
         can_manage: true,
+        operator: 'market-operator',
         recent_actions: receipts,
         pending_problem: null,
       },
@@ -78,6 +86,7 @@ test('lists, pauses, resumes, and retires a market after commit', async ({
         submitted_at_ms: timestamp,
         gateway_sequence: String(receipts.length + 1),
         action: route.request().postDataJSON(),
+        approval: { required: 0, decisions: [] },
       },
       committed: null,
     }
@@ -166,6 +175,73 @@ test('lists, pauses, resumes, and retires a market after commit', async ({
   ).toHaveCount(0)
 })
 
+test('shows market approval progress and hides voting from the requester and prior approvers', async ({
+  page,
+  context,
+}) => {
+  const receipt: Receipt = {
+    submission: {
+      request_id: 'list-42',
+      operator: 'requester',
+      submitted_at_ms: timestamp,
+      gateway_sequence: '1',
+      action: { action: 'list', definition },
+      approval: { required: 2, decisions: [] },
+    },
+    committed: null,
+  }
+  await context.route('/api/markets', route =>
+    route.fulfill({
+      json: {
+        catalog: null,
+        catalog_configured: false,
+        catalog_stale: false,
+        can_manage: true,
+        operator: new URL(route.request().frame().url()).searchParams.get(
+          'operator',
+        ),
+        recent_actions: [receipt],
+        pending_problem: null,
+      },
+    }),
+  )
+  const path = '/api/markets/actions/list-42/approve'
+  await context.route(path, async route => {
+    const operator = new URL(route.request().frame().url()).searchParams.get(
+      'operator',
+    )!
+    receipt.submission.approval.decisions.push({ operator, at_ms: timestamp })
+    await route.fulfill({ status: 202, json: receipt })
+  })
+
+  await page.goto('/?operator=requester')
+  const requester = page.getByRole('row', { name: /List #42/ })
+  await expect(requester).toContainText('Awaiting approval')
+  await expect(requester.getByRole('button')).toHaveCount(0)
+
+  for (const [index, name] of ['alice', 'bob'].entries()) {
+    const approver = await context.newPage()
+    await approver.goto(`/?operator=${name}`)
+    const row = approver.getByRole('row', { name: /List #42/ })
+    await expect(row).toContainText('BTC-EUR')
+    await row.getByText('View parameters').click()
+    await expect(row.getByText('Tick size')).toBeVisible()
+    const approve = row.getByRole('button', { name: 'Approve list #42' })
+    const [request] = await Promise.all([
+      approver.waitForRequest(path),
+      approve.click(),
+    ])
+    expect(request.method()).toBe('POST')
+    expect(request.postDataJSON()).toEqual({ approve: true })
+    await expect(row).toContainText(`Approvals · ${index + 1} of 2`)
+    await expect(row).toContainText(`Approved by ${name}`)
+    await expect(approve).toHaveCount(0)
+    await expect(row).toContainText(
+      index === 0 ? 'Awaiting approval' : 'Pending commit',
+    )
+  }
+})
+
 test('shows the market catalog with read-only operator permissions', async ({
   page,
 }) => {
@@ -180,6 +256,7 @@ test('shows the market catalog with read-only operator permissions', async ({
         catalog_configured: true,
         catalog_stale: false,
         can_manage: false,
+        operator: null,
         recent_actions: [],
         pending_problem: null,
       },
@@ -211,9 +288,10 @@ test('retries a recovery launch and follows approval through completion', async 
     id: '',
     plan,
     kind: 'restore_cluster',
-    phase: 'queued',
+    phase: 'awaiting_launch_approval',
     requested: { operator: 'recovery-requester', at_ms: timestamp },
-    approved: null as { operator: string; at_ms: number } | null,
+    launch_approval: { required: 1, decisions: [] } as Approvals,
+    ingress_approval: { required: 1, decisions: [] } as Approvals,
     wal_sequence: null as string | null,
     reconciliation: null as {
       expected_wal_sequence: string
@@ -231,7 +309,12 @@ test('retries a recovery launch and follows approval through completion', async 
   })
   await page.route('/api/recovery', route =>
     route.fulfill({
-      json: { ...view(), can_launch: true, can_approve: false },
+      json: {
+        ...view(),
+        can_launch: true,
+        can_approve: true,
+        operator: 'recovery-requester',
+      },
     }),
   )
   let launchAttempts = 0
@@ -271,8 +354,43 @@ test('retries a recovery launch and follows approval through completion', async 
   expect(retry.method()).toBe('POST')
   expect(retry.postDataJSON()).toEqual({ plan })
   expect(retry.headers()['idempotency-key']).toBe(jobId)
-  await expect(recovery.getByText('Queued', { exact: true })).toBeVisible()
+  await expect(
+    recovery.getByText('Awaiting launch approval', { exact: true }),
+  ).toBeVisible()
   await expect(launch).toBeDisabled()
+  const launchApprovalName = `Approve launch for ${plan}`
+  await expect(
+    recovery.getByRole('button', { name: launchApprovalName }),
+  ).toHaveCount(0)
+
+  const approver = await context.newPage()
+  await approver.route('/api/recovery', route =>
+    route.fulfill({
+      json: {
+        ...view(),
+        can_launch: false,
+        can_approve: true,
+        operator: 'ingress-approver',
+      },
+    }),
+  )
+  const launchApprovalPath = `/api/recovery/jobs/${jobId}/approve-launch`
+  await approver.route(launchApprovalPath, async route => {
+    job.phase = 'queued'
+    job.launch_approval.decisions.push({
+      operator: 'ingress-approver',
+      at_ms: timestamp,
+    })
+    await route.fulfill({ status: 202, json: job })
+  })
+  await approver.goto('/')
+  const [launchApproval] = await Promise.all([
+    approver.waitForRequest(launchApprovalPath),
+    approver.getByRole('button', { name: launchApprovalName }).click(),
+  ])
+  expect(launchApproval.method()).toBe('POST')
+  expect(launchApproval.postDataJSON()).toEqual({ approve: true })
+  await expect(approver.getByText('Queued', { exact: true })).toBeVisible()
 
   job.phase = 'awaiting_approval'
   job.wal_sequence = '842'
@@ -293,19 +411,15 @@ test('retries a recovery launch and follows approval through completion', async 
     recovery.getByRole('button', { name: approvalName }),
   ).toHaveCount(0)
 
-  const approver = await context.newPage()
-  await approver.route('/api/recovery', route =>
-    route.fulfill({
-      json: { ...view(), can_launch: false, can_approve: true },
-    }),
-  )
   const approvalPath = `/api/recovery/jobs/${jobId}/approve`
   await approver.route(approvalPath, async route => {
     job.phase = 'reopening_ingress'
-    job.approved = { operator: 'ingress-approver', at_ms: timestamp }
+    job.ingress_approval.decisions.push({
+      operator: 'ingress-approver',
+      at_ms: timestamp,
+    })
     await route.fulfill({ status: 202, json: job })
   })
-  await approver.goto('/')
   const approval = approver.getByRole('button', { name: approvalName })
   await expect(approval).toBeEnabled()
   await expect(
@@ -323,8 +437,6 @@ test('retries a recovery launch and follows approval through completion', async 
   await expect(approval).toHaveCount(0)
   job.phase = 'complete'
   await expect(recovery.getByText('Complete', { exact: true })).toBeVisible()
-  await expect(
-    recovery.getByText(/Ingress reopening approved by ingress-approver/),
-  ).toBeVisible()
+  await expect(recovery.getByText('Ingress approvals · 1 of 1')).toBeVisible()
   await expect(launch).toBeEnabled()
 })

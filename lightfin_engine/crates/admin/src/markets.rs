@@ -7,15 +7,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router, routing::get};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use lightfin_protocol as wire;
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 
-use crate::operator::{authorized, error, request_key, valid_identity};
+use crate::operator::{
+    Approval, authorized, error, request_key, valid_identity, validate_approvals,
+};
 use crate::{Cache, Counter, Voter, unix_ms};
 use audit::{Audit, Receipt, Submission};
 
@@ -25,6 +28,28 @@ pub(super) struct Config {
     gateway_id: u32,
     audit_file: PathBuf,
     operators: HashSet<String>,
+    #[serde(default)]
+    approvals_required: ApprovalRequirements,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ApprovalRequirements {
+    list: usize,
+    pause: usize,
+    resume: usize,
+    retire: usize,
+}
+
+impl ApprovalRequirements {
+    fn for_action(&self, action: &Action) -> usize {
+        match action {
+            Action::List { .. } => self.list,
+            Action::Pause { .. } => self.pause,
+            Action::Resume { .. } => self.resume,
+            Action::Retire { .. } => self.retire,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -161,6 +186,7 @@ enum Outcome {
 pub(super) struct Operations {
     gateway_id: u32,
     operators: HashSet<String>,
+    approvals_required: ApprovalRequirements,
     addresses: Vec<SocketAddr>,
     audit: Mutex<Audit>,
 }
@@ -176,11 +202,21 @@ impl Operations {
                 && config.operators.iter().all(|name| valid_identity(name)),
             "configure at least one valid operator identity"
         );
+        let requirements = config.approvals_required;
+        for (action, required) in [
+            ("list", requirements.list),
+            ("pause", requirements.pause),
+            ("resume", requirements.resume),
+            ("retire", requirements.retire),
+        ] {
+            validate_approvals(action, required, &config.operators, &config.operators)?;
+        }
         let audit = Audit::open(&config.audit_file, config.gateway_id)
             .with_context(|| format!("opening market audit {}", config.audit_file.display()))?;
         Ok(Arc::new(Self {
             gateway_id: config.gateway_id,
             operators: config.operators,
+            approvals_required: requirements,
             addresses: voters.iter().map(|voter| voter.command_address).collect(),
             audit: Mutex::new(audit),
         }))
@@ -342,6 +378,7 @@ struct MarketView {
     catalog_configured: bool,
     catalog_stale: bool,
     can_manage: bool,
+    operator: Option<String>,
     recent_actions: Vec<Arc<Receipt>>,
     pending_problem: Option<String>,
 }
@@ -353,7 +390,8 @@ pub(super) fn routes(
 ) -> Router {
     Router::new()
         .route("/api/markets", get(view))
-        .route("/api/markets/actions", axum::routing::post(submit))
+        .route("/api/markets/actions", post(submit))
+        .route("/api/markets/actions/{id}/approve", post(approve))
         .with_state(MarketState {
             cache,
             operations,
@@ -378,13 +416,14 @@ async fn view(State(state): State<MarketState>, headers: HeaderMap) -> impl Into
         catalog_configured: state.catalog_configured,
         catalog_stale,
         can_manage: false,
+        operator: None,
         recent_actions: Vec::new(),
         pending_problem: None,
     };
-    if let Some(operations) = state
-        .operations
-        .filter(|operations| operations.operator(&headers).is_some())
+    if let Some(operations) = state.operations
+        && let Some(operator) = operations.operator(&headers)
     {
+        view.operator = Some(operator.to_owned());
         let (recent, problem) = tokio::task::spawn_blocking(move || {
             operations.audit.lock().expect("market audit lock").recent()
         })
@@ -418,14 +457,49 @@ async fn submit(
         return error(StatusCode::UNPROCESSABLE_ENTITY, &reason.to_string());
     }
     let result = tokio::task::spawn_blocking(move || {
+        let required = operations.approvals_required.for_action(&action);
         operations
             .audit
             .lock()
             .expect("market audit lock")
-            .submit(request_id, operator, action)
+            .submit(request_id, operator, action, required)
     })
     .await
     .expect("recording market action");
+    receipt_response(result)
+}
+
+async fn approve(
+    State(state): State<MarketState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(approval): Json<Approval>,
+) -> Response {
+    let Some(operations) = state.operations else {
+        return error(StatusCode::FORBIDDEN, "Market administration is disabled");
+    };
+    let Some(operator) = operations.operator(&headers).map(str::to_owned) else {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Market administration permission required",
+        );
+    };
+    if !approval.approve {
+        return error(StatusCode::BAD_REQUEST, "Confirm the market action");
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        operations
+            .audit
+            .lock()
+            .expect("market audit lock")
+            .approve(&id, operator)
+    })
+    .await
+    .expect("recording market approval");
+    receipt_response(result)
+}
+
+fn receipt_response(result: Result<Arc<Receipt>, audit::AuditError>) -> Response {
     match result {
         Ok(receipt) => {
             let status = if receipt.committed.is_some() {
@@ -433,10 +507,11 @@ async fn submit(
             } else {
                 StatusCode::ACCEPTED
             };
-            (status, Json(receipt)).into_response()
+            (status, [(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response()
         }
-        Err(audit::SubmitError::Conflict(reason)) => error(StatusCode::CONFLICT, reason),
-        Err(audit::SubmitError::Write(reason)) => {
+        Err(audit::AuditError::Missing) => error(StatusCode::NOT_FOUND, "Market action not found"),
+        Err(audit::AuditError::Conflict(reason)) => error(StatusCode::CONFLICT, reason),
+        Err(audit::AuditError::Write(reason)) => {
             eprintln!("market audit write failed: {reason:#}");
             error(
                 StatusCode::SERVICE_UNAVAILABLE,

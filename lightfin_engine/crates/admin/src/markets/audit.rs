@@ -7,6 +7,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{Action, Committed};
+use crate::operator::{Approvals, Decision};
 use crate::{Counter, unix_ms};
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -16,9 +17,11 @@ pub(super) struct Submission {
     submitted_at_ms: u64,
     pub gateway_sequence: Counter,
     pub action: Action,
+    #[serde(default)]
+    approval: Approvals,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct Receipt {
     pub submission: Submission,
     pub committed: Option<Committed>,
@@ -28,10 +31,13 @@ pub(super) struct Receipt {
 enum Event {
     Gateway(u32),
     Submitted(Submission),
+    Approved { request_id: String, vote: Decision },
     Committed(Committed),
 }
 
-pub(super) enum SubmitError {
+#[derive(Debug)]
+pub(super) enum AuditError {
+    Missing,
     Conflict(&'static str),
     Write(anyhow::Error),
 }
@@ -80,11 +86,29 @@ impl Audit {
                         offset > 0
                             && !audit.has_pending()
                             && submission.gateway_sequence.0 == audit.next_sequence()
+                            && submission.approval.decisions.is_empty()
                             && audit.by_request(&submission.request_id).is_none(),
                         "invalid submission in market audit"
                     );
                     submission.action.request()?;
                     audit.add(submission);
+                }
+                Event::Approved { request_id, vote } => {
+                    let receipt = audit
+                        .receipts
+                        .last_mut()
+                        .filter(|receipt| {
+                            receipt.committed.is_none()
+                                && receipt.submission.request_id == request_id
+                        })
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("approval does not match a pending market action")
+                        })?;
+                    let submission = &mut Arc::make_mut(receipt).submission;
+                    submission
+                        .approval
+                        .record(&submission.operator, vote)
+                        .map_err(anyhow::Error::msg)?;
                 }
                 Event::Committed(committed) => {
                     audit.check_commit(&committed)?;
@@ -111,7 +135,9 @@ impl Audit {
     pub(super) fn pending(&self) -> Option<Submission> {
         self.receipts
             .last()
-            .filter(|receipt| self.writable && receipt.committed.is_none())
+            .filter(|receipt| {
+                self.writable && receipt.committed.is_none() && receipt.submission.approval.ready()
+            })
             .map(|receipt| receipt.submission.clone())
     }
 
@@ -127,17 +153,18 @@ impl Audit {
         request_id: String,
         operator: String,
         action: Action,
-    ) -> Result<Arc<Receipt>, SubmitError> {
+        required: usize,
+    ) -> Result<Arc<Receipt>, AuditError> {
         if let Some(receipt) = self.by_request(&request_id) {
             if receipt.submission.operator == operator && receipt.submission.action == action {
                 return Ok(receipt.clone());
             }
-            return Err(SubmitError::Conflict(
+            return Err(AuditError::Conflict(
                 "Idempotency-Key belongs to a different submission",
             ));
         }
         if self.has_pending() {
-            return Err(SubmitError::Conflict("A market action is already pending"));
+            return Err(AuditError::Conflict("A market action is already pending"));
         }
         let submission = Submission {
             request_id,
@@ -145,10 +172,40 @@ impl Audit {
             submitted_at_ms: unix_ms(),
             gateway_sequence: Counter(self.next_sequence()),
             action,
+            approval: Approvals::new(required),
         };
         self.append(&Event::Submitted(submission.clone()))
-            .map_err(SubmitError::Write)?;
+            .map_err(AuditError::Write)?;
         Ok(self.add(submission))
+    }
+
+    pub(super) fn approve(
+        &mut self,
+        request_id: &str,
+        operator: String,
+    ) -> Result<Arc<Receipt>, AuditError> {
+        let receipt = self.by_request(request_id).ok_or(AuditError::Missing)?;
+        if receipt.submission.approval.includes(&operator) {
+            return Ok(receipt.clone());
+        }
+        if receipt.committed.is_some() {
+            return Err(AuditError::Conflict("This market action already committed"));
+        }
+        let mut updated = (**receipt).clone();
+        let submission = &mut updated.submission;
+        let vote = Decision::now(operator);
+        submission
+            .approval
+            .record(&submission.operator, vote.clone())
+            .map_err(AuditError::Conflict)?;
+        self.append(&Event::Approved {
+            request_id: request_id.to_owned(),
+            vote,
+        })
+        .map_err(AuditError::Write)?;
+        let updated = Arc::new(updated);
+        *self.receipts.last_mut().expect("pending receipt") = updated.clone();
+        Ok(updated)
     }
 
     pub(super) fn finish(&mut self, committed: Committed) -> Result<()> {
@@ -193,7 +250,9 @@ impl Audit {
 
     fn check_commit(&self, committed: &Committed) -> Result<()> {
         ensure!(
-            self.has_pending() && committed.wal_sequence.0 > self.last_commit,
+            self.receipts.last().is_some_and(|receipt| {
+                receipt.committed.is_none() && receipt.submission.approval.ready()
+            }) && committed.wal_sequence.0 > self.last_commit,
             "engine returned an unexpected audit WAL sequence"
         );
         Ok(())
@@ -237,18 +296,66 @@ mod tests {
     use crate::markets::{MarketStatus, Outcome};
 
     #[test]
-    fn interrupted_receipt_append_keeps_the_original_pending_sequence() -> Result<()> {
+    fn market_action_waits_for_distinct_approvals_across_restart() -> Result<()> {
         let file = tempfile::NamedTempFile::new()?;
         let path = file.path();
         let mut audit = Audit::open(path, 9)?;
+        let action = Action::Pause { market_id: 42 };
+        audit
+            .submit("pause".into(), "alice".into(), action.clone(), 2)
+            .unwrap();
+        assert!(audit.pending().is_none());
+        assert!(matches!(
+            audit.approve("pause", "alice".into()),
+            Err(AuditError::Conflict(_))
+        ));
+        assert!(matches!(
+            audit.approve("missing", "bob".into()),
+            Err(AuditError::Missing)
+        ));
+        audit.approve("pause", "bob".into()).unwrap();
+        drop(audit);
+
+        let mut audit = Audit::open(path, 9)?;
+        let receipt = audit
+            .submit("pause".into(), "alice".into(), action, 0)
+            .unwrap();
+        assert_eq!(receipt.submission.approval.required, 2);
+        let receipt = audit.approve("pause", "bob".into()).unwrap();
+        assert_eq!(receipt.submission.approval.decisions.len(), 1);
+        assert!(audit.pending().is_none());
+        audit.approve("pause", "carol".into()).unwrap();
+        drop(audit);
+
+        let mut audit = Audit::open(path, 9)?;
+        assert_eq!(audit.pending().unwrap().gateway_sequence, Counter(1));
+        audit.finish(Committed {
+            wal_sequence: Counter(88),
+            outcome: Outcome::Applied {
+                status: MarketStatus::Paused,
+            },
+        })?;
+        let receipt = audit.approve("pause", "bob".into()).unwrap();
+        assert!(receipt.committed.is_some());
+        assert_eq!(receipt.submission.approval.decisions.len(), 2);
+        assert!(audit.pending().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_receipt_append_keeps_the_original_pending_sequence() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        // Older submissions had no approval requirement.
+        writeln!(file, r#"{{"Gateway":9}}"#)?;
+        writeln!(
+            file,
+            r#"{{"Submitted":{{"request_id":"pause","operator":"alice","submitted_at_ms":100,"gateway_sequence":"1","action":{{"action":"pause","market_id":42}}}}}}"#
+        )?;
+        let path = file.path();
+        let audit = Audit::open(path, 9)?;
         assert!(Audit::open(path, 9).is_err());
         let action = Action::Pause { market_id: 42 };
-        assert!(
-            audit
-                .submit("pause".into(), "alice".into(), action.clone())
-                .is_ok()
-        );
-        let submitted_at = audit.pending().unwrap().submitted_at_ms;
+        assert_eq!(audit.pending().unwrap().approval.required, 0);
         drop(audit);
         OpenOptions::new()
             .append(true)
@@ -259,11 +366,11 @@ mod tests {
         let mut resumed = Audit::open(path, 9)?;
         let pending = resumed.pending().unwrap();
         assert_eq!(pending.gateway_sequence, Counter(1));
-        assert_eq!(pending.submitted_at_ms, submitted_at);
+        assert_eq!(pending.submitted_at_ms, 100);
         assert_eq!(pending.action, action);
         assert!(matches!(
-            resumed.submit("another".into(), "bob".into(), action.clone()),
-            Err(SubmitError::Conflict(_))
+            resumed.submit("another".into(), "bob".into(), action.clone(), 0),
+            Err(AuditError::Conflict(_))
         ));
         resumed.finish(Committed {
             wal_sequence: Counter(88),
@@ -275,7 +382,7 @@ mod tests {
 
         let mut reopened = Audit::open(path, 9)?;
         let receipt = reopened
-            .submit("pause".into(), "alice".into(), action)
+            .submit("pause".into(), "alice".into(), action, 0)
             .ok()
             .unwrap();
         assert_eq!(

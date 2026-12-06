@@ -3,8 +3,9 @@
 `lightfin-admin` runs one status collector and serves a React dashboard and a
 JSON API from the same cache. Run it on operations
 infrastructure with private UDP access to the voter command addresses. The
-collector sends at most one unsequenced health request per voter each pass. It
-waits five seconds between passes by default. The collector reads checkpoint,
+collector sends at most one unsequenced health request per voter each pass.
+Use `--poll-seconds` to change the default five-second pause between passes.
+The collector reads checkpoint,
 projection, and optional market catalog reports from local files on the
 operations host.
 
@@ -14,8 +15,8 @@ highest observed term.
 
 ## Build and run
 
-From `lightfin_engine/`, build the UI with Node.js 24 and Bun, then build the
-Rust binary.
+From `lightfin_engine/`, build the UI with Bun, then build the
+Rust binary. The build host needs a C compiler to build bundled SQLite.
 
 ```sh
 bun install --cwd crates/admin/ui --frozen-lockfile
@@ -29,12 +30,27 @@ the same IDs as the engine. Projection names identify each reported projection.
 ```json
 {
   "voters": [
-    {"id": 1, "command_address": "10.0.1.11:9000", "checkpoint_log": "/srv/lightfin-status/voter-1.json"},
-    {"id": 2, "command_address": "10.0.1.12:9000", "checkpoint_log": "/srv/lightfin-status/voter-2.json"},
-    {"id": 3, "command_address": "10.0.1.13:9000", "checkpoint_log": "/srv/lightfin-status/voter-3.json"}
+    {
+      "id": 1,
+      "command_address": "10.0.1.11:9000",
+      "checkpoint_log": "/srv/lightfin-status/voter-1.json"
+    },
+    {
+      "id": 2,
+      "command_address": "10.0.1.12:9000",
+      "checkpoint_log": "/srv/lightfin-status/voter-2.json"
+    },
+    {
+      "id": 3,
+      "command_address": "10.0.1.13:9000",
+      "checkpoint_log": "/srv/lightfin-status/voter-3.json"
+    }
   ],
   "projections": [
-    {"name": "Venue A balances", "report_file": "/srv/lightfin-status/venue-a-balances.json"}
+    {
+      "name": "Venue A balances",
+      "report_file": "/srv/lightfin-status/venue-a-balances.json"
+    }
   ]
 }
 ```
@@ -43,12 +59,27 @@ the same IDs as the engine. Projection names identify each reported projection.
 target/release/lightfin-admin --config admin.json --ui-dir crates/admin/ui/dist
 ```
 
-Open `http://127.0.0.1:8080/`. For shared use, put the HTTP listener behind
-the operations team's authenticated proxy. Keep report files outside the UI
-directory. Status-only operation needs no command-plane gateway grant. Fetch the
-same status for a CLI with `curl -fsS http://127.0.0.1:8080/api/status`.
-WAL indexes, voter IDs, and Raft terms are decimal strings in the response
-to preserve their full `u64` range in browsers.
+With the example config, open `http://127.0.0.1:8080/` on the admin host
+or fetch the same status with `curl -fsS http://127.0.0.1:8080/api/status`.
+Keep report files outside the UI directory. Status collection needs no
+command-plane gateway grant. The status endpoint returns HTTP 503 until
+the first sample is ready. WAL indexes, voter IDs, and Raft terms are
+decimal strings to preserve their full `u64` range in browsers.
+
+### Authenticate shared access
+
+Keep the dashboard and API on the same HTTPS origin. The admin server
+requires a loopback listener when local accounts, market administration,
+or recovery are enabled.
+
+- **Local accounts.** Configure `local_accounts` and use the HTTPS proxy for
+  TLS termination. Lightfin requires a browser session for status and
+  operator APIs and uses its account ID to check operator permissions.
+  See [Use local operator accounts](#use-local-operator-accounts).
+- **Proxy authentication.** Leave `local_accounts` unset and have the proxy
+  authenticate requests to the UI and API. Strip all incoming
+  `X-Lightfin-Operator` headers and set one with the authenticated identity.
+  Supply your deployment's proxy credentials when running the API examples.
 
 ## Run the browser tests
 
@@ -74,9 +105,9 @@ isolated restoration or reseeding the cluster.
 
 **Checkpoints.** Have the existing log pipeline retain the most recent
 `committed checkpoint published` journal record for each voter, preserving
-the origin timestamp. Keep info logging enabled for the `consensus` target
-on the voters. The following command shows the record format on a voter, and
-can be used on a forwarded journal on the operations host.
+the origin timestamp. Keep info logging enabled for `lightfin_consensus`
+on the voters. The following command shows the record format on a voter.
+It also works against a forwarded journal on the operations host.
 
 ```sh
 journalctl -u lightfin-node1.service --no-pager --output=json \
@@ -99,7 +130,7 @@ Use the report's original Unix timestamp in milliseconds so the UI can
 show when the venue last reported, even if the collector is still polling.
 
 ```json
-{"cursor": 9865, "replay_floor": 9900, "reported_at_ms": 1796306400123}
+{ "cursor": 9865, "replay_floor": 9900, "reported_at_ms": 1796306400123 }
 ```
 
 The dashboard reports expiry at the time of the venue report. A cursor equal
@@ -150,26 +181,30 @@ Add this top-level property to `admin.json`.
 "market_administration": {
   "gateway_id": 49,
   "audit_file": "/var/lib/lightfin-admin/market-audit.jsonl",
-  "operators": ["alice@example.com"]
+  "operators": ["alice@example.com", "bob@example.com", "carol@example.com"],
+  "approvals_required": {"list": 1, "pause": 0, "resume": 1, "retire": 2}
 }
 ```
 
-The operator API listens on loopback when market administration is enabled.
-Run it on a trusted operations host behind an authenticated HTTPS proxy.
-Have the proxy remove all incoming `X-Lightfin-Operator` headers and set one
-from the authenticated identity. Keep the dashboard and API on the same
-origin. The API grants writes and audit access only to identities in
-`operators`. The dashboard and CLI use the same API and proxy.
+The API grants writes and audit access to identities in `operators`. Use
+the exact account IDs in local mode or the authenticated identities set by
+the proxy in proxy mode.
 
-From the CLI, use your deployment's normal proxy authentication with
+Set `approvals_required` independently for `list`, `pause`, `resume`,
+and `retire`. Each defaults to zero, which makes the request eligible for
+the worker immediately. A positive count requires that many distinct
+identities from `operators`, excluding the requester. Startup validates
+that every requester has enough eligible approvers.
+
+Deployments using proxy authentication can use it from the CLI with
 `GET /api/markets` to read the catalog and recent receipts. Submit a command
 as JSON to `POST /api/markets/actions` with a unique `Idempotency-Key`.
 
 ```sh
 curl --fail-with-body https://ops.example.com/api/markets/actions \
   -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: maintenance-842-pause-42' \
-  --data '{"action":"pause","market_id":42}'
+  -H 'Idempotency-Key: maintenance-842-resume-42' \
+  --data '{"action":"resume","market_id":42}'
 ```
 
 Actions `pause`, `resume` and `retire` take `market_id`. Retirement requires
@@ -197,12 +232,26 @@ unbounded. The dashboard accepts the equivalent human-readable decimals.
 }
 ```
 
-HTTP 202 returns the durable submission while it awaits receipt. Retry
-with the same key, action, and operator to retrieve the same submission.
+HTTP 202 returns the durable submission while it awaits approvals or an
+engine receipt. The receipt's `submission.approval` shows the saved
+`required` count and the `decisions` recorded so far. Counts are set at
+submission, so configuration changes apply to new requests. Each vote is
+authorized when cast. Retry with the same key, action, and operator to
+retrieve the same submission.
 HTTP 200 contains the committed result and WAL sequence, including for a
 committed business rejection. The catalog can take another collection pass
 to reflect a successful action. `GET /api/markets` shows the 20 most recent
 submissions for authorized operators, including any pending action.
+
+To approve, sign in as another authorized operator and use the dashboard or
+send a POST with the request ID. Retrying as an operator whose vote was
+already recorded returns the current receipt.
+
+```sh
+curl --fail-with-body https://ops.example.com/api/markets/actions/maintenance-842-resume-42/approve \
+  -H 'Content-Type: application/json' \
+  --data '{"approve":true}'
+```
 
 The service records the authenticated identity, action and gateway sequence
 before transmission. It retries one pending action across voters using the
@@ -214,12 +263,112 @@ pending action against the committed history before provisioning a fresh
 stream. A pending action blocks later submissions until its outcome is
 known.
 
+## Use local operator accounts
+
+Local accounts use ML-DSA-65 keys generated in the operator's browser.
+Operators need the HTTPS dashboard and a browser that supports ML-DSA
+Web Crypto, such as a current Chromium browser. An operating-system
+administrator bootstraps the first invitation administrator with the
+`lightfin-admin` CLI. That account can invite others from the dashboard.
+[Browser implementation status](https://github.com/WICG/webcrypto-modern-algos/issues/25)
+
+Mount a persistent SSD on the admin instance and create a private accounts
+directory owned by the admin service user with mode `0700`. Keep it outside
+the static UI directory. Lightfin creates `admin.sqlite` there for public
+keys, invitation hashes, and invitation history and votes. Sign-in
+challenges expire after two minutes and sessions expire after eight hours.
+A fresh sign-in replaces the account's previous session. An admin server
+restart requires all operators to sign in again.
+
+Add this top-level property to `admin.json`, using the exact HTTPS origin
+operators open in the browser, without a trailing slash.
+
+```json
+"local_accounts": {
+  "accounts_dir": "/var/lib/lightfin-admin/accounts",
+  "origin": "https://ops.example.com",
+  "invitation_approvals_required": 2
+}
+```
+
+Run the HTTPS proxy and the admin server on the operations host. Use
+Lightfin's loopback listener as the proxy upstream. In local mode, the
+admin APIs require a session and use the account ID from that session for
+operator identity. Assign those same IDs in the market and recovery role
+lists.
+
+As the admin service user, bootstrap the first invitation administrator.
+The command prints a one-use invitation code. Bootstrap requires zero
+enrolled invitation administrators. Rerun it for the same account to
+replace an unclaimed bootstrap code.
+
+```sh
+lightfin-admin --config /etc/lightfin/admin.json bootstrap alice@example.com
+```
+
+Share the invitation privately with Alice. It expires after 24 hours and
+can be used once. Alice opens the dashboard, chooses **Set up account**,
+and enters the ID and invitation. The browser generates a 24-word
+sign-in phrase and three independent recovery codes. Alice saves them
+and confirms two numbered words to complete setup. On her next visit she
+uses **Sign in** with the same account ID and phrase. The browser signs a
+one-time challenge, and the phrase and recovery codes remain local.
+Enter them only on the admin dashboard's trusted origin.
+
+Under **Account invitations**, Alice enters the new account ID and clicks
+**Request invitation**. Select **Can manage invitations** to grant the
+recipient the ability to request, approve, and issue invitations after
+enrollment. Market and recovery permissions come from the corresponding
+operator lists in `admin.json`.
+
+`invitation_approvals_required` defaults to one. At request time Lightfin
+saves the smaller of that setting and the number of enrolled invitation
+administrators other than the requester. Zero lets the requester issue
+the code immediately. With a positive count, other administrators use
+**Approve invitation**. Each eligible account can vote once.
+
+When the request is ready, the requester clicks **Issue invitation code**
+and shares the code privately. Each issued code expires after 24 hours
+and is consumed at enrollment. **Replace invitation code** immediately
+invalidates an unused code and starts a new 24-hour window. Re-inviting a
+revoked account keeps the previous request and its votes in the dashboard.
+
+**Recover account** accepts any one recovery code and issues a new
+sign-in phrase and three new codes. This invalidates the old phrase, the
+entire previous batch, and the previous session. If a response is lost
+after recovery, try signing in with the newly saved phrase.
+
+Revoke an account to invalidate its keys and session. If the operator
+still needs access, verify their identity and issue a new invitation for
+the same account ID from the dashboard. The revoke command also clears
+an abandoned invitation so a manager can submit a new request.
+
+```sh
+lightfin-admin --config /etc/lightfin/admin.json revoke alice@example.com
+```
+
+### Back up account data
+
+Use SQLite's online backup command for a consistent copy of the live
+database. Pick a new destination outside the UI directory and retain
+backups off the admin SSD. [SQLite backup documentation](https://sqlite.org/backup.html)
+
+```sh
+(umask 077; sqlite3 /var/lib/lightfin-admin/accounts/admin.sqlite \
+  ".backup '/srv/lightfin-backups/admin-accounts.sqlite'")
+```
+
+Stop the service before restoring into a clean accounts directory. Check
+for account revocations, key changes, and invitation decisions made after
+the backup before reopening access. Back up the market audit and recovery
+job storage through their existing operations procedures as well.
+
 ## Run recovery jobs
 
 Place the operator API and recovery worker on operations infrastructure. The
 worker invokes the matching `lightfin-recovery` binary for committed WAL
 copy and replay. Build it with the same engine release as the retained
-archives.
+archives and install it at the path configured as `recovery_binary`.
 
 ```sh
 cargo build --locked --release -p lightfin-server --bin lightfin-recovery
@@ -235,7 +384,12 @@ top-level `recovery` property to `admin.json`.
   "jobs_dir": "/var/lib/lightfin-admin/recovery",
   "recovery_binary": "/opt/lightfin/bin/lightfin-recovery",
   "operators": ["alice@example.com"],
-  "approvers": ["bob@example.com"],
+  "approvers": ["bob@example.com", "carol@example.com"],
+  "approvals_required": {
+    "rebuild_projection": 0,
+    "restore_cluster": 1,
+    "reopen_ingress": 2
+  },
   "plans": {
     "venue-a-orders": {
       "venue_config": "/srv/lightfin-recovery/venue.toml",
@@ -251,10 +405,20 @@ top-level `recovery` property to `admin.json`.
 }
 ```
 
-Recovery requires the same loopback listener and authenticated proxy as market
-administration. The UI and CLI share the operator API. The `operators` list
-grants launch access and the `approvers` list grants ingress approval. Both
-roles can see job progress and the recorded requester and approver.
+Recovery uses the same loopback listener and authentication mode as market
+administration. The `operators` list grants launch access and `approvers`
+grants approval access. Both roles can see job progress and recorded
+decisions. Each stage counts distinct eligible approvers, excluding the
+original requester. Startup checks that each configured plan has enough
+eligible approvers.
+
+Set `approvals_required` for projection rebuild and cluster restore
+launches and for reopening ingress after a restore. Launches default to
+zero approvals and reopening defaults to one. A job saves both applicable
+counts when created. A vote for launching a restore counts toward that
+stage and each ingress vote must be submitted separately. Job responses
+show the counts and recorded decisions in `launch_approval` and
+`ingress_approval` (which is null for projection rebuilds).
 
 ### Connect recovery to the venue and cluster
 
@@ -263,23 +427,27 @@ two arguments, the operation and the absolute job workspace path. Each
 `work-<job-id>` directory contains the inputs, results and `job.log`. Return
 zero only once the operation's verification has completed.
 
-| Operation | Adapter contract |
-| --- | --- |
-| `capture` | For a projection plan without a configured `archive`, supply a stable, committed voter storage image in `capture/`. Use a suitable retained point when available and request a fresh snapshot only when required for this job. Follow the capture procedure in the [cluster recovery runbook](cluster-recovery.md#retain-a-recoverable-point). |
+| Operation            | Adapter contract                                                                                                                                                                                                                                                                                                                                                                 |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `capture`            | For a projection plan without a configured `archive`, supply a stable, committed voter storage image in `capture/`. Use a suitable retained point when available and request a fresh snapshot only when required for this job. Follow the capture procedure in the [cluster recovery runbook](cluster-recovery.md#retain-a-recoverable-point).                                   |
 | `rebuild-projection` | Rebuild the venue's projection from `seed/` and `actual.tsv`, which describe the same committed WAL point. Publish the rebuilt state with its record-complete cursor. Restore venue-owned balances and positions from venue records and reconcile them before resuming the venue consumer. Handle replay from the rebuilt cursor with the venue's normal reliable recovery path. |
-| `venue-report` | Write `expected.tsv` from the venue's independent records using the same format and WAL point as `actual.tsv`. |
-| `start-isolated` | Fence the old voters and venue ingress. Seed fresh voters from `seed/` on a separate Raft network with fresh feed epochs. Verify a healthy quorum, a committed term barrier beyond the archive's index, and the restored voters' open orders and gateway sequences. Keep venue ingress and live feed consumers disconnected. |
-| `reopen-ingress` | After the operator has approved, verify the exact isolated cluster, fencing, and reconciliation of gateway sequencers, projection cursors, and any commands committed beyond the archive point. Reopen ingress and resume consumers only after those checks. Follow the [restore and reconcile procedure](cluster-recovery.md#restore-and-reconcile). |
+| `venue-report`       | Write `expected.tsv` from the venue's independent records using the same format and WAL point as `actual.tsv`.                                                                                                                                                                                                                                                                   |
+| `start-isolated`     | Fence the old voters and venue ingress. Seed fresh voters from `seed/` on a separate Raft network with fresh feed epochs. Verify a healthy quorum, a committed term barrier beyond the archive's index, and the restored voters' open orders and gateway sequences. Keep venue ingress and live feed consumers disconnected.                                                     |
+| `reopen-ingress`     | After any required approvals are recorded, verify the exact isolated cluster, fencing, and reconciliation of gateway sequencers, projection cursors, and any commands committed beyond the archive point. Reopen ingress and resume consumers only after those checks. Follow the [restore and reconcile procedure](cluster-recovery.md#restore-and-reconcile).                  |
 
 Use an immutable archive path for each configured recovery point. Projection
 plans may specify an `archive` to use it directly. Cluster restore plans
 require an off-cluster archive. Keep each plan, its executable, and the
 associated inputs fixed while a job is active.
 
+Jobs with a positive launch count start in `awaiting_launch_approval`.
+The required votes move them to `queued`, where the worker can start.
 The worker compares independent and restored WAL points, open orders, and
 gateway watermarks. A mismatch stops the job before isolated startup. A
-matching comparison and verified isolated startup move the job to
-`awaiting_approval`. The two TSV files remain available for investigating
+matching comparison and verified isolated startup let the worker reopen
+ingress immediately when its count is zero. A positive count moves the job
+to `awaiting_approval` until those separate votes are recorded.
+The two TSV files remain available for investigating
 differences. Run adapters under the operations service so its process
 manager can stop their subprocesses during shutdown.
 
@@ -292,9 +460,9 @@ resolving the cutover.
 
 ### Use the CLI
 
-Use your deployment's normal proxy authentication for the following
-requests. Reuse the same idempotency key when retrying a launch for the same
-plan as the same operator.
+These requests use the deployment's proxy authentication. Reuse the same
+idempotency key when retrying a launch for the same plan as the same
+operator.
 
 ```sh
 curl --fail-with-body https://ops.example.com/api/recovery
@@ -306,12 +474,17 @@ curl --fail-with-body https://ops.example.com/api/recovery/jobs \
 
 curl --fail-with-body https://ops.example.com/api/recovery/jobs/recovery-842
 
+curl --fail-with-body https://ops.example.com/api/recovery/jobs/recovery-842/approve-launch \
+  -H 'Content-Type: application/json' \
+  --data '{"approve":true}'
+
 curl --fail-with-body https://ops.example.com/api/recovery/jobs/recovery-842/approve \
   -H 'Content-Type: application/json' \
   --data '{"reopen_ingress":true}'
 ```
 
 The launch and approval endpoints return HTTP 202 after saving the decision.
+Repeat an approval as the same operator to retrieve the current job.
 Poll the job until it reaches the required phase. `/api/recovery` includes
 all active jobs and the 20 most recent finished jobs. Fetch older jobs by ID.
 

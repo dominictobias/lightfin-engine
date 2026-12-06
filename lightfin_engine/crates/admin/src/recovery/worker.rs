@@ -48,6 +48,10 @@ impl Operations {
     }
 
     async fn prepare(&self, record: &StoredJob, work: &Path) -> Result<()> {
+        ensure!(
+            record.job.launch_approval.ready(),
+            "recovery launch approval is missing"
+        );
         let id = &record.job.id;
         let retained = record.plan.source.archive();
         let starting_phase = if retained.is_none() {
@@ -126,14 +130,31 @@ impl Operations {
                     return Ok(());
                 }
                 adapter(record, "start-isolated", work).await?;
-                self.update(id, Phase::AwaitingApproval, |_| {})
+                let phase = if record
+                    .job
+                    .ingress_approval
+                    .as_ref()
+                    .is_some_and(|approval| approval.ready())
+                {
+                    Phase::Approved
+                } else {
+                    Phase::AwaitingApproval
+                };
+                self.update(id, phase, |_| {})
             }
         }
     }
 
     async fn reopen(&self, record: &StoredJob, work: &Path) -> Result<()> {
         let id = &record.job.id;
-        ensure!(record.job.approved.is_some(), "ingress approval is missing");
+        ensure!(
+            record
+                .job
+                .ingress_approval
+                .as_ref()
+                .is_some_and(|approval| approval.ready()),
+            "ingress approval is missing"
+        );
         ensure!(
             record
                 .job

@@ -1,3 +1,4 @@
+mod auth;
 mod markets;
 mod operator;
 mod recovery;
@@ -14,7 +15,7 @@ use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::{Json, Router, routing::get};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use lightfin_protocol::EngineHealth;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -31,9 +32,19 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:8080")]
     bind: SocketAddr,
     #[arg(long)]
-    ui_dir: PathBuf,
+    ui_dir: Option<PathBuf>,
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=300))]
     poll_seconds: u64,
+    #[command(subcommand)]
+    command: Option<AccountCommand>,
+}
+
+#[derive(Subcommand)]
+enum AccountCommand {
+    /// Create the first invitation administrator.
+    Bootstrap { account: String },
+    /// Revoke the account's keys and active session.
+    Revoke { account: String },
 }
 
 #[derive(Deserialize)]
@@ -44,6 +55,7 @@ struct Config {
     projections: Vec<Projection>,
     market_administration: Option<markets::Config>,
     recovery: Option<recovery::Config>,
+    local_accounts: Option<auth::Config>,
 }
 
 #[derive(Deserialize)]
@@ -165,10 +177,34 @@ async fn main() -> Result<()> {
     let mut config: Config = serde_json::from_slice(&std::fs::read(&args.config)?)
         .with_context(|| format!("reading {}", args.config.display()))?;
     config.validate()?;
+    if let Some(command) = args.command {
+        let local = config
+            .local_accounts
+            .context("configure local_accounts before provisioning users")?;
+        match command {
+            AccountCommand::Bootstrap { account } => println!("{}", local.bootstrap(&account)?),
+            AccountCommand::Revoke { account } => local.revoke(&account)?,
+        }
+        return Ok(());
+    }
+    let ui_dir = args
+        .ui_dir
+        .context("pass the built dashboard as --ui-dir")?;
     ensure!(
-        args.ui_dir.join("index.html").is_file(),
+        ui_dir.join("index.html").is_file(),
         "build the UI and pass its dist directory as --ui-dir"
     );
+    let auth = config
+        .local_accounts
+        .take()
+        .map(|config| {
+            ensure!(
+                args.bind.ip().is_loopback(),
+                "local accounts require a loopback bind behind an HTTPS proxy"
+            );
+            auth::Auth::open(config, &ui_dir)
+        })
+        .transpose()?;
 
     let listener = TcpListener::bind(args.bind)
         .await
@@ -203,13 +239,13 @@ async fn main() -> Result<()> {
                 args.bind.ip().is_loopback(),
                 "recovery requires a loopback bind behind a trusted proxy"
             );
-            recovery::Operations::open(config, &args.ui_dir)
+            recovery::Operations::open(config, &ui_dir)
         })
         .transpose()?;
     let recovery_worker = recovery
         .clone()
         .map(|operations| tokio::spawn(operations.run()));
-    let app = Router::new()
+    let mut api = Router::new()
         .route("/api/status", get(status))
         .with_state(cache.clone())
         .merge(markets::routes(
@@ -217,8 +253,20 @@ async fn main() -> Result<()> {
             operations,
             catalog_configured,
         ))
-        .merge(recovery::routes(recovery))
-        .fallback_service(ServeDir::new(args.ui_dir));
+        .merge(recovery::routes(recovery));
+    if let Some(auth) = auth.clone() {
+        api = api.route_layer(axum::middleware::from_fn_with_state(
+            auth,
+            auth::require_session,
+        ));
+    }
+    let local_accounts = auth.is_some();
+    let mut app = api
+        .merge(auth::routes(auth))
+        .fallback_service(ServeDir::new(ui_dir));
+    if local_accounts {
+        app = app.layer(axum::middleware::from_fn(auth::security_headers));
+    }
     let interval = Duration::from_secs(args.poll_seconds);
     let collector = tokio::spawn(collect(config, cache, interval));
     eprintln!(

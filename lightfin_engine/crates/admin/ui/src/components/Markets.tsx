@@ -1,5 +1,6 @@
-import { type FormEvent, useCallback, useEffect, useState } from 'react'
+import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 
+import { ApprovalStatus, type Approvals, canApprove } from './ApprovalStatus'
 import { Badge } from './Badge'
 import { StatusTable } from './StatusTable'
 
@@ -27,6 +28,7 @@ type Receipt = {
     submitted_at_ms: number
     gateway_sequence: string
     action: Action
+    approval: Approvals
   }
   committed:
     | null
@@ -40,6 +42,7 @@ type MarketView = {
   catalog_configured: boolean
   catalog_stale: boolean
   can_manage: boolean
+  operator: string | null
   recent_actions: Receipt[]
   pending_problem: string | null
 }
@@ -111,23 +114,50 @@ function decimal(units: string) {
   return fraction ? `${digits.slice(0, -8)}.${fraction}` : digits.slice(0, -8)
 }
 
+function MarketParameters({ definition }: { definition: Definition }) {
+  return (
+    <details>
+      <summary className="cursor-pointer text-sm text-muted">
+        View parameters
+      </summary>
+      <dl className="mt-2 grid gap-1 text-sm">
+        {fields.slice(2).map(field => (
+          <div key={field.name} className="flex justify-between gap-3">
+            <dt className="text-muted">{field.label}</dt>
+            <dd>
+              {field.kind === 'decimal'
+                ? decimal(definition[field.name])
+                : definition[field.name]}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </details>
+  )
+}
+
 export function Markets() {
   const [view, setView] = useState<MarketView>()
   const [offline, setOffline] = useState(false)
   const [submission, setSubmission] = useState<Submission>()
   const [sending, setSending] = useState(false)
   const [message, setMessage] = useState('')
+  const revision = useRef(0)
   const refresh = useCallback(async () => {
+    const current = ++revision.current
     try {
       const response = await fetch('/api/markets', {
         cache: 'no-store',
         signal: AbortSignal.timeout(4_000),
       })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      setView(await response.json())
-      setOffline(false)
+      const result: MarketView = await response.json()
+      if (current === revision.current) {
+        setView(result)
+        setOffline(false)
+      }
     } catch {
-      setOffline(true)
+      if (current === revision.current) setOffline(true)
     }
   }, [])
   useEffect(() => {
@@ -141,6 +171,7 @@ export function Markets() {
     return () => {
       stopped = true
       window.clearTimeout(timer)
+      revision.current++
     }
   }, [refresh])
 
@@ -176,6 +207,35 @@ export function Markets() {
     } catch {
       setMessage(
         'The submission could not be confirmed. Retry with the same request ID.',
+      )
+    } finally {
+      setSending(false)
+    }
+  }
+
+  async function approve(id: string) {
+    setSending(true)
+    setMessage('')
+    try {
+      const response = await fetch(
+        `/api/markets/actions/${encodeURIComponent(id)}/approve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ approve: true }),
+          signal: AbortSignal.timeout(4_000),
+        },
+      )
+      if (!response.ok) {
+        const body = await response.json().catch(() => null)
+        setMessage(
+          body?.error ?? `Operator API returned HTTP ${response.status}.`,
+        )
+      }
+      await refresh()
+    } catch {
+      setMessage(
+        'The approval could not be confirmed. Check the action status.',
       )
     } finally {
       setSending(false)
@@ -252,28 +312,7 @@ export function Markets() {
                 />
               </td>
               <td>
-                <details>
-                  <summary className="cursor-pointer text-sm text-muted">
-                    View parameters
-                  </summary>
-                  <dl className="mt-2 grid gap-1 text-sm">
-                    {fields
-                      .slice(2)
-                      .map(field => (
-                        <div
-                          key={field.name}
-                          className="flex justify-between gap-3"
-                        >
-                          <dt className="text-muted">{field.label}</dt>
-                          <dd>
-                            {field.kind === 'decimal'
-                              ? decimal(market[field.name])
-                              : market[field.name]}
-                          </dd>
-                        </div>
-                      ))}
-                  </dl>
-                </details>
+                <MarketParameters definition={market} />
               </td>
               {view.can_manage && (
                 <td>
@@ -420,6 +459,7 @@ export function Markets() {
               >
                 {view.recent_actions.map(({ submission, committed }) => {
                   const action = submission.action
+                  const approval = submission.approval
                   const market =
                     action.action === 'list'
                       ? action.definition.market_id
@@ -428,6 +468,18 @@ export function Markets() {
                     <tr key={submission.request_id}>
                       <th scope="row">
                         {operations[action.action]} #{market}
+                        {!committed &&
+                          approval.required > 0 &&
+                          action.action === 'list' && (
+                            <>
+                              <p className="text-sm">
+                                {action.definition.symbol}
+                              </p>
+                              <MarketParameters
+                                definition={action.definition}
+                              />
+                            </>
+                          )}
                       </th>
                       <td>{submission.operator}</td>
                       <td>
@@ -441,10 +493,30 @@ export function Markets() {
                         }
                       >
                         {committed === null
-                          ? 'Pending commit'
+                          ? approval.decisions.length < approval.required
+                            ? 'Awaiting approval'
+                            : 'Pending commit'
                           : committed.outcome === 'applied'
                             ? `Committed · ${committed.status}`
                             : `Rejected · ${rejections[committed.reason] ?? committed.reason}`}
+                        <ApprovalStatus approval={approval} label="Approvals" />
+                        {!committed &&
+                          canApprove(
+                            approval,
+                            submission.operator,
+                            view.operator,
+                          ) && (
+                            <button
+                              className={button}
+                              disabled={offline || sending}
+                              onClick={() =>
+                                void approve(submission.request_id)
+                              }
+                            >
+                              Approve {operations[action.action].toLowerCase()}{' '}
+                              #{market}
+                            </button>
+                          )}
                       </td>
                       <td className="font-mono">
                         {committed?.wal_sequence ?? '—'}

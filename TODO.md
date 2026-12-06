@@ -20,10 +20,15 @@ shows cluster, venue projection, and market catalog status from a shared
 collector cache. Authorized operators can manage market lifecycle, launch
 and monitor recovery jobs, and approve reopening ingress after a restore.
 
-- **Support configurable approvals for admin actions.** Let the admin server
-  specify how many approvals each action requires. Zero allows immediate
-  execution. When approvals are required, distinct authorized operators other
-  than the requester must approve the action before it can run.
+The admin server supports per-action approval counts for market lifecycle,
+recovery launches, and ingress reopening. SQLite stores local accounts,
+invitation history, and invitation votes on the admin instance.
+
+- **Move recovery job metadata to SQLite.** Preserve job IDs, approval
+  decisions, and restart recovery for interrupted jobs. Keep archives, job
+  workspaces, and logs as files.
+- **Migrate the market audit separately.** Preserve gateway sequences,
+  pending commands, and receipt replay across cutover and backup restores.
 
 ## Venue SDKs
 

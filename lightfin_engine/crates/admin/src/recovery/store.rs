@@ -7,12 +7,14 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::{Config, Kind, Plan, reconcile::Reconciliation, valid_key};
+use super::{ApprovalStage, Config, Kind, Plan, reconcile::Reconciliation, valid_key};
+use crate::operator::{Approvals, Decision};
 use crate::unix_ms;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Phase {
+    AwaitingLaunchApproval,
     Queued,
     Capturing,
     Replaying,
@@ -35,19 +37,17 @@ impl Phase {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct Decision {
-    operator: String,
-    at_ms: u64,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Job {
     pub id: String,
     pub plan: String,
     kind: Kind,
     pub phase: Phase,
     requested: Decision,
-    pub approved: Option<Decision>,
+    #[serde(default)]
+    pub launch_approval: Approvals,
+    pub ingress_approval: Option<Approvals>,
+    #[serde(rename = "approved", skip_serializing)]
+    legacy_approval: Option<Decision>,
     updated_at_ms: u64,
     pub wal_sequence: Option<crate::Counter>,
     pub reconciliation: Option<Reconciliation>,
@@ -109,6 +109,19 @@ impl Store {
                     && path.file_stem().and_then(|stem| stem.to_str()) == Some(&job.id),
                 "recovery job ID does not match its file"
             );
+            if job.kind == Kind::RestoreCluster && job.ingress_approval.is_none() {
+                // Legacy restores had a single ingress gate and no launch gate.
+                let mut approval = Approvals::new(1);
+                if let Some(vote) = job.legacy_approval.take()
+                    && (job.phase != Phase::Approved || vote.operator != job.requested.operator)
+                {
+                    approval.decisions.push(vote);
+                }
+                if job.phase == Phase::Approved && !approval.ready() {
+                    job.phase = Phase::AwaitingApproval;
+                }
+                job.ingress_approval = Some(approval);
+            }
             let interruption = match job.phase {
                 Phase::Capturing
                 | Phase::Replaying
@@ -179,7 +192,7 @@ impl Store {
         name: String,
         plan: Plan,
         operator: String,
-        recovery_binary: &Path,
+        config: &Config,
     ) -> Result<Arc<Job>, Error> {
         if let Some(record) = self.jobs.get(&id) {
             if record.job.requested.operator == operator && record.job.plan == name {
@@ -198,25 +211,32 @@ impl Store {
                 "This recovery plan already has an active job",
             ));
         }
-        let now = unix_ms();
+        let kind = plan.source.kind();
+        let launch_approval = Approvals::new(config.approvals_required.launch(kind));
+        let phase = if launch_approval.ready() {
+            Phase::Queued
+        } else {
+            Phase::AwaitingLaunchApproval
+        };
+        let requested = Decision::now(operator);
         self.save(StoredJob {
             job: Arc::new(Job {
                 id,
                 plan: name,
-                kind: plan.source.kind(),
-                phase: Phase::Queued,
-                requested: Decision {
-                    operator,
-                    at_ms: now,
-                },
-                approved: None,
-                updated_at_ms: now,
+                kind,
+                phase,
+                updated_at_ms: requested.at_ms,
+                requested,
+                launch_approval,
+                ingress_approval: (kind == Kind::RestoreCluster)
+                    .then(|| Approvals::new(config.approvals_required.reopen_ingress)),
+                legacy_approval: None,
                 wal_sequence: None,
                 reconciliation: None,
                 problem: None,
             }),
             plan,
-            recovery_binary: recovery_binary.to_owned(),
+            recovery_binary: config.recovery_binary.clone(),
         })
     }
 
@@ -224,35 +244,47 @@ impl Store {
         &mut self,
         id: &str,
         operator: String,
+        stage: ApprovalStage,
         config: &Config,
     ) -> Result<Arc<Job>, Error> {
         let mut record = self.jobs.get(id).cloned().ok_or(Error::Missing)?;
-        if let Some(approval) = &record.job.approved {
-            if approval.operator == operator {
-                return Ok(record.job);
-            }
+        let matches_config = record.matches_config(config);
+        let job = Arc::make_mut(&mut record.job);
+        let (approval, awaiting, ready) = match stage {
+            ApprovalStage::Launch => (
+                &mut job.launch_approval,
+                Phase::AwaitingLaunchApproval,
+                Phase::Queued,
+            ),
+            ApprovalStage::Ingress => (
+                job.ingress_approval
+                    .as_mut()
+                    .ok_or(Error::Conflict("This recovery job does not reopen ingress"))?,
+                Phase::AwaitingApproval,
+                Phase::Approved,
+            ),
+        };
+        if approval.includes(&operator) {
+            return Ok(record.job);
+        }
+        if job.phase != awaiting {
             return Err(Error::Conflict(
-                "Another operator already approved this recovery job",
+                "This recovery step is not awaiting approval",
             ));
         }
-        if record.job.phase != Phase::AwaitingApproval {
-            return Err(Error::Conflict(
-                "This recovery job is not awaiting approval",
-            ));
-        }
-        if !record.matches_config(config) {
+        if !matches_config {
             return Err(Error::Conflict(
                 "The recovery plan has changed since this job was launched",
             ));
         }
-        let job = Arc::make_mut(&mut record.job);
-        let now = unix_ms();
-        job.approved = Some(Decision {
-            operator,
-            at_ms: now,
-        });
-        job.updated_at_ms = now;
-        job.phase = Phase::Approved;
+        let vote = Decision::now(operator);
+        job.updated_at_ms = vote.at_ms;
+        approval
+            .record(&job.requested.operator, vote)
+            .map_err(Error::Conflict)?;
+        if approval.ready() {
+            job.phase = ready;
+        }
         self.save(record)
     }
 

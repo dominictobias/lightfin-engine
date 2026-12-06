@@ -1,9 +1,16 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 
 import { formatCount } from '../utils/format'
+import {
+  ApprovalStatus,
+  type Approvals,
+  type Decision,
+  canApprove,
+} from './ApprovalStatus'
 import { Badge } from './Badge'
 
 const phases = {
+  awaiting_launch_approval: 'Awaiting launch approval',
   queued: 'Queued',
   capturing: 'Capturing snapshot',
   replaying: 'Replaying committed WAL',
@@ -11,7 +18,7 @@ const phases = {
   reconciling: 'Reconciling against venue records',
   starting_isolated: 'Starting isolated cluster',
   awaiting_approval: 'Awaiting ingress approval',
-  approved: 'Ingress reopening approved',
+  approved: 'Ready to reopen ingress',
   reopening_ingress: 'Reopening ingress',
   complete: 'Complete',
   mismatch: 'Reconciliation mismatch',
@@ -20,7 +27,6 @@ const phases = {
 }
 const terminal = new Set<Phase>(['complete', 'mismatch', 'failed'])
 type Phase = keyof typeof phases
-type Decision = { operator: string; at_ms: number }
 type Comparison = {
   matched: number
   missing: number
@@ -32,7 +38,8 @@ type Job = {
   plan: string
   phase: Phase
   requested: Decision
-  approved: Decision | null
+  launch_approval: Approvals
+  ingress_approval: Approvals | null
   wal_sequence: string | null
   reconciliation: {
     expected_wal_sequence: string
@@ -46,6 +53,7 @@ type Job = {
 type View = {
   can_launch: boolean
   can_approve: boolean
+  operator: string | null
   available: boolean
   plans: { name: string; kind: 'rebuild_projection' | 'restore_cluster' }[]
   jobs: Job[]
@@ -219,6 +227,7 @@ export function Recovery() {
                           'failed',
                           'mismatch',
                           'ingress_uncertain',
+                          'awaiting_launch_approval',
                           'awaiting_approval',
                         ].includes(job.phase)
                       ? 'warn'
@@ -231,11 +240,15 @@ export function Recovery() {
                 Requested by {job.requested.operator} ·{' '}
                 {new Date(job.requested.at_ms).toLocaleString()}
               </p>
-              {job.approved && (
-                <p>
-                  Ingress reopening approved by {job.approved.operator} ·{' '}
-                  {new Date(job.approved.at_ms).toLocaleString()}
-                </p>
+              <ApprovalStatus
+                approval={job.launch_approval}
+                label="Launch approvals"
+              />
+              {job.ingress_approval && (
+                <ApprovalStatus
+                  approval={job.ingress_approval}
+                  label="Ingress approvals"
+                />
               )}
               {job.wal_sequence !== null && (
                 <p>Replayed through WAL {formatCount(job.wal_sequence)}</p>
@@ -267,20 +280,47 @@ export function Recovery() {
             {job.problem && (
               <p className="text-sm text-warning">{job.problem}</p>
             )}
-            {view.can_approve && job.phase === 'awaiting_approval' && (
-              <button
-                className={button}
-                disabled={disabled}
-                onClick={() => {
-                  void submit(
-                    `/api/recovery/jobs/${encodeURIComponent(job.id)}/approve`,
-                    { reopen_ingress: true },
-                  )
-                }}
-              >
-                Approve reopening ingress for {job.plan}
-              </button>
-            )}
+            {view.can_approve &&
+              job.phase === 'awaiting_launch_approval' &&
+              canApprove(
+                job.launch_approval,
+                job.requested.operator,
+                view.operator,
+              ) && (
+                <button
+                  className={button}
+                  disabled={disabled}
+                  onClick={() =>
+                    void submit(
+                      `/api/recovery/jobs/${encodeURIComponent(job.id)}/approve-launch`,
+                      { approve: true },
+                    )
+                  }
+                >
+                  Approve launch for {job.plan}
+                </button>
+              )}
+            {view.can_approve &&
+              job.phase === 'awaiting_approval' &&
+              job.ingress_approval &&
+              canApprove(
+                job.ingress_approval,
+                job.requested.operator,
+                view.operator,
+              ) && (
+                <button
+                  className={button}
+                  disabled={disabled}
+                  onClick={() => {
+                    void submit(
+                      `/api/recovery/jobs/${encodeURIComponent(job.id)}/approve`,
+                      { reopen_ingress: true },
+                    )
+                  }}
+                >
+                  Approve reopening ingress for {job.plan}
+                </button>
+              )}
           </li>
         ))}
       </ul>

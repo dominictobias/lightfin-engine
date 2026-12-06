@@ -18,7 +18,10 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
-use crate::operator::{authorized, error, request_key, valid_identity, valid_key};
+use crate::operator::{
+    Approval, authorized, error, identity, request_key, valid_identity, valid_key,
+    validate_approvals,
+};
 use store::{Job, Store};
 
 #[derive(Clone, Deserialize)]
@@ -27,8 +30,38 @@ pub(super) struct Config {
     jobs_dir: PathBuf,
     recovery_binary: PathBuf,
     operators: HashSet<String>,
+    #[serde(default)]
     approvers: HashSet<String>,
+    #[serde(default)]
+    approvals_required: ApprovalRequirements,
     plans: BTreeMap<String, Plan>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ApprovalRequirements {
+    rebuild_projection: usize,
+    restore_cluster: usize,
+    reopen_ingress: usize,
+}
+
+impl Default for ApprovalRequirements {
+    fn default() -> Self {
+        Self {
+            rebuild_projection: 0,
+            restore_cluster: 0,
+            reopen_ingress: 1,
+        }
+    }
+}
+
+impl ApprovalRequirements {
+    fn launch(&self, kind: Kind) -> usize {
+        match kind {
+            Kind::RebuildProjection => self.rebuild_projection,
+            Kind::RestoreCluster => self.restore_cluster,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -59,6 +92,12 @@ impl Source {
 enum Kind {
     RebuildProjection,
     RestoreCluster,
+}
+
+#[derive(Clone, Copy)]
+enum ApprovalStage {
+    Launch,
+    Ingress,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -102,10 +141,28 @@ impl Operations {
                     && plan.source.archive().is_none_or(FsPath::is_absolute),
                 "recovery plans require a valid name and absolute paths"
             );
-            ensure!(
-                plan.source.kind() != Kind::RestoreCluster || !config.approvers.is_empty(),
-                "cluster restore requires at least one recovery approver"
-            );
+        }
+        let requirements = &config.approvals_required;
+        for (kind, action, required) in [
+            (
+                Kind::RebuildProjection,
+                "rebuild_projection",
+                requirements.rebuild_projection,
+            ),
+            (
+                Kind::RestoreCluster,
+                "restore_cluster",
+                requirements.restore_cluster,
+            ),
+            (
+                Kind::RestoreCluster,
+                "reopen_ingress",
+                requirements.reopen_ingress,
+            ),
+        ] {
+            if config.plans.values().any(|plan| plan.source.kind() == kind) {
+                validate_approvals(action, required, &config.operators, &config.approvers)?;
+            }
         }
         config.jobs_dir = config.jobs_dir.canonicalize()?;
         ensure!(
@@ -131,6 +188,7 @@ struct PlanView<'a> {
 struct View<'a> {
     can_launch: bool,
     can_approve: bool,
+    operator: Option<&'a str>,
     available: bool,
     plans: Vec<PlanView<'a>>,
     jobs: Vec<Arc<Job>>,
@@ -144,7 +202,7 @@ struct Launch {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Approval {
+struct IngressApproval {
     reopen_ingress: bool,
 }
 
@@ -153,6 +211,10 @@ pub(super) fn routes(operations: Option<Arc<Operations>>) -> Router {
         .route("/api/recovery", get(view))
         .route("/api/recovery/jobs", post(launch))
         .route("/api/recovery/jobs/{id}", get(job))
+        .route(
+            "/api/recovery/jobs/{id}/approve-launch",
+            post(approve_launch),
+        )
         .route("/api/recovery/jobs/{id}/approve", post(approve))
         .with_state(operations)
         .layer(DefaultBodyLimit::max(4096))
@@ -175,6 +237,7 @@ async fn view(State(operations): State<Option<Arc<Operations>>>, headers: Header
     let view = View {
         can_launch,
         can_approve,
+        operator: identity(&headers),
         available: store.available,
         plans: operations
             .config
@@ -231,13 +294,7 @@ async fn launch(
             .store
             .lock()
             .expect("recovery store lock")
-            .launch(
-                id,
-                launch.plan,
-                plan,
-                operator,
-                &operations.config.recovery_binary,
-            );
+            .launch(id, launch.plan, plan, operator, &operations.config);
         operations.wake.notify_one();
         job
     })
@@ -250,7 +307,40 @@ async fn approve(
     State(operations): State<Option<Arc<Operations>>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Json(approval): Json<IngressApproval>,
+) -> Response {
+    record_approval(
+        operations,
+        headers,
+        id,
+        ApprovalStage::Ingress,
+        approval.reopen_ingress,
+    )
+    .await
+}
+
+async fn approve_launch(
+    State(operations): State<Option<Arc<Operations>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
     Json(approval): Json<Approval>,
+) -> Response {
+    record_approval(
+        operations,
+        headers,
+        id,
+        ApprovalStage::Launch,
+        approval.approve,
+    )
+    .await
+}
+
+async fn record_approval(
+    operations: Option<Arc<Operations>>,
+    headers: HeaderMap,
+    id: String,
+    stage: ApprovalStage,
+    confirmed: bool,
 ) -> Response {
     let Some(operations) = operations else {
         return forbidden();
@@ -258,8 +348,12 @@ async fn approve(
     let Some(operator) = authorized(&headers, &operations.config.approvers) else {
         return forbidden();
     };
-    if !approval.reopen_ingress {
-        return error(StatusCode::BAD_REQUEST, "Confirm reopening ingress");
+    if !confirmed {
+        let message = match stage {
+            ApprovalStage::Launch => "Confirm the recovery launch",
+            ApprovalStage::Ingress => "Confirm reopening ingress",
+        };
+        return error(StatusCode::BAD_REQUEST, message);
     }
     let operator = operator.to_owned();
     let result = tokio::task::spawn_blocking(move || {
@@ -267,7 +361,7 @@ async fn approve(
             .store
             .lock()
             .expect("recovery store lock")
-            .approve(&id, operator, &operations.config);
+            .approve(&id, operator, stage, &operations.config);
         operations.wake.notify_one();
         job
     })

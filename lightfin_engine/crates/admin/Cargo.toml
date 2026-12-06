@@ -9,8 +9,13 @@ description = "Lightfin operations dashboard and operator API"
 [dependencies]
 anyhow = { workspace = true }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.23.1"
+blake3 = { workspace = true }
 clap = { workspace = true }
+getrandom = "0.4.3"
 lightfin-protocol = { path = "../protocol" }
+ml-dsa = { version = "0.1.2", default-features = false }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "fallible_uint"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
