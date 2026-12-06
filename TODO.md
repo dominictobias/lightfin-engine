@@ -24,8 +24,6 @@ and monitor recovery jobs, and approve reopening ingress after a restore.
   specify how many approvals each action requires. Zero allows immediate
   execution. When approvals are required, distinct authorized operators other
   than the requester must approve the action before it can run.
-- **Add Playwright integration tests for the admin UI.** Cover operator
-  workflows such as market lifecycle changes and recovery jobs.
 
 ## Venue SDKs
 

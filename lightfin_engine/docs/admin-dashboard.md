@@ -14,12 +14,12 @@ highest observed term.
 
 ## Build and run
 
-From `lightfin_engine/`, build the UI with Node.js 24 and npm, then build the
+From `lightfin_engine/`, build the UI with Node.js 24 and Bun, then build the
 Rust binary.
 
 ```sh
-npm --prefix crates/admin/ui ci
-npm --prefix crates/admin/ui run build
+bun install --cwd crates/admin/ui --frozen-lockfile
+bun run --cwd crates/admin/ui build
 cargo build --locked --release -p lightfin-admin
 ```
 
@@ -49,6 +49,21 @@ directory. Status-only operation needs no command-plane gateway grant. Fetch the
 same status for a CLI with `curl -fsS http://127.0.0.1:8080/api/status`.
 WAL indexes, voter IDs, and Raft terms are decimal strings in the response
 to preserve their full `u64` range in browsers.
+
+## Run the browser tests
+
+From `lightfin_engine/crates/admin/ui`, install dependencies and Chromium,
+then run the Playwright suite.
+
+```sh
+bun install --frozen-lockfile
+bunx playwright install chromium
+bun run test:e2e
+```
+
+Playwright builds and serves the dashboard locally. The tests use simulated
+operator API responses for market commits, recovery jobs, and permissions,
+so they can run without a trading cluster or operations credentials.
 
 ## Feed the collector
 
