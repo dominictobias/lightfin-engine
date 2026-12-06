@@ -20,6 +20,13 @@ shows cluster, venue projection, and market catalog status from a shared
 collector cache. Authorized operators can manage market lifecycle, launch
 and monitor recovery jobs, and approve reopening ingress after a restore.
 
+- **Support configurable approvals for admin actions.** Let the admin server
+  specify how many approvals each action requires. Zero allows immediate
+  execution. When approvals are required, distinct authorized operators other
+  than the requester must approve the action before it can run.
+- **Add Playwright integration tests for the admin UI.** Cover operator
+  workflows such as market lifecycle changes and recovery jobs.
+
 ## Venue SDKs
 
 - **Defer additional venue SDKs until the venue-facing APIs stabilize.** Other
