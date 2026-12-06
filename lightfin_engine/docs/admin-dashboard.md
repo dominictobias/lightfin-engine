@@ -199,6 +199,107 @@ pending action against the committed history before provisioning a fresh
 stream. A pending action blocks later submissions until its outcome is
 known.
 
+## Run recovery jobs
+
+Place the operator API and recovery worker on operations infrastructure. The
+worker invokes the matching `lightfin-recovery` binary for committed WAL
+copy and replay. Build it with the same engine release as the retained
+archives.
+
+```sh
+cargo build --locked --release -p lightfin-server --bin lightfin-recovery
+```
+
+Provision a private, durable jobs directory outside the UI directory. Keep
+the archives, binaries, venue configs, and adapter executables under
+operations control. Use one admin instance per jobs directory. Add a
+top-level `recovery` property to `admin.json`.
+
+```json
+"recovery": {
+  "jobs_dir": "/var/lib/lightfin-admin/recovery",
+  "recovery_binary": "/opt/lightfin/bin/lightfin-recovery",
+  "operators": ["alice@example.com"],
+  "approvers": ["bob@example.com"],
+  "plans": {
+    "venue-a-orders": {
+      "venue_config": "/srv/lightfin-recovery/venue.toml",
+      "adapter": "/opt/lightfin/ops/venue-a-recovery",
+      "source": {"kind": "rebuild_projection"}
+    },
+    "cluster-restore": {
+      "venue_config": "/srv/lightfin-recovery/venue.toml",
+      "adapter": "/opt/lightfin/ops/isolated-cluster-recovery",
+      "source": {"kind": "restore_cluster", "archive": "/mnt/vault/backup-001"}
+    }
+  }
+}
+```
+
+Recovery requires the same loopback listener and authenticated proxy as market
+administration. The UI and CLI share the operator API. The `operators` list
+grants launch access and the `approvers` list grants ingress approval. Both
+roles can see job progress and the recorded requester and approver.
+
+### Connect recovery to the venue and cluster
+
+The adapter is a deployment-supplied executable. The worker calls it with
+two arguments, the operation and the absolute job workspace path. Each
+`work-<job-id>` directory contains the inputs, results and `job.log`. Return
+zero only once the operation's verification has completed.
+
+| Operation | Adapter contract |
+| --- | --- |
+| `capture` | For a projection plan without a configured `archive`, supply a stable, committed voter storage image in `capture/`. Use a suitable retained point when available and request a fresh snapshot only when required for this job. Follow the capture procedure in the [cluster recovery runbook](cluster-recovery.md#retain-a-recoverable-point). |
+| `rebuild-projection` | Rebuild the venue's projection from `seed/` and `actual.tsv`, which describe the same committed WAL point. Publish the rebuilt state with its record-complete cursor. Restore venue-owned balances and positions from venue records and reconcile them before resuming the venue consumer. Handle replay from the rebuilt cursor with the venue's normal reliable recovery path. |
+| `venue-report` | Write `expected.tsv` from the venue's independent records using the same format and WAL point as `actual.tsv`. |
+| `start-isolated` | Fence the old voters and venue ingress. Seed fresh voters from `seed/` on a separate Raft network with fresh feed epochs. Verify a healthy quorum, a committed term barrier beyond the archive's index, and the restored voters' open orders and gateway sequences. Keep venue ingress and live feed consumers disconnected. |
+| `reopen-ingress` | After the operator has approved, verify the exact isolated cluster, fencing, and reconciliation of gateway sequencers, projection cursors, and any commands committed beyond the archive point. Reopen ingress and resume consumers only after those checks. Follow the [restore and reconcile procedure](cluster-recovery.md#restore-and-reconcile). |
+
+Use an immutable archive path for each configured recovery point. Projection
+plans may specify an `archive` to use it directly. Cluster restore plans
+require an off-cluster archive. Keep each plan, its executable, and the
+associated inputs fixed while a job is active.
+
+The worker compares independent and restored WAL points, open orders, and
+gateway watermarks. A mismatch stops the job before isolated startup. A
+matching comparison and verified isolated startup move the job to
+`awaiting_approval`. The two TSV files remain available for investigating
+differences. Run adapters under the operations service so its process
+manager can stop their subprocesses during shutdown.
+
+Job records persist across dashboard restarts. A queued job can run on
+restart. An interrupted preparation job requires inspection of its
+workspace before submitting a new job. A job interrupted while reopening
+ingress is marked `ingress_uncertain` and blocks further jobs for that plan.
+Verify the state of ingress on the operations infrastructure before
+resolving the cutover.
+
+### Use the CLI
+
+Use your deployment's normal proxy authentication for the following
+requests. Reuse the same idempotency key when retrying a launch for the same
+plan as the same operator.
+
+```sh
+curl --fail-with-body https://ops.example.com/api/recovery
+
+curl --fail-with-body https://ops.example.com/api/recovery/jobs \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: recovery-842' \
+  --data '{"plan":"cluster-restore"}'
+
+curl --fail-with-body https://ops.example.com/api/recovery/jobs/recovery-842
+
+curl --fail-with-body https://ops.example.com/api/recovery/jobs/recovery-842/approve \
+  -H 'Content-Type: application/json' \
+  --data '{"reopen_ingress":true}'
+```
+
+The launch and approval endpoints return HTTP 202 after saving the decision.
+Poll the job until it reaches the required phase. `/api/recovery` includes
+all active jobs and the 20 most recent finished jobs. Fetch older jobs by ID.
+
 ## Measure collection overhead
 
 Compare collection off and on in otherwise identical runs. Keep forwarding

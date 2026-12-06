@@ -1,0 +1,198 @@
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, ensure};
+use tokio::process::Command;
+
+use super::store::{Job, Phase, StoredJob};
+use super::{Operations, Source, reconcile};
+
+impl Operations {
+    pub(crate) async fn run(self: Arc<Self>) {
+        loop {
+            let next = self.store.lock().expect("recovery store lock").next();
+            let Some(record) = next else {
+                self.wake.notified().await;
+                continue;
+            };
+            let id = &record.job.id;
+            let work = self.config.jobs_dir.join(format!("work-{id}"));
+            let result = if !record.matches_config(&self.config) {
+                self.update(id, Phase::Failed, |job| {
+                    job.problem = Some("The recovery plan changed after submission.".into());
+                })
+            } else if record.job.phase == Phase::Approved {
+                self.reopen(&record, &work).await
+            } else {
+                self.prepare(&record, &work).await
+            };
+            if let Err(error) = result {
+                eprintln!("recovery job {id} failed: {error:#}");
+                let mut store = self.store.lock().expect("recovery store lock");
+                if let Ok(current) = store.get(id) {
+                    let (phase, message) = if current.phase == Phase::ReopeningIngress {
+                        (
+                            Phase::IngressUncertain,
+                            "Ingress reopening did not complete. Verify the ingress state.",
+                        )
+                    } else {
+                        (Phase::Failed, "Recovery step failed. Check the job log.")
+                    };
+                    let _ = store.update(id, phase, |job| job.problem = Some(message.into()));
+                }
+            }
+        }
+    }
+
+    async fn prepare(&self, record: &StoredJob, work: &Path) -> Result<()> {
+        let id = &record.job.id;
+        let retained = record.plan.source.archive();
+        let starting_phase = if retained.is_none() {
+            Phase::Capturing
+        } else {
+            Phase::Replaying
+        };
+        self.update(id, starting_phase, |_| {})?;
+        tokio::fs::create_dir(work)
+            .await
+            .context("creating recovery workspace")?;
+
+        let capture = work.join("capture");
+        let source = if let Some(archive) = retained {
+            archive
+        } else {
+            adapter(record, "capture", work).await?;
+            self.update(id, Phase::Replaying, |_| {})?;
+            &capture
+        };
+        let seed = work.join("seed");
+        let actual = work.join("actual.tsv");
+        command(
+            &self.config.recovery_binary,
+            [
+                "copy".as_ref(),
+                "--source".as_ref(),
+                source.as_os_str(),
+                "--output".as_ref(),
+                seed.as_os_str(),
+            ],
+            work,
+            None,
+        )
+        .await?;
+        command(
+            &self.config.recovery_binary,
+            [
+                "report".as_ref(),
+                "--source".as_ref(),
+                seed.as_os_str(),
+                "--config".as_ref(),
+                record.plan.venue_config.as_os_str(),
+            ],
+            work,
+            Some(&actual),
+        )
+        .await?;
+        let sequence = reconcile::read_sequence(&actual)?;
+
+        match record.plan.source {
+            Source::RebuildProjection { .. } => {
+                self.update(id, Phase::RebuildingProjection, |job| {
+                    job.wal_sequence = Some(sequence)
+                })?;
+                adapter(record, "rebuild-projection", work).await?;
+                self.update(id, Phase::Complete, |_| {})
+            }
+            Source::RestoreCluster { .. } => {
+                self.update(id, Phase::Reconciling, |job| {
+                    job.wal_sequence = Some(sequence)
+                })?;
+                adapter(record, "venue-report", work).await?;
+                let expected = work.join("expected.tsv");
+                let reconciliation =
+                    tokio::task::spawn_blocking(move || reconcile::compare(&expected, &actual))
+                        .await??;
+                let matches = reconciliation.matches();
+                let phase = if matches {
+                    Phase::StartingIsolated
+                } else {
+                    Phase::Mismatch
+                };
+                self.update(id, phase, |job| job.reconciliation = Some(reconciliation))?;
+                if !matches {
+                    return Ok(());
+                }
+                adapter(record, "start-isolated", work).await?;
+                self.update(id, Phase::AwaitingApproval, |_| {})
+            }
+        }
+    }
+
+    async fn reopen(&self, record: &StoredJob, work: &Path) -> Result<()> {
+        let id = &record.job.id;
+        ensure!(record.job.approved.is_some(), "ingress approval is missing");
+        ensure!(
+            record
+                .job
+                .reconciliation
+                .as_ref()
+                .is_some_and(reconcile::Reconciliation::matches),
+            "matching reconciliation is required before reopening ingress"
+        );
+        self.update(id, Phase::ReopeningIngress, |_| {})?;
+        adapter(record, "reopen-ingress", work).await?;
+        self.update(id, Phase::Complete, |_| {})
+    }
+
+    fn update(&self, id: &str, phase: Phase, update: impl FnOnce(&mut Job)) -> Result<()> {
+        self.store
+            .lock()
+            .expect("recovery store lock")
+            .update(id, phase, update)
+            .map_err(|_| anyhow::anyhow!("could not persist recovery job phase {phase:?}"))
+    }
+}
+
+async fn adapter(record: &StoredJob, operation: &str, work: &Path) -> Result<()> {
+    command(
+        &record.plan.adapter,
+        [operation.as_ref(), work.as_os_str()],
+        work,
+        None,
+    )
+    .await
+}
+
+async fn command(
+    executable: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    work: &Path,
+    report: Option<&Path>,
+) -> Result<()> {
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(work.join("job.log"))?;
+    let stdout = if let Some(report) = report {
+        File::create_new(report)?
+    } else {
+        log.try_clone()?
+    };
+    let mut child = Command::new(executable);
+    child
+        .args(args)
+        .current_dir(work)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(log)
+        .kill_on_drop(true);
+    let status = child
+        .status()
+        .await
+        .with_context(|| format!("running {child:?}"))?;
+    ensure!(status.success(), "{child:?} exited with {status}");
+    Ok(())
+}

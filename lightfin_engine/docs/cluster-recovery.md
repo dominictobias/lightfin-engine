@@ -5,6 +5,10 @@ a fresh directory. It preserves entry indexes and terms and seeds the copy
 with the archived commit index and a cleared vote. Use the matching engine
 build and venue and market configuration when recovering an archive.
 
+Operators can also launch a configured recovery job through the dashboard
+or its API and review the reconciliation before approving ingress. See the
+[operator recovery controls](admin-dashboard.md#run-recovery-jobs).
+
 ## Retain a recoverable point
 
 On operations infrastructure, build the offline tool from `lightfin_engine/`.

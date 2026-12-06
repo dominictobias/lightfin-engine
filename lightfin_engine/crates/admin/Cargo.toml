@@ -13,8 +13,6 @@ clap = { workspace = true }
 lightfin-protocol = { path = "../protocol" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["fs", "net", "signal"] }
-tower-http = { version = "0.7.1", features = ["fs"] }
-
-[dev-dependencies]
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["fs", "net", "process", "signal"] }
+tower-http = { version = "0.7.1", features = ["fs"] }

@@ -1,4 +1,6 @@
 mod markets;
+mod operator;
+mod recovery;
 mod sources;
 
 use std::collections::HashSet;
@@ -22,7 +24,7 @@ use tower_http::services::ServeDir;
 use sources::{Checkpoint, ProjectionReport, VoterReading};
 
 #[derive(Parser)]
-#[command(about = "Serve Lightfin cluster status and market administration")]
+#[command(about = "Serve Lightfin cluster status and operator controls")]
 struct Args {
     #[arg(long)]
     config: PathBuf,
@@ -41,6 +43,7 @@ struct Config {
     #[serde(default)]
     projections: Vec<Projection>,
     market_administration: Option<markets::Config>,
+    recovery: Option<recovery::Config>,
 }
 
 #[derive(Deserialize)]
@@ -192,6 +195,20 @@ async fn main() -> Result<()> {
     let worker = operations
         .clone()
         .map(|operations| tokio::spawn(operations.run()));
+    let recovery = config
+        .recovery
+        .take()
+        .map(|config| {
+            ensure!(
+                args.bind.ip().is_loopback(),
+                "recovery requires a loopback bind behind a trusted proxy"
+            );
+            recovery::Operations::open(config, &args.ui_dir)
+        })
+        .transpose()?;
+    let recovery_worker = recovery
+        .clone()
+        .map(|operations| tokio::spawn(operations.run()));
     let app = Router::new()
         .route("/api/status", get(status))
         .with_state(cache.clone())
@@ -200,6 +217,7 @@ async fn main() -> Result<()> {
             operations,
             catalog_configured,
         ))
+        .merge(recovery::routes(recovery))
         .fallback_service(ServeDir::new(args.ui_dir));
     let interval = Duration::from_secs(args.poll_seconds);
     let collector = tokio::spawn(collect(config, cache, interval));
@@ -213,6 +231,10 @@ async fn main() -> Result<()> {
     collector.abort();
     if let Some(worker) = worker {
         worker.abort();
+    }
+    if let Some(worker) = recovery_worker {
+        worker.abort();
+        let _ = worker.await;
     }
     result.context("serving dashboard")
 }

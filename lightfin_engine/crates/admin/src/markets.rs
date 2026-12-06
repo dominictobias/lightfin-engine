@@ -15,6 +15,7 @@ use lightfin_protocol as wire;
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 
+use crate::operator::{authorized, error, request_key, valid_identity};
 use crate::{Cache, Counter, Voter, unix_ms};
 use audit::{Audit, Receipt, Submission};
 
@@ -172,10 +173,7 @@ impl Operations {
         );
         ensure!(
             !config.operators.is_empty()
-                && config.operators.iter().all(|name| !name.trim().is_empty()
-                    && name.trim() == name
-                    && name.len() <= 256
-                    && name.bytes().all(|byte| (b' '..=b'~').contains(&byte))),
+                && config.operators.iter().all(|name| valid_identity(name)),
             "configure at least one valid operator identity"
         );
         let audit = Audit::open(&config.audit_file, config.gateway_id)
@@ -189,9 +187,7 @@ impl Operations {
     }
 
     fn operator<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
-        let mut identities = headers.get_all("x-lightfin-operator").iter();
-        let identity = identities.next()?.to_str().ok()?;
-        (identities.next().is_none() && self.operators.contains(identity)).then_some(identity)
+        authorized(headers, &self.operators)
     }
 
     pub(super) async fn run(self: Arc<Self>) {
@@ -415,18 +411,7 @@ async fn submit(
             "Market administration permission required",
         );
     };
-    let Some(request_id) = headers
-        .get("idempotency-key")
-        .and_then(|key| key.to_str().ok())
-        .filter(|key| {
-            !key.is_empty()
-                && key.len() <= 64
-                && key
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        })
-        .map(str::to_owned)
-    else {
+    let Some(request_id) = request_key(&headers).map(str::to_owned) else {
         return error(StatusCode::BAD_REQUEST, "Provide a valid Idempotency-Key");
     };
     if let Err(reason) = action.request() {
@@ -459,8 +444,4 @@ async fn submit(
             )
         }
     }
-}
-
-fn error(status: StatusCode, message: &str) -> Response {
-    (status, Json(serde_json::json!({ "error": message }))).into_response()
 }

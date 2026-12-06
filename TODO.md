@@ -17,17 +17,8 @@ Learner rejoin remains unsupported. See [replication.md](lightfin_engine/docs/re
 Run the UI, operator API, and recovery workers on separate operations
 infrastructure. The [admin dashboard](lightfin_engine/docs/admin-dashboard.md)
 shows cluster, venue projection, and market catalog status from a shared
-collector cache. Authorized operators can manage market lifecycle.
-
-- **Add recovery controls.** Use the same operator API for the UI and CLI
-  to launch recovery jobs, show progress, and audit who requested and
-  approved each action. Support rebuilding a
-  venue projection from a committed snapshot and restoring a cluster from
-  an off-cluster checkpoint and WAL suffix. Run replay and reconciliation
-  in the recovery workers. Request a fresh engine snapshot only when a
-  recovery job needs one. Restore into an isolated cluster, show
-  reconciliation results for open orders and gateway sequence
-  watermarks, and require explicit operator approval before reopening ingress.
+collector cache. Authorized operators can manage market lifecycle, launch
+and monitor recovery jobs, and approve reopening ingress after a restore.
 
 ## Venue SDKs
 
