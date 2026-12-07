@@ -290,10 +290,7 @@ async fn shared_database_backup_restores_accounts_and_recovery_jobs() -> Result<
     fs::create_dir(&other.jobs_dir)?;
     assert!(Operations::open(other, ui.path(), &database).is_err());
 
-    let snapshot = backup.path().join("admin.sqlite");
-    database
-        .connection()?
-        .execute("VACUUM INTO ?1", [snapshot.to_str().unwrap()])?;
+    Database::backup(temp.path(), backup.path())?;
     let restored = Database::open(backup.path(), Some(ui.path()))?;
     assert!(Operations::open(cfg.clone(), ui.path(), &restored).is_err());
     drop(ops);

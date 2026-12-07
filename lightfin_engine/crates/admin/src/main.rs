@@ -1,4 +1,5 @@
 mod auth;
+mod backup;
 mod database;
 mod markets;
 mod operator;
@@ -49,6 +50,12 @@ enum Command {
     Revoke { account: String },
     /// Create an audit database for an unused market administration gateway.
     InitMarketAudit,
+    /// Back up the configured admin databases while the service is running.
+    Backup {
+        /// Existing directory in which to publish a new backup.
+        #[arg(long)]
+        output_dir: PathBuf,
+    },
 }
 
 #[derive(Deserialize)]
@@ -80,12 +87,14 @@ struct Projection {
 }
 
 impl Config {
-    fn open_database(&self, ui_dir: Option<&Path>) -> Result<Database> {
-        let dir = self
-            .state_dir
+    fn state_directory(&self) -> Result<&Path> {
+        self.state_dir
             .as_deref()
-            .context("configure state_dir to use local accounts or recovery")?;
-        Database::open(dir, ui_dir)
+            .context("configure state_dir to use local accounts or recovery")
+    }
+
+    fn open_database(&self, ui_dir: Option<&Path>) -> Result<Database> {
+        Database::open(self.state_directory()?, ui_dir)
     }
 
     fn open_account_database(&self) -> Result<Database> {
@@ -94,6 +103,10 @@ impl Config {
             "configure local_accounts before provisioning users"
         );
         self.open_database(None)
+    }
+
+    fn needs_database(&self) -> bool {
+        self.local_accounts.is_some() || self.recovery.is_some()
     }
 
     fn validate(&self) -> Result<()> {
@@ -211,6 +224,9 @@ async fn main() -> Result<()> {
                 .market_administration
                 .context("configure market_administration before provisioning its audit")?
                 .provision_audit()?,
+            Command::Backup { output_dir } => {
+                println!("{}", backup::save(&config, &output_dir)?.display());
+            }
         }
         return Ok(());
     }
@@ -221,7 +237,7 @@ async fn main() -> Result<()> {
         ui_dir.join("index.html").is_file(),
         "build the UI and pass its dist directory as --ui-dir"
     );
-    let needs_database = config.local_accounts.is_some() || config.recovery.is_some();
+    let needs_database = config.needs_database();
     ensure!(
         !needs_database || args.bind.ip().is_loopback(),
         "local accounts and recovery require a loopback bind behind a trusted proxy"

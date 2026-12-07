@@ -5,6 +5,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
+use crate::backup;
+
 const DATABASE_FILE: &str = "admin.sqlite";
 const APPLICATION_ID: i32 = 0x4c46_4144; // LFAD
 const SCHEMA_VERSION: i32 = 2;
@@ -48,10 +50,7 @@ impl Database {
         }
         let mut connection = database.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let application: i32 =
-            transaction.pragma_query_value(None, "application_id", |row| row.get(0))?;
-        let version: i32 =
-            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let (application, version) = schema_identity(&transaction)?;
         if (application, version) != (APPLICATION_ID, SCHEMA_VERSION) {
             let objects: usize =
                 transaction
@@ -68,6 +67,20 @@ impl Database {
         Ok(database)
     }
 
+    pub(super) fn backup(dir: &Path, output_dir: &Path) -> Result<()> {
+        backup::copy_database(
+            &dir.join(DATABASE_FILE),
+            &output_dir.join(DATABASE_FILE),
+            |snapshot| {
+                ensure!(
+                    schema_identity(snapshot)? == (APPLICATION_ID, SCHEMA_VERSION),
+                    "unrecognized admin database application or schema version"
+                );
+                Ok(())
+            },
+        )
+    }
+
     pub(super) fn directory(&self) -> &Path {
         &self.0
     }
@@ -82,4 +95,11 @@ impl Database {
         connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = EXTRA;")?;
         Ok(connection)
     }
+}
+
+fn schema_identity(connection: &Connection) -> rusqlite::Result<(i32, i32)> {
+    Ok((
+        connection.pragma_query_value(None, "application_id", |row| row.get(0))?,
+        connection.pragma_query_value(None, "user_version", |row| row.get(0))?,
+    ))
 }

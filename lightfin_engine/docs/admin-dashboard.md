@@ -138,21 +138,27 @@ outside the static UI directory. Add `state_dir` as a top-level property in
 ```
 
 Lightfin stores accounts, invitations, and recovery job records and approvals
-together in `admin.sqlite`. Use SQLite's online backup command to back them
-up together. Choose a new destination for each backup and retain copies off
-the admin host alongside the associated recovery workspaces and archives.
-[SQLite backup documentation](https://sqlite.org/backup.html)
+together in `admin.sqlite`. Run the backup command as the admin service user.
+Use an existing writable backup directory outside the static UI directory.
+The service can stay running.
 
 ```sh
-(umask 077; sqlite3 /var/lib/lightfin-admin/state/admin.sqlite \
-  ".backup '/srv/lightfin-backups/admin.sqlite'")
+sudo -u lightfin-admin lightfin-admin --config /etc/lightfin/admin.json \
+  backup --output-dir /srv/lightfin-backups
 ```
+
+The command prints the path to a new private `admin-backup-*` directory.
+It contains `admin.sqlite` when local accounts or recovery are enabled
+and `market-audit.sqlite` when market administration is enabled.
+Each database is a consistent SQLite snapshot taken at its own point in time.
+Retain the database copies off the admin host alongside the associated
+recovery workspaces and archives, which are backed up separately.
 
 Stop the service before restoring the database into a clean state directory.
 Point `state_dir` to the restored directory and restore recovery workspaces to
 their original `jobs_dir` path. Review account revocations, key changes,
 invitation decisions, and recovery work that followed the backup before
-restarting. Queued or approved recovery jobs can run at startup. Back up the
+restarting. Queued or approved recovery jobs can run at startup. Restore the
 [market audit](#back-up-and-restore-the-market-audit) separately.
 
 ## Run the browser tests
@@ -337,14 +343,9 @@ ID across restarts.
 
 ### Back up and restore the market audit
 
-Use SQLite's online backup command to capture the gateway ID, submissions,
-approvals, and receipts together. Use a new destination for each backup and
-retain copies off the admin host.
-
-```sh
-(umask 077; sqlite3 /var/lib/lightfin-admin/market-audit.sqlite \
-  ".backup '/srv/lightfin-backups/market-audit.sqlite'")
-```
+The [admin backup command](#store-and-back-up-admin-state) captures the
+gateway ID, submissions, approvals, and receipts together in
+`market-audit.sqlite`. Retain copies off the admin host.
 
 Stop the dashboard and fence the market administration gateway before a
 restore. Restore the backup in a clean directory owned by the dashboard

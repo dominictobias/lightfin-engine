@@ -15,7 +15,7 @@ clap = { workspace = true }
 getrandom = "0.4.3"
 lightfin-protocol = { path = "../protocol" }
 ml-dsa = { version = "0.1.2", default-features = false }
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["backup", "bundled", "fallible_uint"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

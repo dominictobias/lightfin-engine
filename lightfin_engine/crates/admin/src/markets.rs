@@ -2,7 +2,7 @@ mod audit;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +40,14 @@ impl Config {
                 self.audit_database.display()
             )
         })
+    }
+
+    pub(super) fn backup_audit(&self, output_dir: &FsPath) -> Result<()> {
+        Audit::backup(
+            &self.audit_database,
+            self.gateway_id,
+            &output_dir.join("market-audit.sqlite"),
+        )
     }
 }
 

@@ -8,6 +8,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::Serialize;
 
 use super::{Action, Committed};
+use crate::backup;
 use crate::operator::{Approvals, Decision};
 use crate::{Counter, unix_ms};
 
@@ -85,21 +86,7 @@ impl Audit {
             .open(lock_path)?;
         lock.try_lock().context("locking market audit writer")?;
         let database = connect(&path)?;
-        let application: i32 =
-            database.pragma_query_value(None, "application_id", |row| row.get(0))?;
-        let version: i32 = database.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(
-            (application, version) == (APPLICATION_ID, SCHEMA_VERSION),
-            "unrecognized market audit database application or schema version"
-        );
-        let stored_gateway =
-            database.query_row("SELECT id FROM gateway WHERE singleton = 1", [], |row| {
-                row.get::<_, u32>(0)
-            })?;
-        ensure!(
-            stored_gateway == gateway,
-            "audit belongs to another gateway"
-        );
+        validate_identity(&database, gateway)?;
         let (receipts, last_commit) = load_receipts(&database)?;
         Ok(Self {
             database,
@@ -108,6 +95,12 @@ impl Audit {
             problem: None,
             writable: true,
             _lock: lock,
+        })
+    }
+
+    pub(super) fn backup(path: &Path, gateway: u32, destination: &Path) -> Result<()> {
+        backup::copy_database(path, destination, |snapshot| {
+            validate_identity(snapshot, gateway)
         })
     }
 
@@ -299,6 +292,24 @@ fn connect(path: &Path) -> Result<Connection> {
     Ok(database)
 }
 
+fn validate_identity(database: &Connection, gateway: u32) -> Result<()> {
+    let application: i32 = database.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: i32 = database.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(
+        (application, version) == (APPLICATION_ID, SCHEMA_VERSION),
+        "unrecognized market audit database application or schema version"
+    );
+    let stored_gateway =
+        database.query_row("SELECT id FROM gateway WHERE singleton = 1", [], |row| {
+            row.get::<_, u32>(0)
+        })?;
+    ensure!(
+        stored_gateway == gateway,
+        "audit belongs to another gateway"
+    );
+    Ok(())
+}
+
 fn check_commit(
     submission: Option<&Submission>,
     committed: &Committed,
@@ -452,8 +463,7 @@ mod tests {
         audit.approve("resume", "bob".into()).unwrap();
 
         // Take a consistent SQLite snapshot with the dashboard's writer open.
-        let reader = Connection::open_with_flags(&live, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        reader.execute("VACUUM INTO ?1", [backup.to_str().unwrap()])?;
+        Audit::backup(&live, 9, &backup)?;
         drop(audit);
 
         let mut restored = Audit::open(&backup, 9)?;
