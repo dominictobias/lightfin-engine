@@ -190,6 +190,16 @@ pub fn encode(record: &Record) -> Result<Vec<u8>, EngineError> {
     postcard::to_extend(record, bytes).map_err(EngineError::Encode)
 }
 
+/// Encodes into the engine's scratch buffer and returns the number of bytes written.
+pub(crate) fn encode_into(record: &Record, buffer: &mut [u8]) -> Result<usize, postcard::Error> {
+    let version = RECORD_VERSION.to_le_bytes();
+    let (header, payload) = buffer
+        .split_at_mut_checked(version.len())
+        .ok_or(postcard::Error::SerializeBufferFull)?;
+    header.copy_from_slice(&version);
+    Ok(version.len() + postcard::to_slice(record, payload)?.len())
+}
+
 pub fn decode(sequence: u64, bytes: &[u8]) -> Result<Record, EngineError> {
     if bytes.len() < 2 {
         return Err(EngineError::EmptyRecord { sequence });
@@ -205,8 +215,8 @@ pub fn decode(sequence: u64, bytes: &[u8]) -> Result<Record, EngineError> {
 mod tests {
     use super::*;
 
-    fn placed() -> Record {
-        Record::Placed(PlacedRecord {
+    fn placed() -> PlacedRecord {
+        PlacedRecord {
             cmd_id: CommandId::from_u64(1),
             order_id: OrderId::from_u64(2),
             account: AccountId(3),
@@ -228,12 +238,12 @@ mod tests {
             resting_quantity: 3,
             disposition: Disposition::PartiallyFilledResting,
             executed_at_millis: 1_700_000_000_000,
-        })
+        }
     }
 
     #[test]
     fn a_record_round_trips_through_its_encoding() {
-        let record = placed();
+        let record = Record::Placed(placed());
         let bytes = encode(&record).unwrap();
         assert_eq!(decode(1, &bytes).unwrap(), record);
     }
@@ -244,7 +254,7 @@ mod tests {
             Record::Binding {
                 fingerprint: [7; 32],
             },
-            placed(),
+            Record::Placed(placed()),
             Record::Cancelled(CancelledRecord {
                 cmd_id: CommandId::from_u64(9),
                 order_id: OrderId::from_u64(2),
@@ -256,16 +266,35 @@ mod tests {
                 cmd_id: CommandId::from_u64(11),
                 rejection: Rejection::InvalidQuantity,
             },
+            Record::MarketChanged {
+                cmd_id: CommandId::from_u64(12),
+                change: MarketChange::SetStatus {
+                    market_id: MarketId(4),
+                    status: MarketStatus::Paused,
+                },
+            },
+            Record::Amended(AmendedRecord {
+                replacement: placed(),
+                previous_quantity: 2,
+                priority_retained: false,
+            }),
         ];
+        let mut buffer = [0; crate::MAX_PLACED_RECORD_BYTES];
         for record in records {
             let bytes = encode(&record).unwrap();
-            assert_eq!(decode(1, &bytes).unwrap(), record);
+            let len = encode_into(&record, &mut buffer[..bytes.len()]).unwrap();
+            assert_eq!(&buffer[..len], bytes);
+            assert_eq!(decode(1, &buffer[..len]).unwrap(), record);
+            assert_eq!(
+                encode_into(&record, &mut buffer[..len - 1]),
+                Err(postcard::Error::SerializeBufferFull)
+            );
         }
     }
 
     #[test]
     fn a_foreign_version_is_rejected_rather_than_reinterpreted() {
-        let mut bytes = encode(&placed()).unwrap();
+        let mut bytes = encode(&Record::Placed(placed())).unwrap();
         bytes[0] = 0xFE;
         bytes[1] = 0xFF;
         assert!(matches!(
@@ -283,7 +312,7 @@ mod tests {
             decode(4, &[]),
             Err(EngineError::EmptyRecord { sequence: 4 })
         ));
-        let bytes = encode(&placed()).unwrap();
+        let bytes = encode(&Record::Placed(placed())).unwrap();
         assert!(matches!(
             decode(5, &bytes[..bytes.len() - 3]),
             Err(EngineError::Decode { sequence: 5, .. })

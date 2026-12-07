@@ -30,8 +30,8 @@ the admin instance.
 
 ## Performance / throughput
 
-The engine is a **single writer** by design: one thread owns every book and the
-ledger so the WAL is a single deterministic sequence. Matching for a market
+The engine is a **single writer** by design: one thread owns every book so the
+WAL is a single deterministic sequence. Matching for a market
 cannot be parallelized without giving that up, so "more throughput" means making
 the one hot thread do more per second and keeping everything else off its path —
 not adding a different concurrency model.
@@ -41,9 +41,10 @@ checkpoints every 2 s): ~780K committed commands/s at 1024–4096 in flight,
 p99.9 5.7 ms at 1024; 164 µs p50 at in-flight 1. Already done: `recvmmsg` /
 `sendmmsg` batching, packed command, acknowledgement, and feed datagrams,
 32 MiB socket buffers, spin-then-sleep idling (`--spin-micros`; a large
-value busy-polls), batched raft proposals, background WAL writeback, and a
-block-structured in-memory raft log. Measure before picking the next item; the
-transport and consensus threads log `max_pass_micros` every 5 s.
+value busy-polls), batched raft proposals, background WAL writeback, a
+block-structured in-memory raft log, and a reusable WAL record encoding
+buffer. Measure before picking the next item. The transport and consensus
+threads log `max_pass_micros` every 5 s.
 
 See [performance experiments](lightfin_engine/docs/performance-experiments.md)
 for deep-book results, feed packing, the CPU isolation profile, and rejected

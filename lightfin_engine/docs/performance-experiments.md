@@ -267,3 +267,23 @@ public events and 25,165,824 private events. The public receiver saw every
 event. In trials 3 and 7, the reported cursor stopped at the first
 private-feed gap. All eight trials had zero retransmitted command prefixes,
 leader redirects, and skipped leader checkpoints during measured load.
+
+## WAL record encoding buffer
+
+The engine uses a reusable 8 KiB buffer to encode each sequenced command.
+This eliminates the temporary vector allocation before copying the written
+bytes into the journal's owned payload. Postcard stops encoding when the
+buffer fills, and an oversized placement or amendment is journaled as an
+`OrderWorkLimit` rejection.
+
+The `order_hot_path` release benchmark compared `ad719c2` with the reusable
+buffer on macOS arm64, using local WAL storage with `data` sync. Criterion
+used a one-second warmup, a two-second measurement window and 12 samples per
+case. It detected no timing change in any case (all p-values ≥ 0.54). The
+rest-and-fill pair measured 1.59 µs before and 1.54 µs after. The 256-maker
+sweep followed by an IOC probe measured 14.33 µs before and 14.59 µs after.
+
+```sh
+cargo bench -p lightfin-engine --bench order_hot_path -- \
+  --warm-up-time 1 --measurement-time 2 --sample-size 12
+```

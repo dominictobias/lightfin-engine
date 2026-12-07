@@ -427,6 +427,7 @@ pub struct Engine {
     dir: PathBuf,
     /// Reusable fill-planning scratch space sized to the maker visit limit.
     fills: Box<[Fill]>,
+    record_buffer: Box<[u8; MAX_PLACED_RECORD_BYTES]>,
     /// Set when a durable append failed after in-memory state advanced. The
     /// engine refuses further work rather than serving state the log does not
     /// back.
@@ -642,6 +643,7 @@ impl Engine {
                 MAX_MAKER_VISITS_PER_ORDER
             ]
             .into_boxed_slice(),
+            record_buffer: Box::new([0; MAX_PLACED_RECORD_BYTES]),
             poisoned: None,
         };
 
@@ -952,24 +954,25 @@ impl Engine {
     /// Journals a record, then applies it through the shared apply path.
     fn append_and_apply(
         &mut self,
-        record: Record,
+        mut record: Record,
     ) -> Result<(u64, CommitProgress, Record), EngineError> {
-        let bytes = record::encode(&record)?;
         // Postcard uses variable-width fields, so a plan within the maker
-        // limit can still exceed the payload budget.
-        let (record, bytes) = if bytes.len() > MAX_PLACED_RECORD_BYTES
-            && matches!(record, Record::Placed(_) | Record::Amended(_))
-        {
-            let rejected = Record::Rejected {
-                cmd_id: record.cmd_id().expect("orders have command IDs"),
-                rejection: Rejection::OrderWorkLimit,
-            };
-            let bytes = record::encode(&rejected)?;
-            (rejected, bytes)
-        } else {
-            (record, bytes)
-        };
-        let bytes: Arc<[u8]> = bytes.into();
+        // limit can still exceed the payload budget. The other record kinds
+        // fit in the buffer, including listings with a validated symbol.
+        let len = match record::encode_into(&record, self.record_buffer.as_mut_slice()) {
+            Err(postcard::Error::SerializeBufferFull)
+                if matches!(record, Record::Placed(_) | Record::Amended(_)) =>
+            {
+                record = Record::Rejected {
+                    cmd_id: record.cmd_id().expect("orders have command IDs"),
+                    rejection: Rejection::OrderWorkLimit,
+                };
+                record::encode_into(&record, self.record_buffer.as_mut_slice())
+            }
+            encoded => encoded,
+        }
+        .map_err(EngineError::Encode)?;
+        let bytes: Arc<[u8]> = Arc::from(&self.record_buffer[..len]);
         let (sequence, progress) = match &mut self.journal {
             Journal::Local(wal) => {
                 let (sequence, durable) = wal.append(bytes)?;
