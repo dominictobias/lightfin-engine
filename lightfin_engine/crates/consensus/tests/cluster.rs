@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
-use consensus::{DriverConfig, Peer, ReplicaDriver, WalStorage};
+use consensus::{DriverConfig, Peer, ReplicaDriver, VoterReplacement, WalStorage};
 use engine::{
     AccountId, Command, CommandId, Commit, Engine, EngineConfig, MarketChange, MarketId,
     MarketStatus, OrderId, OrderType, Outcome, PlaceOrder, Proposal, Rejection, ReplicatedLog,
@@ -27,6 +27,7 @@ use engine::{
 };
 use lightfin_protocol::{AccountEvent, MarketEvent};
 use lightfin_transport::{RecoveryCursor, replay_private_events, replay_public_events};
+use raft::Storage;
 
 const MARKET: MarketId = MarketId(1);
 const SELLER: AccountId = AccountId(10);
@@ -156,11 +157,25 @@ impl Node {
         addresses: &[(u64, SocketAddr)],
         bootstrap_campaign: bool,
     ) -> Self {
-        let voters: Vec<u64> = {
-            let mut ids: Vec<u64> = addresses.iter().map(|(peer_id, _)| *peer_id).collect();
-            ids.sort_unstable();
-            ids
-        };
+        Self::start_with_replacement(id, dir, addresses, bootstrap_campaign, None).await
+    }
+
+    async fn start_with_replacement(
+        id: u64,
+        dir: PathBuf,
+        addresses: &[(u64, SocketAddr)],
+        bootstrap_campaign: bool,
+        replacement: Option<VoterReplacement>,
+    ) -> Self {
+        let mut voters: Vec<u64> = addresses.iter().map(|(id, _)| *id).collect();
+        if let Some(plan) = replacement {
+            if id == plan.joining {
+                voters.clear();
+            } else {
+                voters.retain(|id| *id != plan.joining);
+            }
+        }
+        voters.sort_unstable();
         let storage = WalStorage::open(wal_config(&dir), voters).unwrap();
         let replay_through = storage
             .recovered_hard_state()
@@ -185,6 +200,7 @@ impl Node {
             .collect();
         let mut config = DriverConfig::new(id, listen, peers);
         config.bootstrap_campaign = bootstrap_campaign;
+        config.replacement = replacement;
         // These tests pin a fixed leader and drive the cluster in bursts;
         // check_quorum plus fast bursty ticks would depose a healthy leader.
         // The deposed-live-leader path is exercised by the server-level loop.
@@ -788,6 +804,164 @@ async fn a_lagging_replica_is_caught_up_by_a_snapshot() {
         Some((price(1), u128::from(price(15_010)))),
         "snapshotted and streamed orders are reflected",
     );
+}
+
+#[tokio::test]
+async fn fresh_learner_catches_up_and_replaces_an_offline_voter() {
+    let root = tempfile::tempdir().unwrap();
+    let addresses: Vec<_> = [1u64, 2, 3, 4].into_iter().zip(free_addresses(4)).collect();
+    let mut cluster = boot_cluster(root.path(), &addresses[..3]).await;
+    cluster.remove(3).await;
+    let first_command = resting_bid(cmd(1, 1), BUYER, 5000);
+    let first = cluster.commit_on_leader(1, first_command.clone()).await;
+    {
+        let leader = cluster.node_mut(1);
+        let (applied, bytes) = leader.engine().committed_state_bytes().unwrap();
+        leader.driver.checkpoint(applied, &bytes).await.unwrap();
+    }
+
+    // The initial checkpoint has the old three voters. Adding a learner
+    // commits against that quorum even when the learner is still offline.
+    let plan = VoterReplacement {
+        retiring: 3,
+        joining: 4,
+    };
+    for id in [1, 2] {
+        let dir = cluster.remove(id).await;
+        let mut node = Node::start_with_replacement(id, dir, &addresses, id == 1, Some(plan)).await;
+        node.open_follower_engine();
+        cluster.nodes.push(node);
+    }
+    cluster
+        .drive_until(
+            "learner addition committed on both surviving voters",
+            |cluster| {
+                cluster.nodes.iter().all(|node| {
+                    let membership = node.storage.initial_state().unwrap().conf_state;
+                    membership.learners == [4]
+                        && membership.voters.len() == 3
+                        && membership.voters.contains(&3)
+                })
+            },
+        )
+        .await;
+    assert_eq!(
+        cluster.ready_leader(),
+        None,
+        "an offline learner cannot be promoted"
+    );
+
+    // Restart from a checkpoint that predates the membership change. The
+    // committed WAL suffix must restore the learner before Raft starts.
+    let dir = cluster.remove(1).await;
+    let mut restarted = Node::start_with_replacement(1, dir, &addresses, true, Some(plan)).await;
+    assert_eq!(
+        restarted
+            .storage
+            .initial_state()
+            .unwrap()
+            .conf_state
+            .learners,
+        [4]
+    );
+    restarted.open_follower_engine();
+    cluster.nodes.push(restarted);
+
+    let mut learner = Node::start_with_replacement(
+        4,
+        root.path().join("new-node"),
+        &addresses,
+        true,
+        Some(plan),
+    )
+    .await;
+    assert!(
+        learner
+            .storage
+            .initial_state()
+            .unwrap()
+            .conf_state
+            .voters
+            .is_empty()
+    );
+    learner.open_follower_engine();
+    cluster.nodes.push(learner);
+
+    cluster
+        .drive_until("old quorum elects a leader after restart", |cluster| {
+            cluster.nodes.iter().any(|node| node.driver.is_leader())
+        })
+        .await;
+    assert_eq!(
+        cluster.ready_leader(),
+        None,
+        "the old checkpoint excludes the learner"
+    );
+    for id in [1, 2] {
+        let node = cluster.node_mut(id);
+        let (applied, bytes) = node.engine().committed_state_bytes().unwrap();
+        node.driver.checkpoint(applied, &bytes).await.unwrap();
+    }
+
+    cluster
+        .drive_until(
+            "learner installs a checkpoint and all nodes finalize replacement",
+            |cluster| {
+                cluster.ready_leader().is_some()
+                    && cluster.nodes.iter().all(|node| {
+                        let mut membership = node.storage.initial_state().unwrap().conf_state;
+                        membership.voters.sort_unstable();
+                        membership.voters == [1, 2, 4]
+                            && membership.learners.is_empty()
+                            && membership.voters_outgoing.is_empty()
+                    })
+            },
+        )
+        .await;
+    assert_eq!(cluster.node(4).snapshot_installs, 1);
+    assert_converged(cluster.node(1).engine(), cluster.node(4).engine());
+
+    // A post-replacement checkpoint retains membership through archive
+    // copying and restart. The new replica can form quorum with either
+    // surviving original voter, including when the current leader is lost.
+    let replacement = cluster.node_mut(4);
+    let (applied, bytes) = replacement.engine().committed_state_bytes().unwrap();
+    replacement
+        .driver
+        .checkpoint(applied, &bytes)
+        .await
+        .unwrap();
+    let archive = root.path().join("archive");
+    let dir = cluster.remove(4).await;
+    wal::copy_committed_checkpoint(&dir, &archive).unwrap();
+    assert_eq!(
+        wal::load_latest_snapshot(&archive).unwrap(),
+        wal::load_latest_snapshot(&dir).unwrap()
+    );
+    let active_addresses = [addresses[0], addresses[1], addresses[3]];
+    let mut replacement = Node::start(4, dir, &active_addresses, false).await;
+    replacement.open_follower_engine();
+    let mut voters = replacement
+        .storage
+        .initial_state()
+        .unwrap()
+        .conf_state
+        .voters;
+    voters.sort_unstable();
+    assert_eq!(voters, [1, 2, 4]);
+    cluster.nodes.push(replacement);
+    let former_leader = cluster.ready_leader().unwrap();
+    cluster.remove(former_leader).await;
+    let leader = cluster.drive_until_leader().await;
+    let retry = cluster.commit_on_leader(leader, first_command).await;
+    assert_eq!(
+        retry.sequence, first.sequence,
+        "the committed receipt survives failover"
+    );
+    let second = cluster
+        .commit_on_leader(leader, resting_bid(cmd(1, 2), BUYER, 6000))
+        .await;
+    second.confirm().await.unwrap();
 }
 
 #[tokio::test]

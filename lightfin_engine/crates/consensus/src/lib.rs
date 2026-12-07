@@ -13,9 +13,6 @@
 //! framing, hard state uses the WAL directory's `hard-state.bin`, and leader
 //! conflicts map to [`wal::Wal::truncate_from`].
 //!
-//! Membership is static (see the plan): only `EntryNormal` entries are
-//! accepted until learner-based membership change lands.
-//!
 //! [`ReplicaDriver`] wraps the whole node: it owns the `RawNode`, drains
 //! engine proposals, exchanges raft messages over the TCP peer plane, and
 //! maintains the quorum commit watermark the engine's visibility gates read.
@@ -26,18 +23,24 @@ mod memlog;
 mod peer;
 mod service;
 
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
-use raft::prelude::{ConfState, Entry, EntryType, Snapshot};
+use prost::Message;
+use raft::prelude::{ConfChangeV2, ConfState, Entry, EntryType, Snapshot};
 use raft::{GetEntriesContext, RaftState, Storage, StorageError};
 use thiserror::Error;
 use wal::{EntryKind, Wal, WalConfig};
 
 use crate::memlog::MemLog;
 
-pub use driver::{CommittedEntry, DriverConfig, DriverCounters, DriverError, Peer, ReplicaDriver};
+pub use driver::{
+    CommittedEntry, DriverConfig, DriverCounters, DriverError, Peer, ReplicaDriver,
+    VoterReplacement,
+};
 pub use idle::Idle;
 pub use service::{DriverService, DriverShared};
 
@@ -62,8 +65,17 @@ pub enum ConsensusError {
         next_index: u64,
     },
 
-    #[error("membership-change entries are not supported while membership is static")]
+    #[error("unsupported Raft log entry type")]
     UnsupportedEntryKind,
+
+    #[error("invalid Raft membership encoding: {0}")]
+    MembershipEncoding(#[from] prost::DecodeError),
+
+    #[error("could not restore Raft membership: {0}")]
+    MembershipRestore(#[from] raft::Error),
+
+    #[error("could not access Raft bootstrap membership: {0}")]
+    BootstrapIo(#[from] std::io::Error),
 }
 
 /// Longest a commit-only hard-state change waits before it is persisted.
@@ -100,7 +112,9 @@ struct Core {
     /// possibly behind it in commit.
     durable_hard_state: wal::HardState,
     durable_at: Instant,
-    voters: Vec<u64>,
+    snapshot_membership: ConfState,
+    membership: ConfState,
+    membership_index: u64,
 }
 
 impl Core {
@@ -122,32 +136,53 @@ impl WalStorage {
         // `Wal::open` repairs torn tails first, so the replay below only
         // sees complete entries.
         let wal = Wal::open(config)?;
-        let (snapshot_index, snapshot_term, snapshot_payload) =
+        let (snapshot_index, snapshot_term, snapshot_payload, snapshot_membership) =
             match wal::load_latest_snapshot(&dir)? {
-                Some(snapshot) => (snapshot.index, snapshot.term, snapshot.payload),
-                None => (0, 0, Vec::new()),
+                Some(snapshot) => (
+                    snapshot.index,
+                    snapshot.term,
+                    snapshot.payload,
+                    ConfState::decode(snapshot.membership.as_slice())?,
+                ),
+                None => (0, 0, Vec::new(), bootstrap_membership(&dir, voters)?),
             };
+        let durable_hard_state = wal::read_hard_state(&dir)?;
+        // Snapshot publication can precede publication of the hard state
+        // from the same Ready when a replica crashes during installation.
+        let mut hard_state = durable_hard_state;
+        hard_state.commit = hard_state.commit.max(snapshot_index);
+        if hard_state.term < snapshot_term {
+            hard_state.term = snapshot_term;
+            hard_state.vote = 0;
+        }
         let mut log = MemLog::new(snapshot_index + 1);
+        let mut membership = snapshot_membership.clone();
+        let mut membership_index = snapshot_index;
+        let mut recovery_node = None;
         for entry in wal::replay_after(&dir, (snapshot_index > 0).then_some(snapshot_index))? {
-            if entry.kind != EntryKind::Normal {
-                return Err(ConsensusError::UnsupportedEntryKind);
-            }
             if entry.index != log.last_index() + 1 {
                 return Err(ConsensusError::IndexMismatch {
                     expected: log.last_index() + 1,
                     assigned: entry.index,
                 });
             }
-            log.push(entry.term, &entry.payload);
+            if entry.kind == EntryKind::ConfChange && entry.index <= hard_state.commit {
+                // Use the same transition rules as the live driver, including
+                // joint configurations. No dummy node is needed on ordinary
+                // restarts without membership changes after the checkpoint.
+                if recovery_node.is_none() {
+                    let storage =
+                        raft::storage::MemStorage::new_with_conf_state(membership.clone());
+                    let logger = slog::Logger::root(slog::Discard, slog::o!());
+                    recovery_node =
+                        Some(raft::RawNode::new(&raft::Config::new(1), storage, &logger)?);
+                }
+                let change = ConfChangeV2::decode(entry.payload.as_slice())?;
+                membership = recovery_node.as_mut().unwrap().apply_conf_change(&change)?;
+                membership_index = entry.index;
+            }
+            log.push(entry.term, entry.kind, &entry.payload);
         }
-        let durable_hard_state = wal::read_hard_state(&dir)?;
-        // The persisted commit is a lazy hint and may predate the latest
-        // snapshot, but a snapshot only ever covers committed entries - and
-        // raft refuses to start with a commit below its snapshot.
-        let hard_state = wal::HardState {
-            commit: durable_hard_state.commit.max(snapshot_index),
-            ..durable_hard_state
-        };
         Ok(Self {
             wal: Arc::new(wal),
             dir,
@@ -160,7 +195,9 @@ impl WalStorage {
                 hard_state,
                 durable_hard_state,
                 durable_at: Instant::now(),
-                voters,
+                snapshot_membership,
+                membership,
+                membership_index,
             })),
         })
     }
@@ -198,6 +235,12 @@ impl WalStorage {
         self.read().last_index()
     }
 
+    pub(crate) fn record_membership(&self, index: u64, membership: ConfState) {
+        let mut core = self.write();
+        core.membership = membership;
+        core.membership_index = index;
+    }
+
     /// Establishes a committed snapshot boundary at `index`: fsyncs and
     /// rotates the WAL, durably writes the state snapshot, and drops the
     /// covered in-memory prefix. Covered segments are reclaimed in the
@@ -209,18 +252,34 @@ impl WalStorage {
         term: u64,
         state_bytes: &[u8],
     ) -> Result<(), ConsensusError> {
+        let membership = {
+            let core = self.read();
+            if index < core.membership_index {
+                // The engine serialized before the latest membership entry
+                // reached it. The next checkpoint can cover the change.
+                return Ok(());
+            }
+            core.membership.clone()
+        };
         // Barrier first: everything queued locally becomes durable and the
         // active segment rotates, so compaction never touches a live file.
         let started = Instant::now();
         self.wal.checkpoint().await?;
         let barrier = started.elapsed();
-        wal::write_snapshot(&self.dir, index, term, state_bytes)?;
+        wal::write_consensus_snapshot(
+            &self.dir,
+            index,
+            term,
+            &membership.encode_to_vec(),
+            state_bytes,
+        )?;
         let snapshot_elapsed = started.elapsed() - barrier;
         let freed = {
             let mut core = self.write();
             let freed = core.log.compact_through(index);
             core.snapshot_index = index;
             core.snapshot_term = term;
+            core.snapshot_membership = membership;
             core.snapshot_payload = state_bytes.to_vec();
             freed
         };
@@ -262,20 +321,18 @@ impl WalStorage {
         let metadata = snapshot.get_metadata();
         let index = metadata.index;
         let term = metadata.term;
+        let membership = metadata.get_conf_state();
         self.wal
-            .install_snapshot(index, term, &snapshot.data)
+            .install_snapshot(index, term, &membership.encode_to_vec(), &snapshot.data)
             .await?;
         let mut core = self.write();
         core.log = MemLog::new(index + 1);
         core.snapshot_index = index;
         core.snapshot_term = term;
         core.snapshot_payload = snapshot.data.to_vec();
-        // Membership rides the snapshot; it is static today but tracking it
-        // keeps a learner-promotion future honest (see `docs/replication.md`).
-        let voters = &metadata.get_conf_state().voters;
-        if !voters.is_empty() {
-            core.voters = voters.clone();
-        }
+        core.snapshot_membership = membership.clone();
+        core.membership = membership.clone();
+        core.membership_index = index;
         Ok(())
     }
 
@@ -320,24 +377,21 @@ impl WalStorage {
             if position > 0 && position % self.queue_capacity == 0 {
                 await_durable(&mut pending, &mut durable).await?;
             }
-            if entry.entry_type() != EntryType::EntryNormal {
-                return Err(ConsensusError::UnsupportedEntryKind);
-            }
-            // A term is durably recorded in hard state before any entry
-            // carries it (raft persists hard state and entries in the same
-            // ready), so stamping here never runs ahead of `hard-state.bin`
-            // by more than the crash-atomic ready boundary.
-            self.wal.set_term(entry.term);
-            let (assigned, landed) = self
-                .wal
-                .append_recyclable(std::mem::take(&mut entry.data))?;
+            let kind = match entry.entry_type() {
+                EntryType::EntryNormal => EntryKind::Normal,
+                EntryType::EntryConfChangeV2 => EntryKind::ConfChange,
+                EntryType::EntryConfChange => return Err(ConsensusError::UnsupportedEntryKind),
+            };
+            let (assigned, landed) =
+                self.wal
+                    .append_recyclable(entry.term, kind, std::mem::take(&mut entry.data))?;
             if assigned != entry.index {
                 return Err(ConsensusError::IndexMismatch {
                     expected: entry.index,
                     assigned,
                 });
             }
-            pending.push((entry.term, landed));
+            pending.push((entry.term, kind, landed));
         }
         await_durable(&mut pending, &mut durable).await?;
 
@@ -345,8 +399,8 @@ impl WalStorage {
         if first_new <= core.last_index() {
             core.log.truncate(first_new);
         }
-        for (term, payload) in &durable {
-            core.log.push(*term, payload);
+        for (term, kind, payload) in &durable {
+            core.log.push(*term, *kind, payload);
         }
         Ok(())
     }
@@ -402,14 +456,31 @@ impl WalStorage {
     }
 }
 
+fn bootstrap_membership(dir: &Path, voters: Vec<u64>) -> Result<ConfState, ConsensusError> {
+    let path = dir.join("raft-bootstrap.bin");
+    match fs::read(&path) {
+        Ok(bytes) => return Ok(ConfState::decode(bytes.as_slice())?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let membership = ConfState::from((voters, Vec::new()));
+    let tmp = path.with_extension("tmp");
+    let mut file = File::create(&tmp)?;
+    file.write_all(&membership.encode_to_vec())?;
+    file.sync_data()?;
+    fs::rename(tmp, path)?;
+    File::open(dir)?.sync_all()?;
+    Ok(membership)
+}
+
 /// Awaits queued appends in order, collecting each entry's term and payload.
 async fn await_durable(
-    pending: &mut Vec<(u64, wal::RecyclableDurabilityFuture)>,
-    durable: &mut Vec<(u64, Vec<u8>)>,
+    pending: &mut Vec<(u64, EntryKind, wal::RecyclableDurabilityFuture)>,
+    durable: &mut Vec<(u64, EntryKind, Vec<u8>)>,
 ) -> Result<(), ConsensusError> {
-    for (term, landed) in pending.drain(..) {
+    for (term, kind, landed) in pending.drain(..) {
         let payload = landed.await.map_err(|_| wal::WalError::Closed)?;
-        durable.push((term, payload));
+        durable.push((term, kind, payload));
     }
     Ok(())
 }
@@ -422,7 +493,7 @@ impl Storage for WalStorage {
             vote: core.hard_state.vote,
             commit: core.hard_state.commit,
         };
-        let conf_state = ConfState::from((core.voters.clone(), Vec::new()));
+        let conf_state = core.membership.clone();
         Ok(RaftState {
             hard_state,
             conf_state,
@@ -446,7 +517,9 @@ impl Storage for WalStorage {
         let mut out: Vec<Entry> = (low..high)
             .map(|index| {
                 let mut entry = Entry::default();
-                entry.set_entry_type(EntryType::EntryNormal);
+                if core.log.kind(index) == EntryKind::ConfChange {
+                    entry.set_entry_type(EntryType::EntryConfChangeV2);
+                }
                 entry.index = index;
                 entry.term = core.log.term(index);
                 entry.data = core.log.payload(index).to_vec();
@@ -479,9 +552,14 @@ impl Storage for WalStorage {
         Ok(self.read().last_index())
     }
 
-    fn snapshot(&self, request_index: u64, _to: u64) -> raft::Result<Snapshot> {
+    fn snapshot(&self, request_index: u64, to: u64) -> raft::Result<Snapshot> {
         let core = self.read();
-        if core.snapshot_index < request_index {
+        let membership = &core.snapshot_membership;
+        if core.snapshot_index < request_index
+            || !membership.voters.contains(&to)
+                && !membership.voters_outgoing.contains(&to)
+                && !membership.learners.contains(&to)
+        {
             return Err(raft::Error::Store(
                 StorageError::SnapshotTemporarilyUnavailable,
             ));
@@ -493,7 +571,7 @@ impl Storage for WalStorage {
         let metadata = snapshot.mut_metadata();
         metadata.index = core.snapshot_index;
         metadata.term = core.snapshot_term;
-        metadata.mut_conf_state().voters = core.voters.clone();
+        metadata.set_conf_state(membership.clone());
         Ok(snapshot)
     }
 }

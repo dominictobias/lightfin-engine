@@ -34,7 +34,11 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use engine::Proposal;
-use raft::prelude::{Config as RaftConfig, Entry, Message, MessageType, RawNode};
+use prost::Message as _;
+use raft::prelude::{
+    ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, Config as RaftConfig,
+    Entry, EntryType, Message, MessageType, RawNode,
+};
 use raft::{StateRole, Storage as _};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -75,12 +79,20 @@ pub struct Peer {
     pub address: std::net::SocketAddr,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct VoterReplacement {
+    pub retiring: u64,
+    pub joining: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DriverConfig {
     pub node_id: u64,
     /// Address this node's replication listener binds.
     pub listen: std::net::SocketAddr,
     pub peers: Vec<Peer>,
+    /// Run a voter replacement before opening the matching engine for writes.
+    pub replacement: Option<VoterReplacement>,
     /// One-shot bootstrap accelerator: while this node is a leaderless
     /// follower it campaigns immediately instead of waiting out an election
     /// timeout. It stops the moment any leader exists and never overrides an
@@ -107,6 +119,7 @@ impl DriverConfig {
             node_id,
             listen,
             peers,
+            replacement: None,
             bootstrap_campaign: false,
             check_quorum: true,
             tick_interval: Duration::from_millis(100),
@@ -168,11 +181,20 @@ pub enum DriverError {
 
     #[error("consensus service failed to start: {0}")]
     StartFailed(String),
+
+    #[error("voter replacement does not match this node's persisted Raft membership")]
+    InvalidReplacement,
+
+    #[error("only a joining learner can start with empty Raft membership")]
+    EmptyMembership,
 }
 
 pub struct ReplicaDriver {
     node: RawNode<WalStorage>,
     storage: WalStorage,
+    replacement: Option<VoterReplacement>,
+    waiting_for_snapshot: bool,
+    joint_membership: bool,
     bootstrap_campaign: bool,
     tick_interval: Duration,
     campaign_interval: Duration,
@@ -245,6 +267,35 @@ impl ReplicaDriver {
         };
         let logger = slog::Logger::root(slog::Discard, slog::o!());
         let node = RawNode::new(&raft_config, storage.clone(), &logger)?;
+        let membership = node.raft.prs().conf().to_conf_state();
+        let waiting_for_snapshot = config
+            .replacement
+            .is_some_and(|plan| plan.joining == config.node_id)
+            && storage.first_index()? == 1;
+        if membership.voters.is_empty() && !waiting_for_snapshot {
+            return Err(DriverError::EmptyMembership);
+        }
+        if let Some(plan) = config.replacement {
+            let unfinished = membership.voters.contains(&plan.retiring)
+                && !membership.voters.contains(&plan.joining);
+            let promoted = membership.voters.contains(&plan.joining)
+                && !membership.voters.contains(&plan.retiring);
+            let storage_matches = if waiting_for_snapshot {
+                membership.voters.is_empty() && storage.last_log_index() == 0
+            } else {
+                (unfinished || promoted) && storage.last_log_index() > 0
+            };
+            if plan.retiring == 0
+                || plan.joining == 0
+                || plan.retiring == plan.joining
+                || plan.retiring == config.node_id
+                || (plan.joining != config.node_id
+                    && !config.peers.iter().any(|p| p.id == plan.joining))
+                || !storage_matches
+            {
+                return Err(DriverError::InvalidReplacement);
+            }
+        }
         committed.store(node.raft.raft_log.committed, Ordering::Release);
 
         let listener = TcpListener::bind(config.listen).await?;
@@ -265,6 +316,9 @@ impl ReplicaDriver {
         Ok(Self {
             node,
             storage,
+            replacement: config.replacement,
+            waiting_for_snapshot,
+            joint_membership: !membership.voters_outgoing.is_empty(),
             bootstrap_campaign: config.bootstrap_campaign,
             tick_interval: config.tick_interval,
             campaign_interval: config.campaign_interval,
@@ -312,6 +366,7 @@ impl ReplicaDriver {
         // or a failover - those run entirely off the randomized timeout.
         if self.bootstrap_campaign
             && self.node.raft.state == StateRole::Follower
+            && self.node.raft.promotable()
             && self.node.raft.leader_id == 0
             && self
                 .last_campaign
@@ -325,6 +380,35 @@ impl ReplicaDriver {
 
         while let Ok(message) = self.inbox.try_recv() {
             if self.blocked_peers.contains(&message.from) {
+                continue;
+            }
+            let kind = message.get_msg_type();
+            if self.waiting_for_snapshot
+                && kind == MessageType::MsgSnapshot
+                && !message
+                    .get_snapshot()
+                    .get_metadata()
+                    .get_conf_state()
+                    .learners
+                    .contains(&self.node.raft.id)
+            {
+                // Empty storage can join only as a learner. A snapshot for
+                // an existing voter cannot bootstrap that voter's identity.
+                continue;
+            }
+            if kind == MessageType::MsgPropose
+                || (!self.node.raft.promotable()
+                    && matches!(
+                        kind,
+                        MessageType::MsgRequestVote | MessageType::MsgRequestPreVote
+                    ))
+                || (self.waiting_for_snapshot
+                    && kind == MessageType::MsgAppend
+                    && message.index == 0)
+            {
+                // A fresh learner has no genesis membership. It rejects log
+                // probes above index zero normally, but needs a checkpoint
+                // with membership before accepting any actual suffix.
                 continue;
             }
             self.counters.msgs_stepped.fetch_add(1, Ordering::Relaxed);
@@ -394,6 +478,10 @@ impl ReplicaDriver {
             while self.proposals.try_recv().is_ok() {}
         }
 
+        if self.replacement.is_some() || self.joint_membership {
+            self.propose_membership_change()?;
+        }
+
         let mut committed_entries = Vec::new();
         self.active = self.node.has_ready();
         if !self.active {
@@ -430,9 +518,13 @@ impl ReplicaDriver {
                 return Err(error.into());
             }
             self.installed_snapshot = Some(snapshot.get_metadata().index);
+            self.waiting_for_snapshot = false;
+            self.joint_membership = !snapshot
+                .get_metadata()
+                .get_conf_state()
+                .voters_outgoing
+                .is_empty();
         }
-
-        collect_committed(ready.take_committed_entries(), &mut committed_entries);
 
         // Persistence obligations, in raft's required order: entries reach
         // the group-fsynced WAL and the hard state its file before any
@@ -461,6 +553,7 @@ impl ReplicaDriver {
                 return Err(error.into());
             }
         }
+        self.apply_committed(ready.take_committed_entries(), &mut committed_entries)?;
         self.dispatch(ready.take_persisted_messages());
 
         let mut light = self.node.advance(ready);
@@ -478,9 +571,14 @@ impl ReplicaDriver {
                 return Err(error.into());
             }
         }
-        collect_committed(light.take_committed_entries(), &mut committed_entries);
+        self.apply_committed(light.take_committed_entries(), &mut committed_entries)?;
         self.dispatch(light.take_messages());
         self.node.advance_apply();
+        if self.node.raft.state == StateRole::Leader && !self.node.raft.promotable() {
+            // raft-rs leaves role changes to the application when a leader
+            // loses its vote in a committed configuration.
+            self.node.raft.become_follower(self.node.raft.term, 0);
+        }
 
         let commit_now = self.node.raft.raft_log.committed;
         self.committed.fetch_max(commit_now, Ordering::Release);
@@ -514,6 +612,10 @@ impl ReplicaDriver {
     pub fn leader_ready(&self) -> bool {
         self.node.raft.state == StateRole::Leader
             && self.node.raft.raft_log.committed == self.node.raft.raft_log.last_index()
+            && !self.joint_membership
+            && self
+                .replacement
+                .is_none_or(|plan| self.node.raft.prs().conf().voters().contains(plan.joining))
     }
 
     pub fn is_leader(&self) -> bool {
@@ -630,6 +732,76 @@ impl ReplicaDriver {
         self.failed.store(1, Ordering::Release);
     }
 
+    fn propose_membership_change(&mut self) -> Result<(), DriverError> {
+        let raft = &self.node.raft;
+        if raft.state != StateRole::Leader
+            || raft.has_pending_conf()
+            || raft.raft_log.committed != raft.raft_log.last_index()
+        {
+            return Ok(());
+        }
+        let tracker = raft.prs();
+        let voters = tracker.conf().voters();
+        let change = if self.joint_membership {
+            // Leaving joint consensus is an explicit proposal so any new
+            // leader can resume the transition after a restart or election.
+            ConfChangeV2::default()
+        } else if let Some(plan) = self.replacement {
+            if voters.contains(plan.joining) {
+                return Ok(());
+            }
+            match tracker.get(plan.joining) {
+                None => ConfChangeV2 {
+                    changes: vec![membership_change(
+                        plan.joining,
+                        ConfChangeType::AddLearnerNode,
+                    )],
+                    ..Default::default()
+                },
+                Some(progress) if progress.matched == raft.raft_log.last_index() => ConfChangeV2 {
+                    transition: ConfChangeTransition::Explicit.into(),
+                    changes: vec![
+                        membership_change(plan.joining, ConfChangeType::AddNode),
+                        membership_change(plan.retiring, ConfChangeType::RemoveNode),
+                    ],
+                    ..Default::default()
+                },
+                Some(_) => return Ok(()),
+            }
+        } else {
+            return Ok(());
+        };
+        self.node.propose_conf_change(Vec::new(), change)?;
+        Ok(())
+    }
+
+    fn apply_committed(
+        &mut self,
+        entries: Vec<Entry>,
+        out: &mut Vec<CommittedEntry>,
+    ) -> Result<(), DriverError> {
+        for entry in entries {
+            let index = entry.index;
+            let payload = if entry.entry_type() == EntryType::EntryConfChangeV2 {
+                let change =
+                    ConfChangeV2::decode(entry.data.as_slice()).map_err(ConsensusError::from)?;
+                // The restart path reconstructs membership from the WAL's
+                // committed prefix, so make this index durable before it can
+                // change who votes, sends messages, or forms a quorum.
+                self.storage.flush_hard_state()?;
+                let membership = self.node.apply_conf_change(&change)?;
+                tracing::info!(index, ?membership, "committed Raft membership");
+                self.joint_membership = !membership.voters_outgoing.is_empty();
+                self.storage.record_membership(index, membership);
+                Vec::new()
+            } else {
+                entry.data
+            };
+            out.push(CommittedEntry { index, payload });
+        }
+        Ok(())
+    }
+
     fn dispatch(&mut self, messages: Vec<Message>) {
         for message in messages {
             if self.blocked_peers.contains(&message.to) {
@@ -649,11 +821,9 @@ impl ReplicaDriver {
     }
 }
 
-fn collect_committed(entries: Vec<raft::prelude::Entry>, out: &mut Vec<CommittedEntry>) {
-    for entry in entries {
-        out.push(CommittedEntry {
-            index: entry.index,
-            payload: entry.data,
-        });
+fn membership_change(node_id: u64, change_type: ConfChangeType) -> ConfChangeSingle {
+    ConfChangeSingle {
+        node_id,
+        change_type: change_type.into(),
     }
 }

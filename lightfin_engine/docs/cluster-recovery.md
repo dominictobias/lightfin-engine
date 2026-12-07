@@ -1,9 +1,10 @@
 # Cluster-loss recovery
 
 `lightfin-recovery` copies a committed Raft checkpoint and its WAL suffix to
-a fresh directory. It preserves entry indexes and terms and seeds the copy
-with the archived commit index and a cleared vote. Use the matching engine
-build and venue and market configuration when recovering an archive.
+a fresh directory. It preserves entry indexes, terms, and Raft membership,
+and seeds the copy with the archived commit index and a cleared vote. Use the
+matching engine build and venue and market configuration when recovering an
+archive.
 
 Operators can also launch a configured recovery job through the dashboard
 or its API and review the reconciliation before approving ingress. See the
@@ -40,7 +41,12 @@ A missing or invalid entry within the committed suffix aborts the copy.
 
 Keep venue ingress and live feed consumers disconnected. Fence the old voters
 and use a separate Raft network and fresh data directories for the replacement
-cluster. Use the same verified archive for each of the three voters.
+cluster. Use the same verified archive for each voter and configure the Raft
+IDs from the membership at the archive's recovery index. Record the voter IDs
+alongside each retained archive, including any replacement in progress. For
+an archive captured during replacement, start the two surviving voters and
+the joining node from identical copies, using the original replacement flags
+and isolated endpoints. Complete the replacement before reopening ingress.
 
 ```sh
 # On each isolated voter, use a fresh path on that voter's own disk.

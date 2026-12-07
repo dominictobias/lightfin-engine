@@ -21,7 +21,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 const HANDSHAKE_MAGIC: u32 = u32::from_le_bytes(*b"LFR1");
-const PROTOCOL_VERSION: u32 = 1;
+// Older replicas cannot apply membership changes from this version.
+const PROTOCOL_VERSION: u32 = 2;
 const HANDSHAKE_BYTES: usize = 4 + 4 + 8;
 /// Matches the WAL's maximum entry size: no legitimate raft message
 /// (bounded by `max_size_per_msg`) approaches it.

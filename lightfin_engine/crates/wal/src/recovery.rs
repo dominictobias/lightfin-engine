@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::WalError;
 use crate::segment::{
-    EntryKind, HeaderOutcome, ReadOutcome, WalEntry, entry_error, list_segments, read_entry,
+    HeaderOutcome, ReadOutcome, WalEntry, entry_error, list_segments, read_entry,
     read_segment_header,
 };
 use crate::writer::{SegmentWriter, SyncLevel};
@@ -153,10 +153,11 @@ pub fn copy_committed_checkpoint(
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let stage = tempfile::tempdir_in(parent)?;
-    write_snapshot(
+    write_consensus_snapshot(
         stage.path(),
         snapshot.index,
         snapshot.term,
+        &snapshot.membership,
         &snapshot.payload,
     )?;
 
@@ -169,13 +170,8 @@ pub fn copy_committed_checkpoint(
             SyncLevel::Data,
         )?;
         visit_entries(source, Some(snapshot.index), Some(commit), |entry| {
-            if entry.kind != EntryKind::Normal
-                || entry.term < last_term
-                || entry.term > hard_state.term
-            {
-                return Err(corrupt(
-                    "invalid entry kind or term in committed Raft suffix",
-                ));
+            if entry.term < last_term || entry.term > hard_state.term {
+                return Err(corrupt("invalid entry term in committed Raft suffix"));
             }
             last_term = entry.term;
             writer.write_entry(entry.index, entry.term, entry.kind, &entry.payload)
@@ -206,17 +202,10 @@ fn snapshot_path(dir: &Path, seq: u64) -> PathBuf {
     dir.join(format!("snapshot-{seq:020}.bin"))
 }
 
-/// Snapshot file layout: `[magic: 4][crc32 of term+payload: u32 LE]
-/// [term: u64 LE][payload]`. WAL entries are CRC-guarded individually;
-/// without this, a torn or bit-rotted snapshot could deserialize into
-/// plausible-but-wrong state instead of failing loudly. The magic keeps an
-/// old-format snapshot from being reinterpreted, and `term` is the consensus
-/// term of the last included entry so a restored replica can answer for the
-/// snapshot boundary (`0` for single-instance logs). Membership is not
-/// recorded: voters are static configuration until learner-based membership
-/// change lands (see `docs/replication.md`).
-const SNAPSHOT_MAGIC: [u8; 4] = *b"LFS2";
-const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 8;
+/// Snapshot layout: magic, CRC32 of the remaining bytes, term (u64 LE),
+/// membership length (u32 LE), membership bytes, and engine payload.
+const SNAPSHOT_MAGIC: [u8; 4] = *b"LFS3";
+const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 8 + 4;
 
 /// A loaded snapshot: caller-owned state as of entry `index`, which was
 /// appended under `term`.
@@ -224,6 +213,7 @@ const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 8;
 pub struct WalSnapshot {
     pub index: u64,
     pub term: u64,
+    pub membership: Vec<u8>,
     pub payload: Vec<u8>,
 }
 
@@ -234,6 +224,18 @@ pub struct WalSnapshot {
 /// The write is atomic from the point of view of a reader: content lands
 /// in a temp file, which is fsynced and then renamed into place.
 pub fn write_snapshot(dir: &Path, seq: u64, term: u64, bytes: &[u8]) -> Result<(), WalError> {
+    write_consensus_snapshot(dir, seq, term, &[], bytes)
+}
+
+/// Atomically publishes the engine snapshot and the Raft configuration at
+/// the same log index. Membership is opaque to the WAL.
+pub fn write_consensus_snapshot(
+    dir: &Path,
+    seq: u64,
+    term: u64,
+    membership: &[u8],
+    bytes: &[u8],
+) -> Result<(), WalError> {
     fs::create_dir_all(dir)?;
     let final_path = snapshot_path(dir, seq);
     let tmp_path = dir.join(format!("snapshot-{seq:020}.bin.tmp"));
@@ -241,12 +243,22 @@ pub fn write_snapshot(dir: &Path, seq: u64, term: u64, bytes: &[u8]) -> Result<(
     {
         let mut file = File::create(&tmp_path)?;
         let term_bytes = term.to_le_bytes();
+        let membership_len = u32::try_from(membership.len())
+            .map_err(|_| WalError::EntryTooLarge {
+                size: membership.len(),
+                max: u32::MAX as usize,
+            })?
+            .to_le_bytes();
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(&term_bytes);
+        hasher.update(&membership_len);
+        hasher.update(membership);
         hasher.update(bytes);
         file.write_all(&SNAPSHOT_MAGIC)?;
         file.write_all(&hasher.finalize().to_le_bytes())?;
         file.write_all(&term_bytes)?;
+        file.write_all(&membership_len)?;
+        file.write_all(membership)?;
         file.write_all(bytes)?;
         file.sync_data()?;
     }
@@ -303,10 +315,20 @@ pub fn load_latest_snapshot(dir: &Path) -> Result<Option<WalSnapshot>, WalError>
             reason: "snapshot checksum mismatch".to_string(),
         });
     }
-    let (term_bytes, payload) = covered.split_at(8);
+    let (term_bytes, rest) = covered.split_at(8);
+    let (membership_len, rest) = rest.split_at(4);
+    let membership_len =
+        u32::from_le_bytes(membership_len.try_into().expect("split length checked")) as usize;
+    let (membership, payload) =
+        rest.split_at_checked(membership_len)
+            .ok_or_else(|| WalError::Corrupt {
+                path,
+                reason: "snapshot membership extends past the end of the file".to_string(),
+            })?;
     Ok(Some(WalSnapshot {
         index: seq,
         term: u64::from_le_bytes(term_bytes.try_into().expect("split length checked")),
+        membership: membership.to_vec(),
         payload: payload.to_vec(),
     }))
 }

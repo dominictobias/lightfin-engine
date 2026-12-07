@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 use crate::error::WalError;
-use crate::recovery::{latest_snapshot_seq, read_hard_state, write_snapshot};
+use crate::recovery::{latest_snapshot_seq, read_hard_state, write_consensus_snapshot};
 use crate::segment::{
     ENTRY_HEADER_BYTES, EntryKind, MAX_ENTRY_BYTES, SEGMENT_MAGIC, discard_all_segments, entry_crc,
     prune_segments_through, repair_tail_and_max_seq, segment_path, truncate_entries_from,
@@ -472,12 +472,13 @@ impl Wal {
         Ok((seq, ack_rx))
     }
 
-    /// Queues an owned payload and returns that same allocation after fsync.
-    /// This is intentionally separate from [`Self::append`]: callers sharing
-    /// an entry with replication continue to use the `Arc` path, while a
-    /// single-owner sequencer can maintain a bounded buffer pool.
+    /// Queues a Raft entry with its original term and kind and returns the
+    /// same allocation after fsync. A suffix can contain terms older than
+    /// the node's current election term.
     pub fn append_recyclable(
         &self,
+        term: u64,
+        kind: EntryKind,
         payload: Vec<u8>,
     ) -> Result<(u64, RecyclableDurabilityFuture), WalError> {
         if payload.len() > MAX_ENTRY_BYTES {
@@ -492,8 +493,8 @@ impl Wal {
         let following_seq = next_sequence(seq)?;
         self.enqueue(WriterMessage::Append(Envelope {
             seq,
-            term: self.term.load(Ordering::Relaxed),
-            kind: EntryKind::Normal,
+            term,
+            kind,
             payload: Payload::Recyclable(payload),
             ack: AppendAck::Recycle(ack_tx),
         }))?;
@@ -593,10 +594,14 @@ impl Wal {
         &self,
         index: u64,
         term: u64,
+        membership: &[u8],
         payload: &[u8],
     ) -> Result<(), WalError> {
-        write_snapshot(&self.dir, index, term, payload)?;
         let next_start_seq = next_sequence(index)?;
+        // A crash after publishing the snapshot must never replay a
+        // superseded local suffix. Those entries are still uncommitted.
+        self.truncate_from(next_start_seq).await?;
+        write_consensus_snapshot(&self.dir, index, term, membership, payload)?;
         let (ack_tx, ack_rx) = oneshot::channel();
         {
             let mut next_seq = self.next_seq.lock().expect("wal next_seq mutex poisoned");

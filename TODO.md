@@ -1,10 +1,5 @@
 # TODO
 
-## Replication
-
-Automatic failover, snapshot transfer, and failure tests are implemented.
-Learner rejoin remains unsupported. See [replication.md](lightfin_engine/docs/replication.md).
-
 ## Correctness and recovery
 
 - **Roll out off-cluster retention and drill the deployed environment.**

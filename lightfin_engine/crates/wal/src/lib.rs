@@ -36,8 +36,8 @@ mod writer;
 pub use error::WalError;
 pub use recovery::{
     HardState, WalSnapshot, claim_next_leader_term, copy_committed_checkpoint, latest_snapshot_seq,
-    load_latest_snapshot, read_hard_state, replay, replay_after, replay_through, write_hard_state,
-    write_snapshot,
+    load_latest_snapshot, read_hard_state, replay, replay_after, replay_through,
+    write_consensus_snapshot, write_hard_state, write_snapshot,
 };
 pub use segment::{EntryKind, WalEntry};
 pub use writer::{
@@ -166,7 +166,9 @@ mod tests {
         let original_ptr = payload.as_ptr();
         let original_capacity = payload.capacity();
 
-        let (seq, durable) = wal.append_recyclable(payload).unwrap();
+        let (seq, durable) = wal
+            .append_recyclable(wal.term(), EntryKind::Normal, payload)
+            .unwrap();
         let returned = durable.await.unwrap();
 
         assert_eq!(seq, 1);
@@ -624,7 +626,9 @@ mod tests {
 
         // A snapshot from the leader fast-forwards this replica past its
         // entire local log to sequence 40.
-        wal.install_snapshot(40, 7, b"state-at-40").await.unwrap();
+        wal.install_snapshot(40, 7, b"membership", b"state-at-40")
+            .await
+            .unwrap();
         assert_eq!(
             wal.durable_sequence(),
             40,
@@ -642,6 +646,7 @@ mod tests {
         let snapshot = load_latest_snapshot(dir.path()).unwrap().unwrap();
         assert_eq!(snapshot.index, 40);
         assert_eq!(snapshot.term, 7);
+        assert_eq!(snapshot.membership, b"membership");
         assert_eq!(snapshot.payload, b"state-at-40");
 
         // The streamed suffix resumes exactly after the boundary.

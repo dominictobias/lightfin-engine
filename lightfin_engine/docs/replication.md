@@ -40,9 +40,9 @@ The cluster uses the following components and policies:
   lives. `crates/consensus` drives a `RawNode` over `WalStorage` from the
   synchronous loop. `protoc` is required at build time for the Raft prost
   codec.
-- **Static membership: exactly three voters.** No automatic reconfiguration
-  or learner catch-up mode is supported. Replacing a voter is a manual
-  operational procedure.
+- **Three voters with operator-initiated replacement.** A replacement starts
+  as a non-voting learner with a fresh Raft ID. Raft promotes it after
+  catch-up and removes the retired voter through joint consensus.
 - **Leader keeps speculative apply.** The leader appends proposals, applies
   them to memory immediately so the next command plans against current state,
   and releases acks/events as the commit index advances. On leadership loss,
@@ -193,8 +193,48 @@ entries. The consensus driver exposes a completed installation through
 `take_installed_snapshot`, which prompts the server loop to rebuild the
 follower engine.
 
-Cluster membership remains static during this process. All members are
-voters; learner nodes and automatic membership changes are not supported.
+An existing voter with intact storage keeps its ID when restarting. If its
+storage is lost, replace the voter using the procedure below. An empty
+replacement starts with no voting membership and receives it in a
+checkpoint. Membership changes occupy WAL indexes and advance the engine's
+applied index without changing orders or balances. The engine checkpoints
+membership and market state at the same index. On restart, Raft loads that
+membership and reapplies committed membership entries from the WAL suffix.
+Membership support changes the Raft peer protocol and the on-disk checkpoint
+format. Use matching builds and checkpoints across the cluster.
+
+### Replace a voter with lost storage
+
+1. Confirm the two surviving voters can form a quorum. Stop and fence the
+   retired process and its Raft endpoint. Keep its ID retired permanently.
+   Pause venue ingress for the operation. A leader configured for replacement
+   keeps its command plane closed until the new voting configuration commits.
+2. Allocate a never-used Raft ID and an empty data directory for the
+   replacement. Use the same Lightfin build and venue configuration on the
+   replacement and both survivors. On all three, add
+   `--replace-voter RETIRING:JOINING` and configure the addresses of all three
+   original voters and the joining node, using `--peer` for the three remote
+   IDs. For example, to replace voter 3 with voter 4, pass
+   `--replace-voter 3:4` to nodes 1, 2, and 4. Keep periodic checkpoints
+   enabled so the leader can publish a checkpoint that includes the learner.
+3. Restart the surviving voters one at a time with their existing IDs and
+   data directories, then start the replacement with its new ID and empty
+   directory. Raft commits the learner addition with the original quorum and
+   sends a checkpoint and any remaining WAL entries. Once the learner has
+   persisted through the leader's log head, the leader proposes a joint
+   configuration with both old and new quorums, followed by the final
+   three-voter configuration. If a participating process restarts during
+   replacement, keep the same flags, node ID, and data directory so it can
+   recover the committed membership and continue.
+4. Check the `committed Raft membership` log on each survivor for the final
+   voter IDs with empty learner and outgoing voter sets. On the replacement,
+   check those logs or verify it installed a checkpoint and applied through
+   the serving leader's commit sample. Run the cluster health check against
+   the new three endpoints. Update the venue gateway and operations
+   configuration, then resume ingress.
+5. On a subsequent rolling restart, remove `--replace-voter` and the retired
+   peer from each node's startup arguments. Confirm cluster health after
+   each restart.
 
 ## Failure testing
 
@@ -217,7 +257,7 @@ The automated consensus and transport suites cover:
 
 ## Deployment with systemd
 
-Assign each host a permanent voter ID and private IPv4 address. Allow TCP
+Assign each voter a unique ID, a data directory, and a private IPv4 address. Allow TCP
 7001 between voters and UDP 9000 between voters and from trusted gateways
 and health clients. Configure gateways with all three UDP addresses so
 they can follow `NotLeader` redirects and rediscover leadership on timeout.

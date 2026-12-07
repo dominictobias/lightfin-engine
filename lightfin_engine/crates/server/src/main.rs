@@ -37,7 +37,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use clap::Parser;
 use consensus::{
-    CommittedEntry, DriverConfig, DriverService, DriverShared, Idle, Peer, WalStorage,
+    CommittedEntry, DriverConfig, DriverService, DriverShared, Idle, Peer, VoterReplacement,
+    WalStorage,
 };
 use engine::{Engine, EngineConfig, ReplicatedLog, VenueConfig};
 use lightfin_transport::{MarketDataPublisher, PrivateDataPublisher, UdpServer, UdpServerConfig};
@@ -145,6 +146,11 @@ struct Args {
     /// Campaign early to bootstrap a leaderless cluster.
     #[arg(long, requires = "node_id")]
     force_leader: bool,
+
+    /// Replace an offline voter with a fresh Raft ID as RETIRING:JOINING.
+    /// Set on both surviving voters and the replacement during maintenance.
+    #[arg(long, value_parser = parse_replacement, requires = "node_id")]
+    replace_voter: Option<VoterReplacement>,
 }
 
 /// A peer's consensus id, its replication-plane address, and the command-plane
@@ -184,6 +190,16 @@ fn parse_peer(value: &str) -> Result<PeerSpec, String> {
             .parse()
             .map_err(|_| format!("bad command address in {value}"))?,
     })
+}
+
+fn parse_replacement(value: &str) -> Result<VoterReplacement, String> {
+    let (retiring, joining) = value.split_once(':').ok_or("expected RETIRING:JOINING")?;
+    let retiring = retiring.parse().map_err(|_| "invalid retiring voter ID")?;
+    let joining = joining.parse().map_err(|_| "invalid joining voter ID")?;
+    if retiring == 0 || joining == 0 || retiring == joining {
+        return Err("replacement requires two distinct, nonzero IDs".to_string());
+    }
+    Ok(VoterReplacement { retiring, joining })
 }
 
 fn main() -> anyhow::Result<()> {
@@ -362,6 +378,28 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
     let mut voters: Vec<u64> = consensus_peers.iter().map(|peer| peer.id).collect();
     voters.push(node_id);
     voters.sort_unstable();
+    anyhow::ensure!(
+        voters[0] != 0 && !voters.windows(2).any(|ids| ids[0] == ids[1]),
+        "node and peer IDs must be distinct and nonzero"
+    );
+    if let Some(plan) = args.replace_voter {
+        anyhow::ensure!(
+            voters.len() == 4
+                && voters.contains(&plan.retiring)
+                && voters.contains(&plan.joining)
+                && node_id != plan.retiring
+                && args.checkpoint_secs > 0,
+            "replacement requires addresses for all three original voters and the joining ID, \
+             a surviving or joining local ID, and periodic checkpoints"
+        );
+        if node_id == plan.joining {
+            // A joining node discovers membership from the leader's first
+            // checkpoint. Until then it is ineligible for elections.
+            voters.clear();
+        } else {
+            voters.retain(|id| *id != plan.joining);
+        }
+    }
     let storage = WalStorage::open(
         wal::WalConfig {
             dir: engine_config.dir.clone(),
@@ -388,6 +426,7 @@ fn run_replicated(venue: VenueConfig, args: &Args, shutdown: &AtomicBool) -> any
 
     let mut driver_config = DriverConfig::new(node_id, repl_bind, consensus_peers);
     driver_config.bootstrap_campaign = args.force_leader;
+    driver_config.replacement = args.replace_voter;
     // The consensus driver runs on its own thread (see
     // `docs/replication-throughput.md`, A1). The matching loop below never
     // blocks on it: it submits commands, reads the published `DriverShared`

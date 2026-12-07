@@ -10,6 +10,8 @@
 
 use std::collections::VecDeque;
 
+use wal::EntryKind;
+
 /// Entries per block. Large enough that per-block allocations are rare,
 /// small enough that a partially compacted block pins little memory.
 const BLOCK_ENTRIES: usize = 4096;
@@ -20,6 +22,7 @@ const INITIAL_BLOCK_BYTES: usize = 64 * 1024;
 
 pub(crate) struct Block {
     terms: Vec<u64>,
+    kinds: Vec<EntryKind>,
     /// `ends[i]` is one past entry `i`'s payload in `bytes`.
     ends: Vec<usize>,
     bytes: Vec<u8>,
@@ -29,6 +32,7 @@ impl Block {
     fn with_capacity(bytes: usize) -> Self {
         Self {
             terms: Vec::with_capacity(BLOCK_ENTRIES),
+            kinds: Vec::with_capacity(BLOCK_ENTRIES),
             ends: Vec::with_capacity(BLOCK_ENTRIES),
             bytes: Vec::with_capacity(bytes),
         }
@@ -41,6 +45,7 @@ impl Block {
 
     fn truncate(&mut self, slots: usize) {
         self.terms.truncate(slots);
+        self.kinds.truncate(slots);
         self.ends.truncate(slots);
         let end = self.ends.last().copied().unwrap_or(0);
         self.bytes.truncate(end);
@@ -91,6 +96,11 @@ impl MemLog {
         self.blocks[block].terms[slot]
     }
 
+    pub(crate) fn kind(&self, index: u64) -> EntryKind {
+        let (block, slot) = self.locate(index);
+        self.blocks[block].kinds[slot]
+    }
+
     /// The payload of `index`, which must be within `[first_index, last_index]`.
     pub(crate) fn payload(&self, index: u64) -> &[u8] {
         let (block, slot) = self.locate(index);
@@ -98,7 +108,7 @@ impl MemLog {
     }
 
     /// Appends the entry numbered `last_index + 1`.
-    pub(crate) fn push(&mut self, term: u64, payload: &[u8]) {
+    pub(crate) fn push(&mut self, term: u64, kind: EntryKind, payload: &[u8]) {
         if self
             .blocks
             .back()
@@ -111,6 +121,7 @@ impl MemLog {
         }
         let block = self.blocks.back_mut().expect("a block was just ensured");
         block.terms.push(term);
+        block.kinds.push(kind);
         block.bytes.extend_from_slice(payload);
         block.ends.push(block.bytes.len());
         self.next += 1;
@@ -164,7 +175,7 @@ mod tests {
     fn filled(first: u64, count: u64) -> MemLog {
         let mut log = MemLog::new(first);
         for index in first..first + count {
-            log.push(index / 1000, &payload(index));
+            log.push(index / 1000, EntryKind::Normal, &payload(index));
         }
         log
     }
@@ -201,7 +212,7 @@ mod tests {
         assert_eq!(log.compact_through(3 * n).len(), 1);
         assert_eq!(log.len(), 0);
         assert_eq!(log.last_index(), 3 * n);
-        log.push((3 * n + 1) / 1000, &payload(3 * n + 1));
+        log.push((3 * n + 1) / 1000, EntryKind::Normal, &payload(3 * n + 1));
         assert_entries(&log, 3 * n + 1, 3 * n + 1);
     }
 
@@ -218,7 +229,7 @@ mod tests {
 
         // Rewritten entries replace the cut suffix in place.
         for index in n + 10..=2 * n + 3 {
-            log.push(index / 1000, &payload(index));
+            log.push(index / 1000, EntryKind::Normal, &payload(index));
         }
         assert_entries(&log, 1, 2 * n + 3);
     }
@@ -232,7 +243,7 @@ mod tests {
         assert_eq!(log.len(), 0);
         assert_eq!(log.last_index(), n + 3);
         for index in n + 4..n + 8 {
-            log.push(index / 1000, &payload(index));
+            log.push(index / 1000, EntryKind::Normal, &payload(index));
         }
         assert_entries(&log, n + 4, n + 7);
     }
