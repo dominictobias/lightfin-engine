@@ -66,6 +66,51 @@ command-plane gateway grant. The status endpoint returns HTTP 503 until
 the first sample is ready. WAL indexes, voter IDs, and Raft terms are
 decimal strings to preserve their full `u64` range in browsers.
 
+### Install on an operations host
+
+Use a Linux operations host separate from the Raft voters. One service runs
+the dashboard, operator API, collector, and configured recovery worker.
+Build the binary and UI as above for the operations host, and stage the
+completed `admin.json` alongside them.
+[`lightfin-admin.service`](../deploy/systemd/lightfin-admin.service)
+
+Use absolute paths for report files, state, archives, and recovery adapters.
+The service account needs read access to the report files and archives,
+along with permission to run the configured recovery tools and adapters.
+
+From `lightfin_engine/` on the operations host, install the service and its
+files. Use durable storage for `/var/lib/lightfin-admin`.
+
+```sh
+getent passwd lightfin-admin >/dev/null || \
+  sudo useradd --system --user-group --no-create-home lightfin-admin
+sudo install -d -m 0755 /etc/lightfin /usr/local/share/lightfin-admin
+sudo install -d -m 0700 -o lightfin-admin -g lightfin-admin \
+  /var/lib/lightfin-admin /var/lib/lightfin-admin/state /var/lib/lightfin-admin/recovery
+sudo install -m 0640 -g lightfin-admin admin.json /etc/lightfin/admin.json
+sudo install -m 0755 target/release/lightfin-admin /usr/local/bin/lightfin-admin
+sudo cp -R crates/admin/ui/dist/. /usr/local/share/lightfin-admin/
+sudo install -m 0644 deploy/systemd/lightfin-admin.service /etc/systemd/system/
+```
+
+For local accounts, set `state_dir` to `/var/lib/lightfin-admin/state`. When
+enabling recovery, use that same `state_dir` and set `jobs_dir` to
+`/var/lib/lightfin-admin/recovery`. Run any required account bootstrap or
+market audit initialization as `sudo -u lightfin-admin` with the installed
+binary and config. Point the HTTPS proxy on the operations host to
+`127.0.0.1:8080` and configure authentication as described below.
+
+```sh
+sudo systemd-analyze verify /etc/systemd/system/lightfin-admin.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now lightfin-admin.service
+sudo journalctl -u lightfin-admin.service -n 30 --no-pager
+```
+
+Open the dashboard through the proxy after the first collector pass. Check
+that the status sample refreshes, all configured voters report their health,
+and an authorized operator can see any configured recovery plans.
+
 ### Authenticate shared access
 
 Keep the dashboard and API on the same HTTPS origin. The admin server

@@ -1,0 +1,20 @@
+[Unit]
+Description=Lightfin operator dashboard, API, and recovery worker
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/var/lib/lightfin-admin
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=lightfin-admin
+Group=lightfin-admin
+UMask=0077
+ExecStart=/usr/local/bin/lightfin-admin --config /etc/lightfin/admin.json \
+    --ui-dir /usr/local/share/lightfin-admin --bind 127.0.0.1:8080
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

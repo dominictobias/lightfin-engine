@@ -10,16 +10,9 @@
 
 ## Admin UI
 
-Run the UI, operator API, and recovery workers on separate operations
-infrastructure. The [admin dashboard](lightfin_engine/docs/admin-dashboard.md)
-shows cluster, venue projection, and market catalog status from a shared
-collector cache. Authorized operators can manage market lifecycle, launch
-and monitor recovery jobs, and approve reopening ingress after a restore.
-
-The admin server supports per-action approval counts for market lifecycle,
-recovery launches, and ingress reopening. SQLite stores local accounts,
-invitation history and votes, recovery job metadata, and the market audit on
-the admin instance.
+- **Deploy the admin service on the venue's operations host.** Follow the
+  [dashboard deployment instructions](lightfin_engine/docs/admin-dashboard.md#install-on-an-operations-host)
+  and verify voter health and recovery plan access through the proxy.
 
 ## Venue SDKs
 
