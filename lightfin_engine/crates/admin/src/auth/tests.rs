@@ -66,14 +66,14 @@ fn activate(store: &Store, account: &str, keys: PublicKeys) -> Result<()> {
 async fn recovery_invalidates_the_whole_batch_and_revokes_sessions() -> Result<()> {
     let dir = private_dir()?;
     let ui = tempfile::tempdir()?;
+    let database = Database::open(dir.path(), Some(ui.path()))?;
     let config = Config {
-        accounts_dir: dir.path().into(),
         origin: "https://ops.example.com".into(),
         invitation_approvals_required: 1,
     };
     let account = "operator@example.com";
-    let invitation = config.bootstrap(account)?;
-    let auth = Auth::open(config, ui.path())?;
+    let invitation = bootstrap(database.clone(), account)?;
+    let auth = Auth::open(config, database)?;
     let recovery_keys = || std::array::from_fn(|_| seed());
     let (old_primary, old_recovery, new_primary, new_recovery) =
         (seed(), recovery_keys(), seed(), recovery_keys());
@@ -177,7 +177,7 @@ fn invitation_threshold_counts_other_enrolled_managers_and_survives_restart() ->
     use super::store::InvitationError;
 
     let dir = private_dir()?;
-    let store = Store::open(dir.path())?;
+    let store = Store(Database::open(dir.path(), None)?);
     let keys = || public_keys(&seed(), &std::array::from_fn(|_| seed()));
     store.bootstrap("alice")?;
     assert!(store.bootstrap("another").is_err());
@@ -211,7 +211,7 @@ fn invitation_threshold_counts_other_enrolled_managers_and_survives_restart() ->
     assert_eq!(approved.invitation.approval.decisions.len(), 1);
     drop(store);
 
-    let store = Store::open(dir.path())?;
+    let store = Store(Database::open(dir.path(), None)?);
     let retried = store.approve(id, "bob".into()).unwrap();
     assert_eq!(retried.invitation.approval.decisions.len(), 1);
     assert!(matches!(

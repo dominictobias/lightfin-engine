@@ -1,24 +1,15 @@
 mod invitations;
 
-use std::fs::{self, OpenOptions};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
 use anyhow::{Context, Result, ensure};
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{PublicKeys, random_token};
+use crate::database::Database;
 use crate::{operator::valid_identity, unix_ms};
 
 pub(super) use invitations::InvitationError;
 
-const DATABASE_FILE: &str = "admin.sqlite";
-const APPLICATION_ID: i32 = 0x4c46_4144; // LFAD
-const SCHEMA_VERSION: i32 = 1;
-
-pub(super) struct Store(PathBuf);
+pub(super) struct Store(pub(super) Database);
 
 pub(super) enum Account {
     PendingInvitation,
@@ -34,67 +25,8 @@ pub(super) enum Account {
 }
 
 impl Store {
-    pub(super) fn open(path: &Path) -> Result<Self> {
-        let store = Self(Self::directory(path)?);
-        let mut create = OpenOptions::new();
-        create.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            create.mode(0o600);
-        }
-        match create.open(store.0.join(DATABASE_FILE)) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        let mut connection = store.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let application: i32 =
-            transaction.pragma_query_value(None, "application_id", |row| row.get(0))?;
-        let version: i32 =
-            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if application == APPLICATION_ID && version == SCHEMA_VERSION {
-            return Ok(store);
-        }
-        let objects: usize =
-            transaction.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| row.get(0))?;
-        ensure!(
-            application == 0 && version == 0 && objects == 0,
-            "unrecognized admin database application or schema version"
-        );
-        transaction.execute_batch(include_str!("store/schema.sql"))?;
-        transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
-        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        transaction.commit()?;
-        Ok(store)
-    }
-
-    pub(super) fn directory(path: &Path) -> Result<PathBuf> {
-        let path = path
-            .canonicalize()
-            .context("opening local accounts directory")?;
-        ensure!(path.is_dir(), "local accounts path must be a directory");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            ensure!(
-                fs::metadata(&path)?.permissions().mode() & 0o077 == 0,
-                "local accounts directory must be private (mode 0700)"
-            );
-        }
-        Ok(path)
-    }
-
     pub(super) fn connection(&self) -> Result<Connection> {
-        let connection = Connection::open_with_flags(
-            self.0.join(DATABASE_FILE),
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )
-        .context("opening admin SQLite database")?;
-        connection.busy_timeout(Duration::from_secs(3))?;
-        connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = EXTRA;")?;
-        Ok(connection)
+        self.0.connection()
     }
 
     pub(super) fn generation_matches(&self, account: &str, generation: &str) -> Result<bool> {

@@ -18,6 +18,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
+use crate::database::Database;
 use crate::operator::{
     Approval, authorized, error, identity, request_key, valid_identity, valid_key,
     validate_approvals,
@@ -115,7 +116,11 @@ pub(super) struct Operations {
 }
 
 impl Operations {
-    pub(super) fn open(mut config: Config, ui_dir: &FsPath) -> Result<Arc<Self>> {
+    pub(super) fn open(
+        mut config: Config,
+        ui_dir: &FsPath,
+        database: &Database,
+    ) -> Result<Arc<Self>> {
         ensure!(
             !config.operators.is_empty()
                 && config
@@ -169,7 +174,7 @@ impl Operations {
             !config.jobs_dir.starts_with(ui_dir.canonicalize()?),
             "recovery jobs must be stored outside the UI directory"
         );
-        let store = Store::open(&config.jobs_dir)?;
+        let store = Store::open(database, &config.jobs_dir)?;
         Ok(Arc::new(Self {
             config,
             store: Mutex::new(store),

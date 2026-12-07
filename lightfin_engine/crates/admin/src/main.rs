@@ -1,4 +1,5 @@
 mod auth;
+mod database;
 mod markets;
 mod operator;
 mod recovery;
@@ -6,7 +7,7 @@ mod sources;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +23,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tower_http::services::ServeDir;
 
+use database::Database;
 use sources::{Checkpoint, ProjectionReport, VoterReading};
 
 #[derive(Parser)]
@@ -55,6 +57,7 @@ struct Config {
     voters: Vec<Voter>,
     #[serde(default)]
     projections: Vec<Projection>,
+    state_dir: Option<PathBuf>,
     market_administration: Option<markets::Config>,
     recovery: Option<recovery::Config>,
     local_accounts: Option<auth::Config>,
@@ -77,6 +80,22 @@ struct Projection {
 }
 
 impl Config {
+    fn open_database(&self, ui_dir: Option<&Path>) -> Result<Database> {
+        let dir = self
+            .state_dir
+            .as_deref()
+            .context("configure state_dir to use local accounts or recovery")?;
+        Database::open(dir, ui_dir)
+    }
+
+    fn open_account_database(&self) -> Result<Database> {
+        ensure!(
+            self.local_accounts.is_some(),
+            "configure local_accounts before provisioning users"
+        );
+        self.open_database(None)
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(!self.voters.is_empty(), "configure all Raft voters");
         let mut ids = HashSet::new();
@@ -182,15 +201,12 @@ async fn main() -> Result<()> {
     if let Some(command) = args.command {
         match command {
             Command::Bootstrap { account } => {
-                let local = config
-                    .local_accounts
-                    .context("configure local_accounts before provisioning users")?;
-                println!("{}", local.bootstrap(&account)?);
+                println!(
+                    "{}",
+                    auth::bootstrap(config.open_account_database()?, &account)?
+                );
             }
-            Command::Revoke { account } => config
-                .local_accounts
-                .context("configure local_accounts before provisioning users")?
-                .revoke(&account)?,
+            Command::Revoke { account } => auth::revoke(config.open_account_database()?, &account)?,
             Command::InitMarketAudit => config
                 .market_administration
                 .context("configure market_administration before provisioning its audit")?
@@ -205,21 +221,31 @@ async fn main() -> Result<()> {
         ui_dir.join("index.html").is_file(),
         "build the UI and pass its dist directory as --ui-dir"
     );
-    let auth = config
-        .local_accounts
-        .take()
-        .map(|config| {
-            ensure!(
-                args.bind.ip().is_loopback(),
-                "local accounts require a loopback bind behind an HTTPS proxy"
-            );
-            auth::Auth::open(config, &ui_dir)
-        })
-        .transpose()?;
-
+    let needs_database = config.local_accounts.is_some() || config.recovery.is_some();
+    ensure!(
+        !needs_database || args.bind.ip().is_loopback(),
+        "local accounts and recovery require a loopback bind behind a trusted proxy"
+    );
     let listener = TcpListener::bind(args.bind)
         .await
         .context("binding dashboard")?;
+    let (auth, recovery) = if needs_database {
+        let database = config.open_database(Some(&ui_dir))?;
+        let auth = config
+            .local_accounts
+            .take()
+            .map(|config| auth::Auth::open(config, database.clone()))
+            .transpose()?;
+        let recovery = config
+            .recovery
+            .take()
+            .map(|config| recovery::Operations::open(config, &ui_dir, &database))
+            .transpose()?;
+        (auth, recovery)
+    } else {
+        (None, None)
+    };
+
     let cache = Cache {
         current: Arc::default(),
         stale_after_ms: args.poll_seconds * 3_000,
@@ -242,17 +268,6 @@ async fn main() -> Result<()> {
     let worker = operations
         .clone()
         .map(|operations| tokio::spawn(operations.run()));
-    let recovery = config
-        .recovery
-        .take()
-        .map(|config| {
-            ensure!(
-                args.bind.ip().is_loopback(),
-                "recovery requires a loopback bind behind a trusted proxy"
-            );
-            recovery::Operations::open(config, &ui_dir)
-        })
-        .transpose()?;
     let recovery_worker = recovery
         .clone()
         .map(|operations| tokio::spawn(operations.run()));

@@ -22,7 +22,8 @@ impl Operations {
             let work = self.config.jobs_dir.join(format!("work-{id}"));
             let result = if !record.matches_config(&self.config) {
                 self.update(id, Phase::Failed, |job| {
-                    job.problem = Some("The recovery plan changed after submission.".into());
+                    job.problem =
+                        Some("The recovery configuration changed after submission.".into());
                 })
             } else if record.job.phase == Phase::Approved {
                 self.reopen(&record, &work).await

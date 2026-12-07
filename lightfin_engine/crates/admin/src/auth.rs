@@ -4,7 +4,6 @@ mod store;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +19,7 @@ use ml_dsa::{MlDsa65, Signature, Verifier, VerifyingKey};
 use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 
+use crate::database::Database;
 use crate::operator::{error, valid_identity};
 use store::{Account, Store, valid_invitation};
 
@@ -33,7 +33,6 @@ const RECOVERY_CODES: usize = 3;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
-    pub accounts_dir: PathBuf,
     origin: String,
     #[serde(default = "default_invitation_approvals")]
     invitation_approvals_required: usize,
@@ -43,14 +42,12 @@ fn default_invitation_approvals() -> usize {
     1
 }
 
-impl Config {
-    pub(super) fn bootstrap(&self, account: &str) -> Result<String> {
-        Store::open(&self.accounts_dir)?.bootstrap(account)
-    }
+pub(super) fn bootstrap(database: Database, account: &str) -> Result<String> {
+    Store(database).bootstrap(account)
+}
 
-    pub(super) fn revoke(&self, account: &str) -> Result<()> {
-        Store::open(&self.accounts_dir)?.revoke(account)
-    }
+pub(super) fn revoke(database: Database, account: &str) -> Result<()> {
+    Store(database).revoke(account)
 }
 
 pub(super) struct Auth {
@@ -136,7 +133,7 @@ struct AuthView {
 }
 
 impl Auth {
-    pub(super) fn open(config: Config, ui_dir: &Path) -> Result<Arc<Self>> {
+    pub(super) fn open(config: Config, database: Database) -> Result<Arc<Self>> {
         let origin: Uri = config.origin.parse()?;
         ensure!(
             origin.scheme_str() == Some("https")
@@ -149,16 +146,9 @@ impl Auth {
                 && config.origin == format!("https://{}", origin.authority().expect("authority")),
             "local account origin must be an HTTPS origin without a trailing slash"
         );
-        let accounts_dir = Store::directory(&config.accounts_dir)?;
-        let ui = ui_dir.canonicalize()?;
-        ensure!(
-            !accounts_dir.starts_with(&ui) && !ui.starts_with(&accounts_dir),
-            "local accounts must be stored outside the UI directory"
-        );
-        let store = Store::open(&accounts_dir)?;
         Ok(Arc::new(Self {
             origin: config.origin,
-            store,
+            store: Store(database),
             state: Mutex::default(),
             invitation_approvals_required: config.invitation_approvals_required,
         }))

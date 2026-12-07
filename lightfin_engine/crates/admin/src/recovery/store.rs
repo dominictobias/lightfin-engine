@@ -2,19 +2,15 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::{ApprovalStage, Config, Kind, Plan, reconcile::Reconciliation, valid_key};
+use crate::database::Database;
 use crate::operator::{Approvals, Decision};
 use crate::unix_ms;
-
-const DATABASE_FILE: &str = "recovery.sqlite";
-const APPLICATION_ID: i32 = 0x4c46_524a; // LFRJ
-const SCHEMA_VERSION: i32 = 1;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,12 +57,14 @@ pub(super) struct StoredJob {
     pub job: Arc<Job>,
     pub plan: Plan,
     recovery_binary: PathBuf,
+    jobs_dir: PathBuf,
 }
 
 impl StoredJob {
     pub(super) fn matches_config(&self, config: &Config) -> bool {
         config.plans.get(&self.job.plan) == Some(&self.plan)
             && config.recovery_binary == self.recovery_binary
+            && config.jobs_dir == self.jobs_dir
     }
 }
 
@@ -80,19 +78,17 @@ pub(super) struct Store {
     database: Connection,
     jobs: BTreeMap<String, StoredJob>,
     pub available: bool,
-    _lock: File,
+    _database_lock: File,
+    _workspace_lock: File,
 }
 
 impl Store {
-    pub(super) fn open(dir: &Path) -> Result<Self> {
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(".lock"))?;
-        lock.try_lock().context("locking recovery jobs directory")?;
-        let mut database = open_database(&dir.join(DATABASE_FILE))?;
+    pub(super) fn open(database: &Database, jobs_dir: &Path) -> Result<Self> {
+        let database_lock = lock(&database.directory().join("recovery.lock"))
+            .context("locking recovery job database")?;
+        let workspace_lock =
+            lock(&jobs_dir.join(".lock")).context("locking recovery jobs directory")?;
+        let mut database = database.connection()?;
         let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut jobs = load_jobs(&transaction)?;
         for record in jobs.values_mut() {
@@ -124,7 +120,8 @@ impl Store {
             database,
             jobs,
             available: true,
-            _lock: lock,
+            _database_lock: database_lock,
+            _workspace_lock: workspace_lock,
         })
     }
 
@@ -215,6 +212,7 @@ impl Store {
             }),
             plan,
             recovery_binary: config.recovery_binary.clone(),
+            jobs_dir: config.jobs_dir.clone(),
         })
     }
 
@@ -252,7 +250,7 @@ impl Store {
         }
         if !matches_config {
             return Err(Error::Conflict(
-                "The recovery plan has changed since this job was launched",
+                "The recovery configuration has changed since this job was launched",
             ));
         }
         let vote = Decision::now(operator);
@@ -296,43 +294,15 @@ impl Store {
     }
 }
 
-fn open_database(path: &Path) -> Result<Connection> {
-    let mut create = OpenOptions::new();
-    create.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        create.mode(0o600);
-    }
-    match create.open(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .context("opening recovery SQLite database")?;
-    database.busy_timeout(Duration::from_secs(3))?;
-    database.pragma_update(None, "synchronous", "EXTRA")?;
-    let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let application: i32 =
-        transaction.pragma_query_value(None, "application_id", |row| row.get(0))?;
-    let version: i32 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if (application, version) != (APPLICATION_ID, SCHEMA_VERSION) {
-        let objects: usize =
-            transaction.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| row.get(0))?;
-        ensure!(
-            application == 0 && version == 0 && objects == 0,
-            "unrecognized recovery database application or schema version"
-        );
-        transaction.execute_batch(
-            "CREATE TABLE recovery_jobs (id TEXT PRIMARY KEY, record TEXT NOT NULL)
-             STRICT, WITHOUT ROWID;",
-        )?;
-        transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
-        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    }
-    transaction.commit()?;
-    Ok(database)
+fn lock(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.try_lock()?;
+    Ok(file)
 }
 
 fn load_jobs(database: &Connection) -> Result<BTreeMap<String, StoredJob>> {

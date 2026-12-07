@@ -81,6 +81,35 @@ or recovery are enabled.
   `X-Lightfin-Operator` headers and set one with the authenticated identity.
   Supply your deployment's proxy credentials when running the API examples.
 
+### Store and back up admin state
+
+If you enable local accounts or recovery, create a private directory on
+durable storage owned by the admin service user with mode `0700`. Keep it
+outside the static UI directory. Add `state_dir` as a top-level property in
+`admin.json`.
+
+```json
+"state_dir": "/var/lib/lightfin-admin/state"
+```
+
+Lightfin stores accounts, invitations, and recovery job records and approvals
+together in `admin.sqlite`. Use SQLite's online backup command to back them
+up together. Choose a new destination for each backup and retain copies off
+the admin host alongside the associated recovery workspaces and archives.
+[SQLite backup documentation](https://sqlite.org/backup.html)
+
+```sh
+(umask 077; sqlite3 /var/lib/lightfin-admin/state/admin.sqlite \
+  ".backup '/srv/lightfin-backups/admin.sqlite'")
+```
+
+Stop the service before restoring the database into a clean state directory.
+Point `state_dir` to the restored directory and restore recovery workspaces to
+their original `jobs_dir` path. Review account revocations, key changes,
+invitation decisions, and recovery work that followed the backup before
+restarting. Queued or approved recovery jobs can run at startup. Back up the
+[market audit](#back-up-and-restore-the-market-audit) separately.
+
 ## Run the browser tests
 
 From `lightfin_engine/crates/admin/ui`, install dependencies and Chromium,
@@ -296,20 +325,17 @@ administrator bootstraps the first invitation administrator with the
 `lightfin-admin` CLI. That account can invite others from the dashboard.
 [Browser implementation status](https://github.com/WICG/webcrypto-modern-algos/issues/25)
 
-Mount a persistent SSD on the admin instance and create a private accounts
-directory owned by the admin service user with mode `0700`. Keep it outside
-the static UI directory. Lightfin creates `admin.sqlite` there for public
-keys, invitation hashes, and invitation history and votes. Sign-in
-challenges expire after two minutes and sessions expire after eight hours.
-A fresh sign-in replaces the account's previous session. An admin server
-restart requires all operators to sign in again.
+Configure the [shared admin state directory](#store-and-back-up-admin-state)
+for public keys, invitation hashes, and invitation history and votes.
+Sign-in challenges expire after two minutes and sessions expire after eight
+hours. A fresh sign-in replaces the account's previous session. An admin
+server restart requires all operators to sign in again.
 
 Add this top-level property to `admin.json`, using the exact HTTPS origin
 operators open in the browser, without a trailing slash.
 
 ```json
 "local_accounts": {
-  "accounts_dir": "/var/lib/lightfin-admin/accounts",
   "origin": "https://ops.example.com",
   "invitation_approvals_required": 2
 }
@@ -371,21 +397,6 @@ an abandoned invitation so a manager can submit a new request.
 lightfin-admin --config /etc/lightfin/admin.json revoke alice@example.com
 ```
 
-### Back up account data
-
-Use SQLite's online backup command for a consistent copy of the live
-database. Pick a new destination outside the UI directory and retain
-backups off the admin SSD. [SQLite backup documentation](https://sqlite.org/backup.html)
-
-```sh
-(umask 077; sqlite3 /var/lib/lightfin-admin/accounts/admin.sqlite \
-  ".backup '/srv/lightfin-backups/admin-accounts.sqlite'")
-```
-
-Stop the service before restoring into a clean accounts directory. Check
-for account revocations, key changes, and invitation decisions made after
-the backup before reopening access.
-
 ## Run recovery jobs
 
 Place the operator API and recovery worker on operations infrastructure. The
@@ -397,12 +408,12 @@ archives and install it at the path configured as `recovery_binary`.
 cargo build --locked --release -p lightfin-server --bin lightfin-recovery
 ```
 
-Provision a private, durable jobs directory outside the UI directory. Keep
-the archives, binaries, venue configs, and adapter executables under
-operations control. Use one admin instance per jobs directory. Lightfin
-stores job metadata and approvals in `recovery.sqlite` in that directory.
-Start with a fresh jobs directory when replacing a deployment that used
-per-job JSON files. Add a top-level `recovery` property to `admin.json`.
+Provision a private, durable jobs directory outside the UI directory for
+recovery workspaces and logs. Keep archives, binaries, venue configs, and
+adapter executables under operations control. Use one recovery worker per
+jobs directory and per shared admin database. Configure the
+[shared admin state directory](#store-and-back-up-admin-state) for job
+metadata and approvals, then add a top-level `recovery` property to `admin.json`.
 
 ```json
 "recovery": {
@@ -476,11 +487,9 @@ The two TSV files remain available for investigating
 differences. Run adapters under the operations service so its process
 manager can stop their subprocesses during shutdown.
 
-Job records persist across dashboard restarts. Back up `recovery.sqlite`
-with SQLite's online backup command and retain the associated workspaces
-and archives separately. A queued job can run on restart. An interrupted
-preparation job requires inspection of its workspace before submitting a new
-job. A job interrupted while reopening ingress is marked `ingress_uncertain`
+Job records persist across dashboard restarts. An interrupted preparation
+job requires inspection of its workspace before submitting a new job. A job
+interrupted while reopening ingress is marked `ingress_uncertain`
 and blocks further jobs for that plan.
 Verify the state of ingress on the operations infrastructure before
 resolving the cutover.

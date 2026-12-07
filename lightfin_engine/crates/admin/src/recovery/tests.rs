@@ -7,6 +7,12 @@ use axum::body::to_bytes;
 use super::store::Phase;
 use super::*;
 
+fn private_dir() -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?)
+}
+
 fn executable(path: &FsPath, source: &str) -> Result<()> {
     fs::write(path, source)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
@@ -133,11 +139,12 @@ async fn wait(ops: &Operations, id: &str, phase: Phase) -> Arc<Job> {
 
 #[tokio::test]
 async fn ingress_requires_matching_records_and_a_durable_authorized_approval() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = private_dir()?;
     let ui = tempfile::tempdir()?;
+    let database = Database::open(temp.path(), Some(ui.path()))?;
     let cfg = fixture(temp.path())?;
     let jobs = cfg.jobs_dir.clone();
-    let ops = Operations::open(cfg.clone(), ui.path())?;
+    let ops = Operations::open(cfg.clone(), ui.path(), &database)?;
     assert_eq!(
         submit(ops.clone(), "mismatch", "cluster").await.status(),
         StatusCode::ACCEPTED
@@ -188,7 +195,7 @@ async fn ingress_requires_matching_records_and_a_durable_authorized_approval() -
     worker.abort();
     let _ = worker.await;
     drop(ops);
-    let ops = Operations::open(cfg.clone(), ui.path())?;
+    let ops = Operations::open(cfg.clone(), ui.path(), &database)?;
     wait(&ops, "restore", Phase::AwaitingApproval).await;
     assert!(!workspace.join("ingress").exists());
     let approved = approve_as(ops.clone(), "restore", "approver").await;
@@ -203,7 +210,7 @@ async fn ingress_requires_matching_records_and_a_durable_authorized_approval() -
     assert_eq!(approval["phase"], "approved");
     assert!(!workspace.join("ingress").exists());
     drop(ops);
-    let ops = Operations::open(cfg, ui.path())?;
+    let ops = Operations::open(cfg, ui.path(), &database)?;
     let restored = wait(&ops, "restore", Phase::Approved).await;
     assert_eq!(serde_json::to_value(restored)?, approval);
     let worker = tokio::spawn(ops.clone().run());
@@ -222,10 +229,11 @@ async fn ingress_requires_matching_records_and_a_durable_authorized_approval() -
 
 #[tokio::test]
 async fn restart_recovers_interrupted_phases_and_preserves_job_ids() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = private_dir()?;
     let ui = tempfile::tempdir()?;
+    let database = Database::open(temp.path(), Some(ui.path()))?;
     let cfg = fixture(temp.path())?;
-    let ops = Operations::open(cfg.clone(), ui.path())?;
+    let ops = Operations::open(cfg.clone(), ui.path(), &database)?;
     for (id, plan, phase) in [
         ("projection", "projection", Phase::Replaying),
         ("restore", "cluster", Phase::ReopeningIngress),
@@ -238,7 +246,7 @@ async fn restart_recovers_interrupted_phases_and_preserves_job_ids() -> Result<(
     }
     drop(ops);
 
-    let ops = Operations::open(cfg, ui.path())?;
+    let ops = Operations::open(cfg, ui.path(), &database)?;
     {
         let store = ops.store.lock().unwrap();
         let projection = store.get("projection").ok().unwrap();
@@ -263,15 +271,52 @@ async fn restart_recovers_interrupted_phases_and_preserves_job_ids() -> Result<(
 }
 
 #[tokio::test]
-async fn recovery_stages_require_separate_votes_and_persist_partial_approval() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+async fn shared_database_backup_restores_accounts_and_recovery_jobs() -> Result<()> {
+    let temp = private_dir()?;
     let ui = tempfile::tempdir()?;
+    let backup = private_dir()?;
+    let database = Database::open(temp.path(), Some(ui.path()))?;
+    let mut cfg = fixture(temp.path())?;
+    cfg.approvals_required.restore_cluster = 1;
+    let ops = Operations::open(cfg.clone(), ui.path(), &database)?;
+    crate::auth::bootstrap(database.clone(), "manager")?;
+    assert_eq!(
+        submit(ops.clone(), "restore", "cluster").await.status(),
+        StatusCode::ACCEPTED
+    );
+
+    let mut other = cfg.clone();
+    other.jobs_dir = temp.path().join("other-jobs");
+    fs::create_dir(&other.jobs_dir)?;
+    assert!(Operations::open(other, ui.path(), &database).is_err());
+
+    let snapshot = backup.path().join("admin.sqlite");
+    database
+        .connection()?
+        .execute("VACUUM INTO ?1", [snapshot.to_str().unwrap()])?;
+    let restored = Database::open(backup.path(), Some(ui.path()))?;
+    assert!(Operations::open(cfg.clone(), ui.path(), &restored).is_err());
+    drop(ops);
+
+    crate::auth::revoke(restored.clone(), "manager")?;
+    let ops = Operations::open(cfg, ui.path(), &restored)?;
+    let job = ops.store.lock().unwrap().get("restore").ok().unwrap();
+    assert_eq!(job.phase, Phase::AwaitingLaunchApproval);
+    assert_eq!(job.launch_approval.required, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_stages_require_separate_votes_and_persist_partial_approval() -> Result<()> {
+    let temp = private_dir()?;
+    let ui = tempfile::tempdir()?;
+    let database = Database::open(temp.path(), Some(ui.path()))?;
     let mut cfg = fixture(temp.path())?;
     cfg.approvers.extend(["requester".into(), "second".into()]);
     cfg.approvals_required.restore_cluster = 2;
     cfg.approvals_required.reopen_ingress = 2;
     let jobs = cfg.jobs_dir.clone();
-    let ops = Operations::open(cfg.clone(), ui.path())?;
+    let ops = Operations::open(cfg.clone(), ui.path(), &database)?;
     let worker = tokio::spawn(ops.clone().run());
     let approve_launch_as = |ops, operator| {
         approve_launch(
@@ -316,7 +361,7 @@ async fn recovery_stages_require_separate_votes_and_persist_partial_approval() -
     drop(ops);
     // Lowering the configured requirements only affects new jobs.
     cfg.approvals_required = ApprovalRequirements::default();
-    let ops = Operations::open(cfg, ui.path())?;
+    let ops = Operations::open(cfg, ui.path(), &database)?;
     let worker = tokio::spawn(ops.clone().run());
     let job = wait(&ops, "restore", Phase::AwaitingLaunchApproval).await;
     assert_eq!(job.launch_approval.required, 2);
@@ -357,13 +402,14 @@ async fn recovery_stages_require_separate_votes_and_persist_partial_approval() -
 
 #[tokio::test]
 async fn zero_ingress_approvals_still_requires_successful_reconciliation() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = private_dir()?;
     let ui = tempfile::tempdir()?;
+    let database = Database::open(temp.path(), Some(ui.path()))?;
     let mut cfg = fixture(temp.path())?;
     cfg.approvers.clear();
     cfg.approvals_required.reopen_ingress = 0;
     let jobs = cfg.jobs_dir.clone();
-    let ops = Operations::open(cfg, ui.path())?;
+    let ops = Operations::open(cfg, ui.path(), &database)?;
     let worker = tokio::spawn(ops.clone().run());
 
     assert_eq!(
@@ -388,11 +434,12 @@ async fn zero_ingress_approvals_still_requires_successful_reconciliation() -> Re
 
 #[tokio::test]
 async fn projection_only_captures_when_no_retained_archive_is_configured() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = private_dir()?;
     let ui = tempfile::tempdir()?;
+    let database = Database::open(temp.path(), Some(ui.path()))?;
     let cfg = fixture(temp.path())?;
     let jobs = cfg.jobs_dir.clone();
-    let ops = Operations::open(cfg, ui.path())?;
+    let ops = Operations::open(cfg, ui.path(), &database)?;
     let worker = tokio::spawn(ops.clone().run());
     for (plan, expected_capture) in [("projection", true), ("retained", false)] {
         assert_eq!(

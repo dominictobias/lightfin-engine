@@ -39,3 +39,8 @@ CREATE TABLE invitation_approvals (
     at_ms INTEGER NOT NULL,
     UNIQUE (invitation_id, operator)
 ) STRICT;
+
+CREATE TABLE recovery_jobs (
+    id TEXT PRIMARY KEY,
+    record TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
