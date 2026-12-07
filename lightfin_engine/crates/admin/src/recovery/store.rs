@@ -1,15 +1,20 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::{ApprovalStage, Config, Kind, Plan, reconcile::Reconciliation, valid_key};
 use crate::operator::{Approvals, Decision};
 use crate::unix_ms;
+
+const DATABASE_FILE: &str = "recovery.sqlite";
+const APPLICATION_ID: i32 = 0x4c46_524a; // LFRJ
+const SCHEMA_VERSION: i32 = 1;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,11 +48,8 @@ pub(super) struct Job {
     kind: Kind,
     pub phase: Phase,
     requested: Decision,
-    #[serde(default)]
     pub launch_approval: Approvals,
     pub ingress_approval: Option<Approvals>,
-    #[serde(rename = "approved", skip_serializing)]
-    legacy_approval: Option<Decision>,
     updated_at_ms: u64,
     pub wal_sequence: Option<crate::Counter>,
     pub reconciliation: Option<Reconciliation>,
@@ -75,7 +77,7 @@ pub(super) enum Error {
 }
 
 pub(super) struct Store {
-    dir: PathBuf,
+    database: Connection,
     jobs: BTreeMap<String, StoredJob>,
     pub available: bool,
     _lock: File,
@@ -90,39 +92,11 @@ impl Store {
             .truncate(false)
             .open(dir.join(".lock"))?;
         lock.try_lock().context("locking recovery jobs directory")?;
-        let mut store = Self {
-            dir: dir.to_owned(),
-            jobs: BTreeMap::new(),
-            available: true,
-            _lock: lock,
-        };
-        for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.extension().is_none_or(|extension| extension != "json") {
-                continue;
-            }
-            let mut record: StoredJob = serde_json::from_reader(File::open(&path)?)
-                .with_context(|| format!("reading recovery job {}", path.display()))?;
-            let job = Arc::make_mut(&mut record.job);
-            ensure!(
-                valid_key(&job.id)
-                    && path.file_stem().and_then(|stem| stem.to_str()) == Some(&job.id),
-                "recovery job ID does not match its file"
-            );
-            if job.kind == Kind::RestoreCluster && job.ingress_approval.is_none() {
-                // Legacy restores had a single ingress gate and no launch gate.
-                let mut approval = Approvals::new(1);
-                if let Some(vote) = job.legacy_approval.take()
-                    && (job.phase != Phase::Approved || vote.operator != job.requested.operator)
-                {
-                    approval.decisions.push(vote);
-                }
-                if job.phase == Phase::Approved && !approval.ready() {
-                    job.phase = Phase::AwaitingApproval;
-                }
-                job.ingress_approval = Some(approval);
-            }
-            let interruption = match job.phase {
+        let mut database = open_database(&dir.join(DATABASE_FILE))?;
+        let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut jobs = load_jobs(&transaction)?;
+        for record in jobs.values_mut() {
+            let interruption = match record.job.phase {
                 Phase::Capturing
                 | Phase::Replaying
                 | Phase::RebuildingProjection
@@ -138,15 +112,20 @@ impl Store {
                 _ => None,
             };
             if let Some((phase, message)) = interruption {
+                let job = Arc::make_mut(&mut record.job);
                 job.phase = phase;
                 job.problem = Some(message.into());
                 job.updated_at_ms = unix_ms();
-                store.persist(&record)?;
+                persist(&transaction, record)?;
             }
-            store.jobs.insert(record.job.id.clone(), record);
         }
-        File::open(dir)?.sync_all()?;
-        Ok(store)
+        transaction.commit()?;
+        Ok(Self {
+            database,
+            jobs,
+            available: true,
+            _lock: lock,
+        })
     }
 
     pub(super) fn get(&self, id: &str) -> Result<Arc<Job>, Error> {
@@ -230,7 +209,6 @@ impl Store {
                 launch_approval,
                 ingress_approval: (kind == Kind::RestoreCluster)
                     .then(|| Approvals::new(config.approvals_required.reopen_ingress)),
-                legacy_approval: None,
                 wal_sequence: None,
                 reconciliation: None,
                 problem: None,
@@ -307,7 +285,7 @@ impl Store {
         if !self.available {
             return Err(Error::Unavailable);
         }
-        if let Err(error) = self.persist(&record) {
+        if let Err(error) = persist(&self.database, &record) {
             self.available = false;
             eprintln!("recovery job storage failed: {error:#}");
             return Err(Error::Unavailable);
@@ -316,16 +294,69 @@ impl Store {
         self.jobs.insert(job.id.clone(), record);
         Ok(job)
     }
+}
 
-    fn persist(&self, record: &StoredJob) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
-        let mut writer = BufWriter::new(file.as_file_mut());
-        serde_json::to_writer(&mut writer, record)?;
-        writer.flush()?;
-        drop(writer);
-        file.as_file().sync_all()?;
-        file.persist(self.dir.join(format!("{}.json", record.job.id)))?;
-        File::open(&self.dir)?.sync_all()?;
-        Ok(())
+fn open_database(path: &Path) -> Result<Connection> {
+    let mut create = OpenOptions::new();
+    create.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        create.mode(0o600);
     }
+    match create.open(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .context("opening recovery SQLite database")?;
+    database.busy_timeout(Duration::from_secs(3))?;
+    database.pragma_update(None, "synchronous", "EXTRA")?;
+    let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let application: i32 =
+        transaction.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: i32 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if (application, version) != (APPLICATION_ID, SCHEMA_VERSION) {
+        let objects: usize =
+            transaction.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| row.get(0))?;
+        ensure!(
+            application == 0 && version == 0 && objects == 0,
+            "unrecognized recovery database application or schema version"
+        );
+        transaction.execute_batch(
+            "CREATE TABLE recovery_jobs (id TEXT PRIMARY KEY, record TEXT NOT NULL)
+             STRICT, WITHOUT ROWID;",
+        )?;
+        transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    transaction.commit()?;
+    Ok(database)
+}
+
+fn load_jobs(database: &Connection) -> Result<BTreeMap<String, StoredJob>> {
+    let mut jobs = BTreeMap::new();
+    let mut statement = database.prepare("SELECT id, record FROM recovery_jobs")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let record: StoredJob = serde_json::from_str(row.get_ref(1)?.as_str()?)
+            .with_context(|| format!("reading recovery job {id}"))?;
+        ensure!(
+            valid_key(&id) && record.job.id == id,
+            "recovery job ID does not match its database key"
+        );
+        jobs.insert(id, record);
+    }
+    Ok(jobs)
+}
+
+fn persist(database: &Connection, record: &StoredJob) -> Result<()> {
+    database.execute(
+        "INSERT INTO recovery_jobs (id, record) VALUES (?1, ?2)
+         ON CONFLICT (id) DO UPDATE SET record = excluded.record",
+        params![record.job.id, serde_json::to_string(record)?],
+    )?;
+    Ok(())
 }

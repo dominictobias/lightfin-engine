@@ -131,21 +131,6 @@ async fn wait(ops: &Operations, id: &str, phase: Phase) -> Arc<Job> {
     .expect("worker did not reach expected phase")
 }
 
-fn write_legacy_approval(jobs: &FsPath, operator: &str) -> Result<()> {
-    let path = jobs.join("restore.json");
-    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-    let job = record["job"].as_object_mut().unwrap();
-    job.remove("launch_approval");
-    job.remove("ingress_approval");
-    job.insert("phase".into(), serde_json::json!("approved"));
-    job.insert(
-        "approved".into(),
-        serde_json::json!({ "operator": operator, "at_ms": 100 }),
-    );
-    fs::write(path, serde_json::to_vec(&record)?)?;
-    Ok(())
-}
-
 #[tokio::test]
 async fn ingress_requires_matching_records_and_a_durable_authorized_approval() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -203,7 +188,6 @@ async fn ingress_requires_matching_records_and_a_durable_authorized_approval() -
     worker.abort();
     let _ = worker.await;
     drop(ops);
-    write_legacy_approval(&jobs, "requester")?;
     let ops = Operations::open(cfg.clone(), ui.path())?;
     wait(&ops, "restore", Phase::AwaitingApproval).await;
     assert!(!workspace.join("ingress").exists());
@@ -219,8 +203,9 @@ async fn ingress_requires_matching_records_and_a_durable_authorized_approval() -
     assert_eq!(approval["phase"], "approved");
     assert!(!workspace.join("ingress").exists());
     drop(ops);
-    write_legacy_approval(&jobs, "approver")?;
     let ops = Operations::open(cfg, ui.path())?;
+    let restored = wait(&ops, "restore", Phase::Approved).await;
+    assert_eq!(serde_json::to_value(restored)?, approval);
     let worker = tokio::spawn(ops.clone().run());
     wait(&ops, "restore", Phase::Complete).await;
     assert_eq!(
@@ -232,6 +217,48 @@ async fn ingress_requires_matching_records_and_a_durable_authorized_approval() -
     assert_eq!(fs::read_to_string(workspace.join("ingress"))?, "opened\n");
     worker.abort();
     let _ = worker.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_recovers_interrupted_phases_and_preserves_job_ids() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let ui = tempfile::tempdir()?;
+    let cfg = fixture(temp.path())?;
+    let ops = Operations::open(cfg.clone(), ui.path())?;
+    for (id, plan, phase) in [
+        ("projection", "projection", Phase::Replaying),
+        ("restore", "cluster", Phase::ReopeningIngress),
+    ] {
+        assert_eq!(
+            submit(ops.clone(), id, plan).await.status(),
+            StatusCode::ACCEPTED
+        );
+        assert!(ops.store.lock().unwrap().update(id, phase, |_| {}).is_ok());
+    }
+    drop(ops);
+
+    let ops = Operations::open(cfg, ui.path())?;
+    {
+        let store = ops.store.lock().unwrap();
+        let projection = store.get("projection").ok().unwrap();
+        assert_eq!(projection.phase, Phase::Failed);
+        assert!(projection.problem.is_some());
+        let restore = store.get("restore").ok().unwrap();
+        assert_eq!(restore.phase, Phase::IngressUncertain);
+        assert!(restore.problem.is_some());
+        assert!(store.next().is_none());
+    }
+    let retry = submit(ops.clone(), "restore", "cluster").await;
+    assert_eq!(retry.status(), StatusCode::ACCEPTED);
+    let retry: serde_json::Value =
+        serde_json::from_slice(&to_bytes(retry.into_body(), 4096).await?)?;
+    assert_eq!(retry["id"], "restore");
+    assert_eq!(retry["phase"], "ingress_uncertain");
+    assert_eq!(
+        submit(ops, "new-restore", "cluster").await.status(),
+        StatusCode::CONFLICT
+    );
     Ok(())
 }
 

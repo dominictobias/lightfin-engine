@@ -376,8 +376,10 @@ cargo build --locked --release -p lightfin-server --bin lightfin-recovery
 
 Provision a private, durable jobs directory outside the UI directory. Keep
 the archives, binaries, venue configs, and adapter executables under
-operations control. Use one admin instance per jobs directory. Add a
-top-level `recovery` property to `admin.json`.
+operations control. Use one admin instance per jobs directory. Lightfin
+stores job metadata and approvals in `recovery.sqlite` in that directory.
+Start with a fresh jobs directory when replacing a deployment that used
+per-job JSON files. Add a top-level `recovery` property to `admin.json`.
 
 ```json
 "recovery": {
@@ -451,10 +453,12 @@ The two TSV files remain available for investigating
 differences. Run adapters under the operations service so its process
 manager can stop their subprocesses during shutdown.
 
-Job records persist across dashboard restarts. A queued job can run on
-restart. An interrupted preparation job requires inspection of its
-workspace before submitting a new job. A job interrupted while reopening
-ingress is marked `ingress_uncertain` and blocks further jobs for that plan.
+Job records persist across dashboard restarts. Back up `recovery.sqlite`
+with SQLite's online backup command and retain the associated workspaces
+and archives separately. A queued job can run on restart. An interrupted
+preparation job requires inspection of its workspace before submitting a new
+job. A job interrupted while reopening ingress is marked `ingress_uncertain`
+and blocks further jobs for that plan.
 Verify the state of ingress on the operations infrastructure before
 resolving the cutover.
 
