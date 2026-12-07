@@ -37,6 +37,49 @@ the archive. Use venue receipts and a projection at a matching WAL cursor
 to track the gap between the archive and the latest known committed commands.
 A missing or invalid entry within the committed suffix aborts the copy.
 
+### Schedule off-cluster retention
+
+Install the matching engine and recovery binaries under an immutable release
+ID on the vault. On a systemd operations host, mount the off-cluster vault at
+`/mnt/lightfin-vault` and give the `lightfin-retention` service account access
+to it and to the deployment's capture mechanism. Install
+[`lightfin-retention.service`](../deploy/systemd/lightfin-retention.service)
+and [`lightfin-retention.timer`](../deploy/systemd/lightfin-retention.timer)
+in `/etc/systemd/system/`. The example runs every 15 minutes. Set the cadence
+to account for how long a capture takes and how far the voter's persisted
+commit hint can lag the venue's independent records.
+
+Install `/usr/local/libexec/lightfin-capture` as the deployment's capture
+adapter. It receives the vault path as its only argument. It should acquire
+a stable voter image and identify the matching venue config, release, and
+voter IDs at the archive's recovery point, including any active replacement
+flags. Keep the image stable for the full command, then release it. The
+adapter should return failure if any part of retention fails. For example,
+once the adapter has prepared those inputs, run:
+
+```sh
+"$recovery" retain --source "$image" --vault "$1" --config "$venue_config" \
+  --topology "$voter_record" --release-id "$release_id"
+```
+
+The command publishes an `archive-*` directory and logs its path. Each
+directory contains `wal/` for `copy` and `report`, the retained `venue.toml`
+and `voters.txt`, and `manifest.json` with the checkpoint index, recovery
+index, and release ID. Vault readers should use only published `archive-*`
+directories. Retain matching releases as long as any archive references
+them. Apply age and capacity policies on the vault to published archives.
+
+Start the service once and check its journal and the published manifest
+before enabling the timer. Track the newest successful archive and its
+recovery index against independent venue records.
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl start lightfin-retention.service
+sudo journalctl -u lightfin-retention.service -n 20 --no-pager
+sudo systemctl enable --now lightfin-retention.timer
+```
+
 ## Restore and reconcile
 
 Keep venue ingress and live feed consumers disconnected. Fence the old voters
@@ -74,6 +117,17 @@ epochs. Verify a healthy leader and a committed term barrier beyond the
 archived index. Reconcile gateway sequencers and projection cursors against
 the verified history, then reopen ingress and resume feed consumers with
 operator approval.
+
+### Measure the deployed drill
+
+Record the simulated loss time, the selected archive's recovery index, and
+the venue's independently recorded last committed index at loss. Record the
+age of the archived recovery point using the venue's timestamps, and count
+committed commands after the recovery point from the venue records. Raft
+indexes also count internal entries, so the index gap alone does not give
+the command count. Measure elapsed time from simulated loss to the verified
+replacement cluster and through the authorized reopening of ingress. Save
+these measurements and the venue reconciliation alongside the drill record.
 
 ## Run the local drill
 

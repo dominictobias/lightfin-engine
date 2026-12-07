@@ -1,0 +1,13 @@
+[Unit]
+Description=Retain a committed Lightfin recovery point
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/mnt/lightfin-vault
+AssertPathIsMountPoint=/mnt/lightfin-vault
+
+[Service]
+Type=oneshot
+User=lightfin-retention
+Group=lightfin-retention
+UMask=0077
+ExecStart=/usr/local/libexec/lightfin-capture /mnt/lightfin-vault

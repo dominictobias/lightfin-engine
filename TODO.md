@@ -2,9 +2,10 @@
 
 ## Correctness and recovery
 
-- **Roll out off-cluster retention and drill the deployed environment.**
-  Schedule captures on operations infrastructure and measure the recovery
-  point and time using the venue's independent reconciliation records.
+- **Enable scheduled off-cluster retention and drill the deployed environment.**
+  Install the retention timer with the venue's capture adapter on operations
+  infrastructure. Measure the recovery point and time using the venue's
+  independent reconciliation records.
   Follow the [cluster recovery runbook](lightfin_engine/docs/cluster-recovery.md).
 
 ## Admin UI
