@@ -42,20 +42,17 @@ A missing or invalid entry within the committed suffix aborts the copy.
 Install the matching engine and recovery binaries under an immutable release
 ID on the vault. On a systemd operations host, mount the off-cluster vault at
 `/mnt/lightfin-vault` and give the `lightfin-retention` service account access
-to it and to the deployment's capture mechanism. Install
-[`lightfin-retention.service`](../deploy/systemd/lightfin-retention.service)
-and [`lightfin-retention.timer`](../deploy/systemd/lightfin-retention.timer)
-in `/etc/systemd/system/`. The example runs every 15 minutes. Set the cadence
-to account for how long a capture takes and how far the voter's persisted
-commit hint can lag the venue's independent records.
+to it and to the deployment's capture mechanism. The timer runs every
+15 minutes by default. Use a systemd drop-in to set a cadence that accounts
+for capture duration and how far the voter's persisted commit hint can lag
+the venue's independent records.
 
-Install `/usr/local/libexec/lightfin-capture` as the deployment's capture
-adapter. It receives the vault path as its only argument. It should acquire
-a stable voter image and identify the matching venue config, release, and
-voter IDs at the archive's recovery point, including any active replacement
-flags. Keep the image stable for the full command, then release it. The
-adapter should return failure if any part of retention fails. For example,
-once the adapter has prepared those inputs, run:
+Prepare the deployment's executable capture adapter. It receives the vault
+path as its only argument. It should acquire a stable voter image and identify
+the matching venue config, release, and voter IDs at the archive's recovery
+point, including any active replacement flags. Keep the image stable for the
+full command, then release it. The adapter should return failure if any part
+of retention fails. Once the adapter has prepared those inputs, run:
 
 ```sh
 "$recovery" retain --source "$image" --vault "$1" --config "$venue_config" \
@@ -71,16 +68,18 @@ Vault readers should use only published `archive-*` directories. Retain
 matching releases as long as any archive references them. Apply age and
 capacity policies on the vault to published archives.
 
-Start the service once and check its journal and the published manifest
-before enabling the timer. Track the newest successful archive and its
-recovery index against independent venue records.
+From `lightfin_engine/` on the operations host, install the adapter and timer.
+The installer runs one capture successfully before enabling the schedule.
 
 ```sh
-sudo systemctl daemon-reload
-sudo systemctl start lightfin-retention.service
-sudo journalctl -u lightfin-retention.service -n 20 --no-pager
-sudo systemctl enable --now lightfin-retention.timer
+sudo ./deploy/install-systemd.sh retention ./lightfin-capture
 ```
+
+Put `--stage-only` before `retention` if you need to grant the service account
+access or set a timer override first. Repeat the command without the flag to
+run the first capture and enable the schedule. Check the journal for
+`lightfin-retention.service` and the published manifest, then track the newest
+successful archive and its recovery index against independent venue records.
 
 ## Restore and reconcile
 

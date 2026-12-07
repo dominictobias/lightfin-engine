@@ -278,30 +278,16 @@ LIGHTFIN_NODE_3_IP=192.0.2.13
 
 Build `lightfin` with `cargo build --locked --release -p lightfin-server`
 from `lightfin_engine/` on a compatible Linux build host with `protoc`.
-On each voter, create the system account if needed and check the mount
-before assigning ownership. Stage the built binary, venue TOML, and
-`cluster.env` alongside the checkout for the following install commands.
+On each voter, stage the executable binary, `venue.toml`, and `cluster.env`
+in `lightfin_engine/`. Run the installer with that host's assigned ID.
 
 ```sh
-getent passwd lightfin >/dev/null || sudo useradd --system --user-group --no-create-home lightfin
-mountpoint -q /var/lib/lightfin && sudo chown lightfin:lightfin /var/lib/lightfin
+sudo ./deploy/install-systemd.sh voter 1 ./lightfin ./venue.toml ./cluster.env
 ```
 
-Continue after the mount and ownership check succeeds. Run from
-`lightfin_engine/` on the assigned host, setting `node` to its voter ID.
-Install exactly one of the three files as `lightfin.service`.
-
-```sh
-node=1
-sudo install -d -m 0755 /etc/lightfin
-sudo install -m 0644 ./cluster.env /etc/lightfin/cluster.env
-sudo install -m 0644 ./venue.toml /etc/lightfin/venue.toml
-sudo install -m 0755 ./lightfin /usr/local/bin/lightfin
-sudo install -m 0644 "deploy/systemd/lightfin-node${node}.service" /etc/systemd/system/lightfin.service
-sudo systemd-analyze verify /etc/systemd/system/lightfin.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now lightfin.service
-```
+The installer checks the WAL mount, prepares the service account, and verifies
+and enables `lightfin.service`. Use systemd drop-ins for host overrides and
+follow the [rolling upgrade procedure](#rolling-upgrade) on live clusters.
 
 Raft elects a leader once a quorum is online. Each unit uses `--sync-level data`
 and retries process exits after two seconds. A sixth start within 60 seconds

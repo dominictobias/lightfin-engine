@@ -49,9 +49,3 @@ for the implemented maker traversal, event fan-out, and WAL payload limits.
 
 The per-core `Engine::submit` rate bounds the single writer. Scaling beyond
 that rate means **sharding by market** across engine instances.
-
-## Convenience / dev-ops simplifications
-
-- Simplify setup and deployment into as few commands as possible. Reduce the
-  operational documentation needed without adding services or overhead to
-  the engine.
