@@ -132,6 +132,48 @@ the command count. Measure elapsed time from simulated loss to the verified
 replacement cluster and through the authorized reopening of ingress. Save
 these measurements and the venue reconciliation alongside the drill record.
 
+## EC2 drill on 7 December 2026
+
+Three Amazon Linux 2023 voters ran in `us-east-1a` with data sync. The
+operations host in `us-east-1b` mounted a separate encrypted EBS vault
+containing release `e51f9d5`. The systemd retention adapter briefly stopped
+follower 2, copied its WAL through SSH, and restarted it while the other
+two voters retained quorum. The drill timer used a ten-second initial
+delay and a twelve-second repeat interval. The timer's first run published
+the selected archive at 16:57:20 UTC, after the installer had published
+an initial archive through index 3.
+
+The test venue saved its command bytes, receipts, and receipt timestamps
+in a journal outside the vault. It placed a sell order for 4 BTC at USD
+100 and then bought 1.5 BTC at that price. The scheduled archive contained
+checkpoint 3 and the committed fill in the suffix at index 4.
+
+| Measurement | Result |
+| --- | --- |
+| Simulated loss, after stopping all three source voters | 16:57:43.621 UTC |
+| Archive recovery index and last venue commit at loss | 4 and 4 |
+| Age of recovery point, measured from the fill receipt at 16:57:09.917 UTC | 33.704 s |
+| Venue-acknowledged commands beyond the recovery point | 0 |
+| Time to verify the replacement cluster | 63.099 s |
+| Time to reopen test ingress and commit its first new command | 63.115 s |
+
+The archive and all three replacement seeds matched these independently
+derived venue rows.
+
+```text
+wal_sequence	4
+order	7:101	44	1	sell	10000000000	250000000	3
+gateway	7	1
+gateway	8	1
+```
+
+The recovery times include launching the three replacement instances after
+the loss. The replacements used fresh data directories and a separate
+Raft security group. All three voters applied the term-2 barrier at index
+5. Retrying gateway 8 sequence 1 returned the original fill receipt
+byte-for-byte. Gateway 8 then committed sequence 2 at index 6. The drill
+used synthetic orders and the environment was dismantled after verification.
+
 ## Run the local drill
 
 ```sh

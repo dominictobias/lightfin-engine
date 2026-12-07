@@ -1,13 +1,5 @@
 # TODO
 
-## Correctness and recovery
-
-- **Enable scheduled off-cluster retention and drill the deployed environment.**
-  Install the retention timer with the venue's capture adapter on operations
-  infrastructure. Measure the recovery point and time using the venue's
-  independent reconciliation records.
-  Follow the [cluster recovery runbook](lightfin_engine/docs/cluster-recovery.md).
-
 ## Venue SDKs
 
 - **Defer additional venue SDKs until the venue-facing APIs stabilize.** Other
