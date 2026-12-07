@@ -1024,6 +1024,7 @@ dependencies = [
  "lightfin-engine",
  "lightfin-transport",
  "lightfin-wal",
+ "serde",
  "serde_json",
  "signal-hook",
  "tempfile",

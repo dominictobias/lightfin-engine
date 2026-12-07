@@ -6,9 +6,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use engine::{Engine, EngineConfig, VenueConfig};
+use serde::{Deserialize, Serialize};
 
 const ARCHIVE_WAL: &str = "wal";
 const ARCHIVE_MANIFEST: &str = "manifest.json";
+
+#[derive(Deserialize, Serialize)]
+struct ArchiveManifest {
+    checkpoint_index: String,
+    recovery_index: String,
+    release_id: String,
+}
 
 #[derive(Parser)]
 #[command(about = "Archive and reconcile a committed Lightfin Raft checkpoint offline")]
@@ -120,15 +128,44 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn source_wal(source: PathBuf) -> anyhow::Result<PathBuf> {
-    let manifest = source.join(ARCHIVE_MANIFEST);
-    if manifest
-        .try_exists()
-        .with_context(|| format!("checking {}", manifest.display()))?
-    {
-        Ok(source.join(ARCHIVE_WAL))
-    } else {
-        Ok(source)
-    }
+    let manifest_path = source.join(ARCHIVE_MANIFEST);
+    let bytes = match fs::read(&manifest_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(source),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", manifest_path.display()));
+        }
+    };
+    let manifest: ArchiveManifest = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing {}", manifest_path.display()))?;
+    let checkpoint = manifest
+        .checkpoint_index
+        .parse::<u64>()
+        .context("invalid archive checkpoint index")?;
+    let recovery = manifest
+        .recovery_index
+        .parse::<u64>()
+        .context("invalid archive recovery index")?;
+    anyhow::ensure!(
+        checkpoint > 0 && recovery >= checkpoint,
+        "invalid archive index range {checkpoint}..={recovery}"
+    );
+    anyhow::ensure!(
+        !manifest.release_id.is_empty(),
+        "archive release ID is empty"
+    );
+
+    let wal_dir = source.join(ARCHIVE_WAL);
+    let actual_checkpoint =
+        wal::latest_snapshot_seq(&wal_dir).context("reading archive checkpoint index")?;
+    let actual_recovery = wal::read_hard_state(&wal_dir)
+        .context("reading archive hard state")?
+        .commit;
+    anyhow::ensure!(
+        actual_checkpoint == Some(checkpoint) && actual_recovery == recovery,
+        "archive manifest does not match WAL: expected checkpoint {checkpoint} and recovery index {recovery}, found checkpoint {actual_checkpoint:?} and recovery index {actual_recovery}",
+    );
+    Ok(wal_dir)
 }
 
 fn retain(
@@ -158,11 +195,11 @@ fn retain(
     let mut manifest = File::create(stage.path().join(ARCHIVE_MANIFEST))?;
     serde_json::to_writer_pretty(
         &mut manifest,
-        &serde_json::json!({
-            "checkpoint_index": checkpoint.to_string(),
-            "recovery_index": commit.to_string(),
-            "release_id": release_id,
-        }),
+        &ArchiveManifest {
+            checkpoint_index: checkpoint.to_string(),
+            recovery_index: commit.to_string(),
+            release_id: release_id.to_owned(),
+        },
     )?;
     writeln!(manifest)?;
     manifest.sync_all()?;

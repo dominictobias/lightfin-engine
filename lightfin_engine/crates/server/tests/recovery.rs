@@ -126,4 +126,30 @@ max_price_levels = 16
         );
         assert_eq!(report, expected, "{}", source.display());
     }
+
+    // A lower commit hint would otherwise yield a valid but older seed.
+    let archived_wal = archive.join("wal");
+    let mut archived_state = wal::read_hard_state(&archived_wal).unwrap();
+    archived_state.commit = checkpoint;
+    wal::write_hard_state(&archived_wal, archived_state).unwrap();
+
+    let rejected_seed = root.path().join("rejected-seed");
+    for (command, flag, path) in [
+        ("copy", "--output", rejected_seed.clone()),
+        ("report", "--config", archive.join("venue.toml")),
+    ] {
+        let output = Command::new(binary)
+            .args([command, "--source"])
+            .arg(&archive)
+            .arg(flag)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{command} accepted an older WAL");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("archive manifest does not match WAL")
+        );
+    }
+    assert!(!rejected_seed.exists());
 }

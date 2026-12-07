@@ -65,10 +65,11 @@ once the adapter has prepared those inputs, run:
 The command publishes an `archive-*` directory and logs its path. Pass that
 directory to `copy` or `report` with `--source`. Each archive contains `wal/`,
 the retained `venue.toml` and `voters.txt`, and `manifest.json` with the
-checkpoint index, recovery index, and release ID. Vault readers should use
-only published `archive-*` directories. Retain matching releases as long as
-any archive references them. Apply age and capacity policies on the vault to
-published archives.
+checkpoint index, recovery index, and release ID. `copy` and `report` verify
+the manifest's checkpoint and recovery indexes against the archived WAL.
+Vault readers should use only published `archive-*` directories. Retain
+matching releases as long as any archive references them. Apply age and
+capacity policies on the vault to published archives.
 
 Start the service once and check its journal and the published manifest
 before enabling the timer. Track the newest successful archive and its
