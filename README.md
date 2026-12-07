@@ -14,6 +14,32 @@ Lightfin matches orders and publishes replayable executions for spot and derivat
 
 The venue gateway handles user authentication, rate limits, and any public REST, WebSocket, or FIX API. [Gateway protocol](lightfin_engine/docs/protocol.md)
 
+## System architecture
+
+```mermaid
+flowchart TB
+    venue["Venue gateway<br/>REST, WebSocket, FIX"]
+
+    subgraph trading["Availability Zone A · Three-node Lightfin cluster"]
+        leader["Engine voter<br/>Current leader"]
+        follower1["Engine voter<br/>Follower"]
+        follower2["Engine voter<br/>Follower"]
+        leader <-->|Raft over TCP| follower1
+        leader <-->|Raft over TCP| follower2
+    end
+
+    subgraph recovery["Availability Zone B · Operations and recovery"]
+        ops["Operations host<br/>Lightfin Admin<br/>Scheduled retention"]
+        vault[("Recovery vault<br/>Checkpoints and committed WAL")]
+        ops <-->|Publish and read archives| vault
+    end
+
+    venue <-->|"SBE over UDP<br/>Commands, committed acks and feeds"| leader
+    follower1 -.->|Point-in-time voter image| ops
+```
+
+The Availability Zone layout follows the EC2 recovery drill. The leader waits for a two-voter quorum before sending acknowledgements or publishing feed events. Lightfin Admin polls all three voters. After cluster loss, operators restore from a verified vault archive and reconcile the recovered state against the venue's records. [Raft replication](lightfin_engine/docs/replication.md) · [Cluster-loss recovery](lightfin_engine/docs/cluster-recovery.md)
+
 ## Measured on Amazon EC2
 
 The 2 December 2026 benchmarks ran on three `c6id.2xlarge` instances in one cluster placement group in `us-east-1a`, with local NVMe WAL storage and checkpoints every two seconds. The load generator ran on the leader and alternated resting limit orders with orders that fully filled them. It measured throughput and latency from command acknowledgements after inter-host Raft quorum commit.
