@@ -36,15 +36,17 @@ struct Args {
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=300))]
     poll_seconds: u64,
     #[command(subcommand)]
-    command: Option<AccountCommand>,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
-enum AccountCommand {
+enum Command {
     /// Create the first invitation administrator.
     Bootstrap { account: String },
     /// Revoke the account's keys and active session.
     Revoke { account: String },
+    /// Create an audit database for an unused market administration gateway.
+    InitMarketAudit,
 }
 
 #[derive(Deserialize)]
@@ -178,12 +180,21 @@ async fn main() -> Result<()> {
         .with_context(|| format!("reading {}", args.config.display()))?;
     config.validate()?;
     if let Some(command) = args.command {
-        let local = config
-            .local_accounts
-            .context("configure local_accounts before provisioning users")?;
         match command {
-            AccountCommand::Bootstrap { account } => println!("{}", local.bootstrap(&account)?),
-            AccountCommand::Revoke { account } => local.revoke(&account)?,
+            Command::Bootstrap { account } => {
+                let local = config
+                    .local_accounts
+                    .context("configure local_accounts before provisioning users")?;
+                println!("{}", local.bootstrap(&account)?);
+            }
+            Command::Revoke { account } => config
+                .local_accounts
+                .context("configure local_accounts before provisioning users")?
+                .revoke(&account)?,
+            Command::InitMarketAudit => config
+                .market_administration
+                .context("configure market_administration before provisioning its audit")?
+                .provision_audit()?,
         }
         return Ok(());
     }

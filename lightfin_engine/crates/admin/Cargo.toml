@@ -18,8 +18,6 @@ ml-dsa = { version = "0.1.2", default-features = false }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "fallible_uint"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["fs", "net", "process", "signal"] }
 tower-http = { version = "0.7.1", features = ["fs"] }
-
-[dev-dependencies]
-tempfile = { workspace = true }

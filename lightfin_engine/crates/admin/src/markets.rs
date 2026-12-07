@@ -26,10 +26,21 @@ use audit::{Audit, Receipt, Submission};
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
     gateway_id: u32,
-    audit_file: PathBuf,
+    audit_database: PathBuf,
     operators: HashSet<String>,
     #[serde(default)]
     approvals_required: ApprovalRequirements,
+}
+
+impl Config {
+    pub(super) fn provision_audit(&self) -> Result<()> {
+        Audit::provision(&self.audit_database, self.gateway_id).with_context(|| {
+            format!(
+                "provisioning market audit {}",
+                self.audit_database.display()
+            )
+        })
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -169,7 +180,7 @@ impl Action {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct Committed {
     wal_sequence: Counter,
     #[serde(flatten)]
@@ -211,8 +222,8 @@ impl Operations {
         ] {
             validate_approvals(action, required, &config.operators, &config.operators)?;
         }
-        let audit = Audit::open(&config.audit_file, config.gateway_id)
-            .with_context(|| format!("opening market audit {}", config.audit_file.display()))?;
+        let audit = Audit::open(&config.audit_database, config.gateway_id)
+            .with_context(|| format!("opening market audit {}", config.audit_database.display()))?;
         Ok(Arc::new(Self {
             gateway_id: config.gateway_id,
             operators: config.operators,

@@ -167,23 +167,24 @@ source_ips = ["10.0.2.15"]
 permissions = ["market_administration"]
 ```
 
-Provision a new empty audit file owned by the dashboard service user on
-durable operations storage. This shell command fails if the file already
-exists.
-
-```sh
-(set -C; umask 077; : > /var/lib/lightfin-admin/market-audit.jsonl)
-```
-
 Add this top-level property to `admin.json`.
 
 ```json
 "market_administration": {
   "gateway_id": 49,
-  "audit_file": "/var/lib/lightfin-admin/market-audit.jsonl",
+  "audit_database": "/var/lib/lightfin-admin/market-audit.sqlite",
   "operators": ["alice@example.com", "bob@example.com", "carol@example.com"],
   "approvals_required": {"list": 1, "pause": 0, "resume": 1, "retire": 2}
 }
+```
+
+For an unused gateway, create the audit database as the dashboard service
+user before starting the dashboard. Place it on writable, durable operations
+storage outside the static UI directory. The command fails if the configured
+path already exists.
+
+```sh
+lightfin-admin --config /etc/lightfin/admin.json init-market-audit
 ```
 
 The API grants writes and audit access to identities in `operators`. Use
@@ -255,13 +256,36 @@ curl --fail-with-body https://ops.example.com/api/markets/actions/maintenance-84
 
 The service records the authenticated identity, action and gateway sequence
 before transmission. It retries one pending action across voters using the
-same gateway sequence, then appends the committed outcome and WAL sequence
-to the audit. Keep one audit writer and one gateway ID for this stream.
-Preserve the audit with the gateway across restarts. If the file is lost or
-the engine reports an expired receipt or a sequence mismatch, reconcile the
-pending action against the committed history before provisioning a fresh
-stream. A pending action blocks later submissions until its outcome is
-known.
+same gateway sequence, then commits the outcome and WAL sequence to the
+audit database. A pending action blocks later submissions until its outcome
+is known. Keep one audit writer and preserve the database with its gateway
+ID across restarts.
+
+### Back up and restore the market audit
+
+Use SQLite's online backup command to capture the gateway ID, submissions,
+approvals, and receipts together. Use a new destination for each backup and
+retain copies off the admin host.
+
+```sh
+(umask 077; sqlite3 /var/lib/lightfin-admin/market-audit.sqlite \
+  ".backup '/srv/lightfin-backups/market-audit.sqlite'")
+```
+
+Stop the dashboard and fence the market administration gateway before a
+restore. Restore the backup in a clean directory owned by the dashboard
+service user and set `audit_database` to the restored file. Keep the original
+`gateway_id`. Before reopening the gateway, verify that the backup includes
+all acknowledged submissions and approvals and that its receipts agree with
+the engine's committed history. The dashboard resumes any approved pending
+action with its original gateway sequence. If the engine already committed
+it, the engine returns the retained receipt. Requests with saved receipts
+replay by their original idempotency keys.
+
+Keep the gateway fenced if the backup is stale, the audit is missing, or
+the engine reports an expired receipt or sequence mismatch. Reconcile the
+audit and pending action against committed engine history before resuming
+the stream. Provision an empty database only for a fresh gateway ID.
 
 ## Use local operator accounts
 
@@ -360,8 +384,7 @@ backups off the admin SSD. [SQLite backup documentation](https://sqlite.org/back
 
 Stop the service before restoring into a clean accounts directory. Check
 for account revocations, key changes, and invitation decisions made after
-the backup before reopening access. Back up the market audit and recovery
-job storage through their existing operations procedures as well.
+the backup before reopening access.
 
 ## Run recovery jobs
 

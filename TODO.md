@@ -22,10 +22,8 @@ and monitor recovery jobs, and approve reopening ingress after a restore.
 
 The admin server supports per-action approval counts for market lifecycle,
 recovery launches, and ingress reopening. SQLite stores local accounts,
-invitation history and votes, and recovery job metadata on the admin instance.
-
-- **Migrate the market audit separately.** Preserve gateway sequences,
-  pending commands, and receipt replay across cutover and backup restores.
+invitation history and votes, recovery job metadata, and the market audit on
+the admin instance.
 
 ## Venue SDKs
 
