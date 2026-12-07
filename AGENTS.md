@@ -1,4 +1,4 @@
-- Make breaking changes without backwards compat until this notice is removed
+- Make breaking changes without backwards compat. Do no write migrations. Until this notice is removed.
 - HFT trading engine but every transition is a durable, ACID, idempotent state change with replayability. As such low level considerations: avoid allocation in hot path, consider most optimal data structures, avoid serialization and copy where possible etc
 - Lightfin will sit behind a public facing API that the venue creates themselves (REST/Websocket/FIX).
 - Exercise your own common sense when picking up a task; don't do something if it doesn't make sense or there's a better way.
