@@ -8,12 +8,6 @@
   independent reconciliation records.
   Follow the [cluster recovery runbook](lightfin_engine/docs/cluster-recovery.md).
 
-## Admin UI
-
-- **Deploy the admin service on the venue's operations host.** Follow the
-  [dashboard deployment instructions](lightfin_engine/docs/admin-dashboard.md#install-on-an-operations-host)
-  and verify voter health and recovery plan access through the proxy.
-
 ## Venue SDKs
 
 - **Defer additional venue SDKs until the venue-facing APIs stabilize.** Other
