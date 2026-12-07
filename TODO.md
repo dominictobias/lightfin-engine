@@ -6,32 +6,3 @@
   roadmap work may change the command protocol and feeds. When this work
   resumes, use the Go SDK as the reference for protocol support, integration
   examples and tests.
-
-## Performance / throughput
-
-The engine is a **single writer** by design: one thread owns every book so the
-WAL is a single deterministic sequence. Matching for a market
-cannot be parallelized without giving that up, so "more throughput" means making
-the one hot thread do more per second and keeping everything else off its path —
-not adding a different concurrency model.
-
-Where it stands (3-node replicated cluster on c6id.2xlarge, `page-cache` sync,
-checkpoints every 2 s): ~780K committed commands/s at 1024–4096 in flight,
-p99.9 5.7 ms at 1024; 164 µs p50 at in-flight 1. Already done: `recvmmsg` /
-`sendmmsg` batching, packed command, acknowledgement, and feed datagrams,
-32 MiB socket buffers, spin-then-sleep idling (`--spin-micros`; a large
-value busy-polls), batched raft proposals, background WAL writeback, a
-block-structured in-memory raft log, and a reusable WAL record encoding
-buffer. Measure before picking the next item. The transport and consensus
-threads log `max_pass_micros` every 5 s.
-
-See [performance experiments](lightfin_engine/docs/performance-experiments.md)
-for deep-book results, feed packing, the CPU isolation profile, and rejected
-optimizations.
-See [single-writer sweep measurements](lightfin_engine/README.md#single-writer-sweep-latency)
-for the implemented maker traversal, event fan-out, and WAL payload limits.
-
-### Scaling past one core
-
-The per-core `Engine::submit` rate bounds the single writer. Scaling beyond
-that rate means **sharding by market** across engine instances.
