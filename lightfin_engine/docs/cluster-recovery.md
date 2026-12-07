@@ -62,12 +62,13 @@ once the adapter has prepared those inputs, run:
   --topology "$voter_record" --release-id "$release_id"
 ```
 
-The command publishes an `archive-*` directory and logs its path. Each
-directory contains `wal/` for `copy` and `report`, the retained `venue.toml`
-and `voters.txt`, and `manifest.json` with the checkpoint index, recovery
-index, and release ID. Vault readers should use only published `archive-*`
-directories. Retain matching releases as long as any archive references
-them. Apply age and capacity policies on the vault to published archives.
+The command publishes an `archive-*` directory and logs its path. Pass that
+directory to `copy` or `report` with `--source`. Each archive contains `wal/`,
+the retained `venue.toml` and `voters.txt`, and `manifest.json` with the
+checkpoint index, recovery index, and release ID. Vault readers should use
+only published `archive-*` directories. Retain matching releases as long as
+any archive references them. Apply age and capacity policies on the vault to
+published archives.
 
 Start the service once and check its journal and the published manifest
 before enabling the timer. Track the newest successful archive and its
@@ -92,9 +93,11 @@ the joining node from identical copies, using the original replacement flags
 and isolated endpoints. Complete the replacement before reopening ingress.
 
 ```sh
+# Set archive to the published path logged by retain.
+archive='/mnt/lightfin-vault/archive-<capture-id>'
 # On each isolated voter, use a fresh path on that voter's own disk.
-"$recovery" copy --source /mnt/vault/backup-001 --output /srv/lightfin/restored
-"$recovery" report --source /srv/lightfin/restored --config venue.toml > restored.tsv
+"$recovery" copy --source "$archive" --output /srv/lightfin/restored
+"$recovery" report --source /srv/lightfin/restored --config "$archive/venue.toml" > restored.tsv
 diff -u expected.tsv restored.tsv
 ```
 
@@ -132,11 +135,17 @@ these measurements and the venue reconciliation alongside the drill record.
 ## Run the local drill
 
 ```sh
+cargo test --release -p lightfin-server --test recovery
 cargo test --release -p lightfin-consensus --test cluster \
   restore_drill_reconciles_an_isolated_cluster_after_total_loss
 ```
 
-The drill commits a resting order, checkpoints it, and commits a
+The CLI test copies and reports a published retention archive after removing
+the original voter directory. It checks that the remaining order quantity and
+gateway watermark reflect the committed fill and exclude the uncommitted
+suffix.
+
+The cluster drill commits a resting order, checkpoints it, and commits a
 partial fill in the suffix. A partition leaves an additional command durable
 on the old leader alone. The test archives the committed prefix, deletes the
 original voters' temporary directories, starts three fresh voters, and

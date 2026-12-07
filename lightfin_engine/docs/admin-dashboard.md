@@ -433,9 +433,9 @@ metadata and approvals, then add a top-level `recovery` property to `admin.json`
       "source": {"kind": "rebuild_projection"}
     },
     "cluster-restore": {
-      "venue_config": "/srv/lightfin-recovery/venue.toml",
+      "venue_config": "/mnt/lightfin-vault/archive-<capture-id>/venue.toml",
       "adapter": "/opt/lightfin/ops/isolated-cluster-recovery",
-      "source": {"kind": "restore_cluster", "archive": "/mnt/vault/backup-001"}
+      "source": {"kind": "restore_cluster", "archive": "/mnt/lightfin-vault/archive-<capture-id>"}
     }
   }
 }
@@ -471,10 +471,11 @@ zero only once the operation's verification has completed.
 | `start-isolated`     | Fence the old voters and venue ingress. Seed fresh voters from `seed/` on a separate Raft network with fresh feed epochs. Verify a healthy quorum, a committed term barrier beyond the archive's index, and the restored voters' open orders and gateway sequences. Keep venue ingress and live feed consumers disconnected.                                                     |
 | `reopen-ingress`     | After any required approvals are recorded, verify the exact isolated cluster, fencing, and reconciliation of gateway sequencers, projection cursors, and any commands committed beyond the archive point. Reopen ingress and resume consumers only after those checks. Follow the [restore and reconcile procedure](cluster-recovery.md#restore-and-reconcile).                  |
 
-Use an immutable archive path for each configured recovery point. Projection
-plans may specify an `archive` to use it directly. Cluster restore plans
-require an off-cluster archive. Keep each plan, its executable, and the
-associated inputs fixed while a job is active.
+Use the published `archive-*` directory for each retained recovery point and
+use its `venue.toml` for the matching configuration. Projection plans may
+specify an `archive` to use it directly. Cluster restore plans require an
+off-cluster archive. Keep each plan, its executable, and the associated inputs
+fixed while a job is active.
 
 Jobs with a positive launch count start in `awaiting_launch_approval`.
 The required votes move them to `queued`, where the worker can start.

@@ -7,6 +7,9 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use engine::{Engine, EngineConfig, VenueConfig};
 
+const ARCHIVE_WAL: &str = "wal";
+const ARCHIVE_MANIFEST: &str = "manifest.json";
+
 #[derive(Parser)]
 #[command(about = "Archive and reconcile a committed Lightfin Raft checkpoint offline")]
 struct Args {
@@ -57,6 +60,7 @@ enum Command {
 fn main() -> anyhow::Result<()> {
     match Args::parse().command {
         Command::Copy { source, output } => {
+            let source = source_wal(source)?;
             let (checkpoint, commit) = wal::copy_committed_checkpoint(&source, &output)
                 .context("copying committed WAL")?;
             println!("checkpoint {checkpoint}, committed through {commit}");
@@ -73,6 +77,7 @@ fn main() -> anyhow::Result<()> {
             println!("{}", archive.display());
         }
         Command::Report { source, config } => {
+            let source = source_wal(source)?;
             let venue = VenueConfig::load(&config).context("loading venue configuration")?;
             let work = tempfile::tempdir().context("creating replay workspace")?;
             let seed = work.path().join("seed");
@@ -114,6 +119,18 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn source_wal(source: PathBuf) -> anyhow::Result<PathBuf> {
+    let manifest = source.join(ARCHIVE_MANIFEST);
+    if manifest
+        .try_exists()
+        .with_context(|| format!("checking {}", manifest.display()))?
+    {
+        Ok(source.join(ARCHIVE_WAL))
+    } else {
+        Ok(source)
+    }
+}
+
 fn retain(
     source: &Path,
     vault: &Path,
@@ -135,9 +152,10 @@ fn retain(
         "voter topology is empty"
     );
 
-    let (checkpoint, commit) = wal::copy_committed_checkpoint(source, &stage.path().join("wal"))
-        .context("copying committed WAL")?;
-    let mut manifest = File::create(stage.path().join("manifest.json"))?;
+    let (checkpoint, commit) =
+        wal::copy_committed_checkpoint(source, &stage.path().join(ARCHIVE_WAL))
+            .context("copying committed WAL")?;
+    let mut manifest = File::create(stage.path().join(ARCHIVE_MANIFEST))?;
     serde_json::to_writer_pretty(
         &mut manifest,
         &serde_json::json!({
