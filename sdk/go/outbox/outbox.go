@@ -1,4 +1,4 @@
-// Package outbox adds durable sequencing and application-level operation keys to the Lightfin client.
+// Package outbox provides the Lightfin client's durable command log, backed by bbolt.
 package outbox
 
 import (
@@ -15,6 +15,7 @@ import (
 	lf "lightfin.example/sdk"
 )
 
+// Outbox stores sequenced commands and their committed receipts under venue-defined operation keys.
 type Outbox struct {
 	mu sync.Mutex
 	db *bolt.DB

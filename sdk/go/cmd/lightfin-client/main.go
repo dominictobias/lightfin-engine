@@ -69,7 +69,7 @@ func lf_close(handle C.uintptr_t) {
 //export lf_outbox_open
 func lf_outbox_open(path *C.char, out *C.uintptr_t, msg *C.char, cap C.size_t) C.int {
 	if path == nil || out == nil {
-		return report(msg, cap, fmt.Errorf("expected outbox path and output handle"))
+		return report(msg, cap, fmt.Errorf("expected command log path and output handle"))
 	}
 	box, err := outbox.Open(C.GoString(path))
 	if err != nil {
@@ -134,7 +134,7 @@ func lf_exchange(handle C.uintptr_t, input *C.uint8_t, size C.size_t, output *C.
 func lf_submit(handle, boxHandle C.uintptr_t, venue C.uint32_t, key *C.char, input *C.uint8_t, size C.size_t, output *C.uint8_t, capacity C.size_t, written *C.size_t, timeoutMS C.uint32_t, msg *C.char, msgCap C.size_t) C.int {
 	box, ok := lookup[*outbox.Outbox](boxHandle)
 	if !ok || venue == 0 || key == nil {
-		return report(msg, msgCap, fmt.Errorf("invalid outbox, venue or operation key"))
+		return report(msg, msgCap, fmt.Errorf("invalid command log, venue or operation key"))
 	}
 	return exchange(handle, box, uint32(venue), C.GoString(key), input, size, output, capacity, written, timeoutMS, msg, msgCap)
 }

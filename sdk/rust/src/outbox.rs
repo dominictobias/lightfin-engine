@@ -1,4 +1,4 @@
-//! Transactional command sequencing and recovery for venue gateways.
+//! Durable command log for venue gateways, backed by SQLite.
 
 use std::fs::OpenOptions;
 use std::path::{Path, absolute};
@@ -35,7 +35,7 @@ pub enum Error {
     Database(#[from] rusqlite::Error),
     #[error(transparent)]
     File(#[from] std::io::Error),
-    #[error("unrecognized outbox database application or schema version")]
+    #[error("unrecognized command log database application or schema version")]
     WrongDatabase,
     #[error("a nonzero venue ID and a nonempty operation key are required")]
     InvalidOperation,
@@ -45,7 +45,7 @@ pub enum Error {
     PendingOperation { key: String },
 }
 
-/// An outbox for one engine deployment. Each venue ID starts at sequence one.
+/// A durable command log for one engine deployment. Each venue ID starts at sequence one.
 /// Completed receipts and their operation keys are retained in the database.
 pub struct Outbox {
     db: Connection,

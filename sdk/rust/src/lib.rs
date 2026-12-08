@@ -1,8 +1,8 @@
 //! Blocking Rust SDK for the Lightfin venue gateway protocol.
 //!
 //! Use a [Client] for command entry and separate [MarketFeed] and [PrivateFeed]
-//! sockets for live events. The optional SQLite outbox persists command
-//! identities and committed outcomes for venues without their own command log.
+//! sockets for live events. The optional durable command log stores command
+//! identities and committed outcomes in SQLite.
 
 mod batch;
 mod client;

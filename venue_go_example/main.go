@@ -23,15 +23,15 @@ func main() {
 	nodes := flag.String("engine", "127.0.0.1:9000", "comma-separated engine addresses")
 	market := flag.String("market-data-listen", "127.0.0.1:9101", "public feed address")
 	private := flag.String("private-data-listen", "127.0.0.1:9102", "private feed address")
-	path := flag.String("outbox", "venue.outbox", "durable command and result database for this engine")
+	commandLogPath := flag.String("command-log", "venue.outbox", "path to the durable command log for this engine")
 	recoverySocket := flag.String("recovery-socket", "", "Unix socket of the venue recovery example")
 	projectionPath := flag.String("projection", "venue.projection", "durable venue ledger for this engine")
 	flag.Parse()
-	if err := run(strings.Split(*nodes, ","), *market, *private, *path, *recoverySocket, *projectionPath); err != nil {
+	if err := run(strings.Split(*nodes, ","), *market, *private, *commandLogPath, *recoverySocket, *projectionPath); err != nil {
 		log.Fatal(err)
 	}
 }
-func run(nodes []string, market, private, path, recoverySocket, projectionPath string) error {
+func run(nodes []string, market, private, commandLogPath, recoverySocket, projectionPath string) error {
 	c, err := lf.Dial(nodes)
 	if err != nil {
 		return err
@@ -62,15 +62,15 @@ func run(nodes []string, market, private, path, recoverySocket, projectionPath s
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	var box *outbox.Outbox
+	var commandLog *outbox.Outbox
 	var projected *projection
 	var projectionError <-chan error
 	if recoverySocket == "" {
-		box, err = outbox.Open(path)
+		commandLog, err = outbox.Open(commandLogPath)
 		if err != nil {
 			return err
 		}
-		defer box.Close()
+		defer commandLog.Close()
 		go printFeed("private", accountFeed)
 	} else {
 		projected, err = openProjection(projectionPath)
@@ -103,7 +103,7 @@ func run(nodes []string, market, private, path, recoverySocket, projectionPath s
 		var replies []lf.Message
 		var err error
 		if projected == nil {
-			replies, err = box.Submit(ctx, c, order.venue, "place", func(b *lf.Batch) { b.Place(order.Order) })
+			replies, err = commandLog.Submit(ctx, c, order.venue, "place", func(b *lf.Batch) { b.Place(order.Order) })
 		} else {
 			var command []byte
 			command, err = projected.command(order.venue)

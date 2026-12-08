@@ -10,7 +10,9 @@ use lightfin_venue_sdk::{Client, MarketFeed, PrivateFeed};
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [engine, database, market_feed, private_feed] = args.as_slice() else {
-        return Err("usage: venue <engine-addr> <outbox-path> <market-addr> <private-addr>".into());
+        return Err(
+            "usage: venue <engine-addr> <command-log-path> <market-addr> <private-addr>".into(),
+        );
     };
     let timeout = Duration::from_secs(3);
     let mut market = MarketFeed::bind(market_feed.parse()?)?;
@@ -18,7 +20,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     market.set_read_timeout(Some(timeout))?;
     private.set_read_timeout(Some(timeout))?;
     let mut client = Client::connect(&[engine.parse()?])?;
-    let mut outbox = Outbox::open(database)?;
+    let mut command_log = Outbox::open(database)?;
 
     let sell = PlaceOrder {
         order_sequence: 1,
@@ -43,7 +45,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if !healthy.ready || healthy.poisoned {
         return Err("engine is unavailable".into());
     }
-    let replies = outbox.submit(
+    let replies = command_log.submit(
         &mut client,
         7,
         "example-cross",

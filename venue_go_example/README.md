@@ -2,7 +2,7 @@
 
 This gateway submits two BTC/USD orders through the Lightfin Go SDK. It
 prints the public trade, private execution and committed placement outcomes.
-The basic mode uses the SDK outbox to persist commands and recover receipts.
+The basic mode uses the SDK's durable command log to persist commands and recover receipts.
 
 Start Lightfin from `lightfin_engine/`.
 
@@ -15,12 +15,12 @@ cargo run -p lightfin-server --release -- \
 Run the gateway from `venue_go_example/`.
 
 ```sh
-go run . --engine 127.0.0.1:9000 --outbox ./venue.outbox
+go run . --engine 127.0.0.1:9000 --command-log ./venue.outbox
 ```
 
 For a cluster, pass comma-separated node addresses to `--engine`. The
 checked-in config grants `trading` for local gateway IDs 7 and 8. Reserve
-those IDs for this process. Reusing the outbox against the same WAL history
+those IDs for this process. Reusing the command log against the same WAL history
 recovers the original receipts. [Gateway permissions](../lightfin_engine/docs/protocol.md#gateway-permissions)
 
 ## Recover the venue ledger

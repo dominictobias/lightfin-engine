@@ -343,7 +343,7 @@ func validFields(m Message) bool {
 }
 
 // Commands binds an encoded batch to the supplied identity. This is used by the
-// durable outbox when foreign callers build request bodies with their SBE generator.
+// durable command log when foreign callers build request bodies with their SBE generator.
 func Commands(venue uint32, first uint64, template []byte) (*Batch, error) {
 	b := NewBatch(venue, first)
 	if err := b.AppendCommands(template); err != nil {

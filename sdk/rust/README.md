@@ -20,10 +20,11 @@ For local development, use a path relative to your gateway's manifest.
 lightfin-venue-sdk = { path = "../lightfin-engine/sdk/rust" }
 ```
 
-The SQLite outbox is enabled by default. It stores the gateway's pending
-engine commands and completed receipts in a local database file. Set
-`default-features = false` on the dependency if your gateway already persists
-command sequences, exact request bytes, and committed outcomes in its own log.
+The durable command log is enabled by default. It uses SQLite to store the
+gateway's pending engine commands and completed receipts in a local database
+file. Set `default-features = false` on the dependency if your gateway already
+persists command sequences, exact request bytes, and committed outcomes in its
+own log.
 
 ## Submit commands
 
@@ -42,15 +43,15 @@ fn submit(
     order: PlaceOrder,
 ) -> Result<Vec<lightfin_venue_sdk::Reply>, Box<dyn std::error::Error>> {
     let mut client = Client::connect(nodes)?;
-    let mut outbox = Outbox::open(database)?;
+    let mut command_log = Outbox::open(database)?;
     let timeout = Duration::from_secs(3);
 
-    if let Some((key, replies)) = outbox.recover(&mut client, venue_id, timeout)? {
+    if let Some((key, replies)) = command_log.recover(&mut client, venue_id, timeout)? {
         // Reconcile the completed operation with the venue's own records.
         println!("Recovered {key}: {replies:?}");
     }
 
-    let replies = outbox.submit(
+    let replies = command_log.submit(
         &mut client, venue_id, operation_key, &[Request::Place(order)], timeout,
     )?;
     for reply in &replies {
@@ -62,18 +63,18 @@ fn submit(
 }
 ```
 
-In a long-lived gateway, open the client and the outbox once and reuse them.
+In a long-lived gateway, open the client and the command log once and reuse them.
 A batch supports up to 1,024 contiguous commands for one venue ID, including
 placement, cancellation, amendment, listing, and market status changes.
 Configure the venue ID, source IPs, and permissions on each engine node. Use
 `Client::health` for the unsequenced health probe. [Gateway permissions](../../lightfin_engine/docs/protocol.md#gateway-permissions)
 
-Use one outbox database per engine deployment. The outbox assigns sequences
+Use one durable command log per engine deployment. The log assigns sequences
 starting at one for a new venue ID, saves exact command bytes before sending,
 and allows one pending operation per venue ID. Keep a stable business
 operation key and repeat it with the same commands to retrieve existing
 receipts. `recover` retries an outstanding operation from the saved bytes.
-The outbox retains completed receipts for the life of the database.
+The log retains completed receipts for the life of the database.
 
 If you own the transactional log, use `Batch` to encode commands starting at
 your persisted next sequence. Save the resulting bytes before passing them to
@@ -97,8 +98,8 @@ Apply a private WAL record only after receiving all `event_count` events.
 
 ## Run the example
 
-Use fresh paths for the engine data directory and the SQLite outbox. From the
-repository root, start an engine.
+Use fresh paths for the engine data directory and the durable command log.
+From the repository root, start an engine.
 
 ```sh
 cargo run --manifest-path lightfin_engine/Cargo.toml --release -p lightfin-server -- \
