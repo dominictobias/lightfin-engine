@@ -97,8 +97,8 @@ migration. The release load generator averaged about 90,600 committed commands
 per second with SBE and 90,000 with the previous codec across three runs each.
 Both used three local nodes, page-cache sync, 1,024 commands in flight, packed
 UDP, enabled feed publishers, and 150,000 measured commands per run. These
-runs measured the engine wire path. See the [current venue schema and
-framing](docs/protocol.md) and [venue SDK](../sdk/go/README.md).
+runs measured the engine wire path.
+[Protocol framing](docs/protocol.md) · [Rust SDK](../sdk/rust/README.md) · [Go SDK](../sdk/go/README.md)
 
 | Path | Cost | Throughput |
 | --- | --- | --- |

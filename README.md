@@ -8,7 +8,7 @@ Lightfin is a low-latency order matching and execution engine written in Rust. A
 
 - Limit and protected market orders with GTC, IOC, or FOK where applicable, plus post-only limit orders and cancel-newest self-trade prevention.
 - Standalone operation or a three-node Raft cluster with automatic leader failover. Acknowledgements and feed events wait for local commit in standalone mode and quorum commit in a cluster.
-- FIX Simple Binary Encoding (SBE) over UDP for trusted venue gateways, with sequenced public market-data and private account feeds. The venue SDKs provides command batching, retries, leader discovery, and a transactional outbox.
+- FIX Simple Binary Encoding (SBE) over UDP for trusted venue gateways, with sequenced public market-data and private account feeds. The Rust and Go venue SDKs provide command batching, retries, leader discovery, and a transactional outbox.
 
 Lightfin matches orders and publishes replayable executions for spot and derivatives. The venue owns pre-trade authorization, user balances, positions, fees, and settlement for every market. [Venue clearing](lightfin_engine/docs/venue-cleared-matching.md) · [Derivatives integration](lightfin_engine/docs/derivatives-integration.md)
 
@@ -68,19 +68,20 @@ cargo run --release -p lightfin-server -- \
   --private-data 127.0.0.1:9102
 ```
 
-In a second terminal at the repository root, run the example gateway. It submits two authorized BTC/USD orders and prints their committed outcomes and execution events. The recovery demo also posts the trade to a venue-owned ledger. [Go venue example](venue_go_example/README.md)
+In a second terminal at the repository root, run the Go example gateway. It submits two authorized BTC/USD orders and prints their committed outcomes and execution events. The recovery demo also posts the trade to a venue-owned ledger. For a Cargo-only walkthrough, use the Rust SDK example. [Go venue example](venue_go_example/README.md) · [Rust venue example](sdk/rust/README.md#run-the-example)
 
 ```sh
 cd venue_go_example
 go run . --engine 127.0.0.1:9000 --outbox ./venue.outbox
 ```
 
-Run the Rust test suite with `cargo test --workspace --release` from `lightfin_engine/` and the SDK tests with `go test ./...` from `sdk/go/`.
+Run the engine and Rust SDK tests with `cargo test --workspace --release` from `lightfin_engine/` and the Go SDK tests with `go test ./...` from `sdk/go/`.
 
 ## Documentation
 
 - [Engine architecture and recovery](lightfin_engine/docs/engine.md)
 - [Raft replication, failover, and deployment](lightfin_engine/docs/replication.md)
 - [Admin dashboard](lightfin_engine/docs/admin-dashboard.md)
-- [Go SDK and C ABI](sdk/go/README.md)
+- [Rust venue SDK](sdk/rust/README.md)
+- [Go venue SDK and C ABI](sdk/go/README.md)
 - [Go venue example](venue_go_example/README.md)

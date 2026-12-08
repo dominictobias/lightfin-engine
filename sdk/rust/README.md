@@ -1,0 +1,118 @@
+# Lightfin Rust venue SDK
+
+`lightfin-venue-sdk` is a blocking Rust client for the trusted venue UDP
+protocol. It uses the same FIX SBE codecs as the engine. The venue gateway
+owns user authorization, pre-trade checks, settlement, and its public API.
+[Gateway protocol](../../lightfin_engine/docs/protocol.md) · [Venue clearing](../../lightfin_engine/docs/venue-cleared-matching.md)
+
+Depend on the SDK directly from GitHub. During pre-alpha, pin `rev` to the
+Lightfin commit deployed by your venue so the engine and SDK use the same schema.
+
+```toml
+[dependencies]
+lightfin-venue-sdk = { git = "https://github.com/dominictobias/lightfin-engine.git", rev = "<commit-sha>" }
+```
+
+For local development, use a path relative to your gateway's manifest.
+
+```toml
+[dependencies]
+lightfin-venue-sdk = { path = "../lightfin-engine/sdk/rust" }
+```
+
+The SQLite outbox is enabled by default. It stores the gateway's pending
+engine commands and completed receipts in a local database file. Set
+`default-features = false` on the dependency if your gateway already persists
+command sequences, exact request bytes, and committed outcomes in its own log.
+
+## Submit commands
+
+```rust
+use std::{net::SocketAddr, path::Path, time::Duration};
+
+use lightfin_venue_sdk::Client;
+use lightfin_venue_sdk::outbox::Outbox;
+use lightfin_venue_sdk::wire::{PlaceOrder, Request, Response};
+
+fn submit(
+    nodes: &[SocketAddr],
+    database: &Path,
+    venue_id: u32,
+    operation_key: &str,
+    order: PlaceOrder,
+) -> Result<Vec<lightfin_venue_sdk::Reply>, Box<dyn std::error::Error>> {
+    let mut client = Client::connect(nodes)?;
+    let mut outbox = Outbox::open(database)?;
+    let timeout = Duration::from_secs(3);
+
+    if let Some((key, replies)) = outbox.recover(&mut client, venue_id, timeout)? {
+        // Reconcile the completed operation with the venue's own records.
+        println!("Recovered {key}: {replies:?}");
+    }
+
+    let replies = outbox.submit(
+        &mut client, venue_id, operation_key, &[Request::Place(order)], timeout,
+    )?;
+    for reply in &replies {
+        if let Response::Committed { wal_sequence, outcome } = reply.message {
+            println!("Command {} committed at {wal_sequence}: {outcome:?}", reply.sequence);
+        }
+    }
+    Ok(replies)
+}
+```
+
+In a long-lived gateway, open the client and the outbox once and reuse them.
+A batch supports up to 1,024 contiguous commands for one venue ID, including
+placement, cancellation, amendment, listing, and market status changes.
+Configure the venue ID, source IPs, and permissions on each engine node. Use
+`Client::health` for the unsequenced health probe. [Gateway permissions](../../lightfin_engine/docs/protocol.md#gateway-permissions)
+
+Use one outbox database per engine deployment. The outbox assigns sequences
+starting at one for a new venue ID, saves exact command bytes before sending,
+and allows one pending operation per venue ID. Keep a stable business
+operation key and repeat it with the same commands to retrieve existing
+receipts. `recover` retries an outstanding operation from the saved bytes.
+The outbox retains completed receipts for the life of the database.
+
+If you own the transactional log, use `Batch` to encode commands starting at
+your persisted next sequence. Save the resulting bytes before passing them to
+`Client::exchange` or `Client::exchange_into`. The client packs UDP datagrams,
+follows leader hints, and retries unanswered commands using the original
+bytes. Replies are in request order. After an error, the engine may have
+committed a prefix or the entire batch. Retry with the original bytes.
+`Outcome::Rejected` is a committed result. `Error::Refused` is an engine
+protocol reply. If its code is `OutcomeExpired`, reconcile the missing
+outcome using the venue's records and committed engine history. [Command durability](../../lightfin_engine/docs/protocol.md#durability)
+
+## Read live feeds
+
+Use `MarketFeed` for public market data and `PrivateFeed` for private account
+events. Use `bind` for unicast, `subscribe` for multicast with an explicit
+interface, or `from_socket` for a configured UDP socket. The reader drains all
+packed frames and reports gaps or epoch changes. On either discontinuity,
+recover from the last applied WAL coordinate before applying more live events.
+Apply a private WAL record only after receiving all `event_count` events.
+[Public feed handoff](../../lightfin_engine/docs/protocol.md#public-market-data-exhaust) · [Private account feed](../../lightfin_engine/docs/protocol.md#private-account-state-plane)
+
+## Run the example
+
+Use fresh paths for the engine data directory and the SQLite outbox. From the
+repository root, start an engine.
+
+```sh
+cargo run --manifest-path lightfin_engine/Cargo.toml --release -p lightfin-server -- \
+  --config lightfin_engine/config/venue.example.toml --data-dir lightfin_engine/data/rust-example \
+  --bind 127.0.0.1:9000 --market-data 127.0.0.1:9101 \
+  --private-data 127.0.0.1:9102
+```
+
+In a second terminal at the repository root, send two crossing BTC/USD orders
+and print their committed outcomes and live events.
+
+```sh
+cargo run --manifest-path sdk/rust/Cargo.toml --release --example venue -- \
+  127.0.0.1:9000 lightfin_engine/data/rust-venue.sqlite 127.0.0.1:9101 127.0.0.1:9102
+```
+
+Run the SDK tests with `cargo test --manifest-path sdk/rust/Cargo.toml`.

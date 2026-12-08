@@ -1,0 +1,25 @@
+[package]
+name = "lightfin-venue-sdk"
+workspace = "../../lightfin_engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Rust client for Lightfin venue gateways"
+
+[features]
+default = ["outbox"]
+outbox = ["dep:rusqlite"]
+
+[dependencies]
+lightfin-protocol = { path = "../../lightfin_engine/crates/protocol" }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"], optional = true }
+socket2 = "0.6"
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[example]]
+name = "venue"
+required-features = ["outbox"]

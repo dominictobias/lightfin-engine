@@ -13,7 +13,7 @@
 
 venue_id = "example-venue"
 
-# Local load generator (1) and Go example (7 and 8).
+# Local load generator (1) and venue examples (7 and 8).
 # Use separate source IPs and narrow grants when deploying real gateways.
 [[gateway]]
 venue_id = 1

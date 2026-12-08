@@ -1048,6 +1048,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightfin-venue-sdk"
+version = "0.1.0"
+dependencies = [
+ "lightfin-protocol",
+ "rusqlite",
+ "socket2",
+ "tempfile",
+ "thiserror 2.0.19",
+]
+
+[[package]]
 name = "lightfin-wal"
 version = "0.1.0"
 dependencies = [
