@@ -81,4 +81,4 @@ python3 lightfin_engine/schema/generate.py --check /path/to/sbe-all-1.42.1.jar
 
 The generated Go and Rust codecs are checked in, so ordinary builds do not need Java. For another language, pass `-Dsbe.target.language=Java`, `C`, `Cpp`, or `uk.co.real_logic.sbe.generation.csharp.CSharp` to SbeTool. [Generator options](https://github.com/aeron-io/simple-binary-encoding/wiki/Sbe-Tool-Guide)
 
-The [shared wire vectors](../../lightfin_engine/schema/vectors.txt) hold one hexadecimal frame per template. Go and Rust run their tests against the same frames.
+The [shared wire vectors](../../lightfin_engine/schema/vectors.txt) hold one hexadecimal frame per template. The Go, Rust, and JVM SDKs run tests against the same frames.

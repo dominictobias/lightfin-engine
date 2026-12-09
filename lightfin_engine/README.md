@@ -98,7 +98,7 @@ per second with SBE and 90,000 with the previous codec across three runs each.
 Both used three local nodes, page-cache sync, 1,024 commands in flight, packed
 UDP, enabled feed publishers, and 150,000 measured commands per run. These
 runs measured the engine wire path.
-[Protocol framing](docs/protocol.md) · [Rust SDK](../sdk/rust/README.md) · [Go SDK](../sdk/go/README.md)
+[Protocol framing](docs/protocol.md) · [Rust SDK](../sdk/rust/README.md) · [Go SDK](../sdk/go/README.md) · [JVM SDK](../sdk/jvm/README.md)
 
 | Path | Cost | Throughput |
 | --- | --- | --- |

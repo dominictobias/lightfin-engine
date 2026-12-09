@@ -59,7 +59,7 @@ startup and can use the existing WAL and sequence streams.
 
 ## Framing
 
-The [Lightfin SBE schema](../schema/lightfin.xml) defines every command, acknowledgement, public market event and private account effect. It uses FIX Simple Binary Encoding with Lightfin application templates. A venue may generate its own bindings or use the [shared client](../../sdk/go/README.md).
+The [Lightfin SBE schema](../schema/lightfin.xml) defines every command, acknowledgement, public market event and private account effect. It uses FIX Simple Binary Encoding with Lightfin application templates. A venue may generate its own bindings or use the [Rust](../../sdk/rust/README.md), [Go](../../sdk/go/README.md), or [JVM](../../sdk/jvm/README.md) venue SDK.
 
 All integers are little-endian. Each UDP frame contains these fields.
 
