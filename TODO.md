@@ -13,11 +13,11 @@ funding, exercise, and settlement.
   validate price and quantity units against the wire format, and keep risk
   reservations aligned with committed placements, fills, amends, and cancels.
   [Derivatives integration](lightfin_engine/docs/derivatives-integration.md)
-- [ ] Add a dated futures walkthrough from listing a contract month through
+- [x] Add a dated futures walkthrough from listing a contract month through
   daily variation margin and final cash settlement or physical delivery. Show
   where the venue supplies settlement prices, delivery terms, and calendar rules,
   and how it uses the committed pause boundary to reconcile expiry positions.
-  [CME clearing calculations](https://www.cmegroup.com/clearing/files/CME-Money-Calculations-Futures-and-Options.pdf)
+  [Dated futures walkthrough](lightfin_engine/docs/derivatives-integration.md#dated-futures)
 - [ ] Extend the options walkthroughs with a fill racing early exercise and an
   expiry with a distinct exercise cutoff. Show which Lightfin records the venue
   uses to reconcile premium, positions, and working orders before applying its

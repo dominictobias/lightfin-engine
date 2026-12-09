@@ -2,7 +2,7 @@
 
 Lightfin matches orders and publishes committed executions. The venue
 authorizes orders and maintains positions, collateral, marks, funding,
-exercise, and settlement. The four products below use the same Lightfin
+exercise, and settlement. The products below use the same Lightfin
 command and feed contract. Their contract units and clearing workflows
 differ. [Venue-cleared matching contract](venue-cleared-matching.md)
 
@@ -105,6 +105,84 @@ three under the same order ID. You send a cancel, then another maker fill at
 WAL `113` reduces the remainder to two. The cancel at WAL `114` releases
 coverage for those two contracts. All quantities in this example are in
 contracts before wire scaling.
+
+## Dated futures
+
+This example uses a hypothetical March 2027 contract for 100 units of a
+commodity, quoted in USD per unit. Each account trades a whole number of
+contracts. The same matching workflow supports either settlement method.
+
+### List the March contract
+
+On 1 March, list `COM-2027-03` as market `70` with a USD `0.05` tick and a
+one-contract lot. The wire tick is `5000000` and the wire lot is `100000000`.
+Bind the venue specification to the committed `ListMarket` record. If you
+offer both cash-settled and physically delivered series, assign each a
+distinct market ID and symbol.
+
+In the venue specification, record the contract multiplier, USD settlement
+precision, and the sources, observation windows, and fallback rules for the
+official daily and final settlement prices. Set the trading and clearing
+calendar, including the time zone, holidays, last trading time, and the
+business-day rule for payment or delivery. The example uses a 16:00 UTC
+session close, last trading on Friday 19 March, and settlement on the next
+clearing business day, Monday 22 March. A physical contract also specifies
+the deliverable and grade, eligible locations, notice and allocation rules,
+delivery window, and invoice calculation. [CME final settlement examples](https://www.cmegroup.com/market-data/final-settlements.html)
+
+### Post daily variation margin
+
+On 18 March, account A buys two contracts from B at USD `100.00` per unit.
+The venue applies both legs of `VenueExecution` and records A at `+2` and B
+at `−2`. At the session close, it fences order entry and pauses the book at
+WAL `230`. Its clearing service replays through that record, obtains the
+official daily settlement price of `101.00` from the specified source, and
+posts `2 × 100 × (101.00 − 100.00) = 200.00 USD` to A and `−200.00 USD` to B.
+Both carry their open positions forward at the `101.00` settlement basis.
+
+For this contract, compute the rounded USD value of one contract at each
+price before taking differences. For each account, mark the signed opening
+position from the previous settlement price to today's price and mark each
+fill in the session from its execution price to today's price. Use positive
+fill quantities for buys and negative quantities for sells. This includes
+trades that close positions during the session. [CME settlement variation calculations](https://www.cmegroup.com/clearing/files/CME-Money-Calculations-Futures-and-Options.pdf)
+
+### Reconcile expiry and settle
+
+The venue resolves outstanding submissions from the previous session and
+resumes the market on 19 March. At the last trading cutoff it fences new
+placements and amendments and submits `SetMarketStatus(Paused)`. The calendar
+sets when the venue initiates the stop. The committed pause sets the boundary
+for matching in WAL order.
+
+| WAL sequence | Committed result | Venue action |
+| --- | --- | --- |
+| `240` | A's sell fills one contract at `101.50` against B's resting bid for two. | Apply `VenueExecution`. A carries `+1` and B carries `−1`. B has one contract still working. |
+| `241` | `CommittedMarketChanged` confirms `Paused`. | Save the pause sequence and replay complete private records through it. The pause emits zero private events. Verify coverage with `batch.through >= 241`. The expiry positions at that boundary are `+1` and `−1`. |
+| `242` | A placement already in flight reaches the paused market and receives a committed `MarketUnavailable` rejection. | Release the pending reservation when applying `CommandRejected`. |
+| `243` | B's gateway cancels the remaining bid. | Release the working order reservation on `VenueOrderCancelled`. Verify an empty committed book and commit `SetMarketStatus(Retired)`. |
+
+The venue obtains the official final settlement price of USD `102.00` per
+unit. For A, the two contracts carried into the day contribute
+`2 × 100 × (102.00 − 101.00) = 200.00 USD`. The sell contributes
+`−1 × 100 × (102.00 − 101.50) = −50.00 USD`. The final variation is therefore
+`+150.00 USD` for A and `−150.00 USD` for B. Book that amount once in either
+settlement method.
+
+- **Cash settlement.** Use the final variation as the final cash amount
+  under the example's rules. On 22 March, settle the payable and receivable
+  and close the remaining futures positions in the venue ledger.
+- **Physical delivery.** Convert the reconciled futures positions into a
+  delivery obligation between A and B under the venue's allocation rules. The
+  invoice uses the final settlement price with no adjustments. On 22 March,
+  B delivers 100 units to A against `100 × 102.00 = 10200.00 USD`. Track this
+  exchange separately from final variation and close the delivery obligation
+  after both legs are confirmed. [CME cash settlement and physical delivery](https://www.cmegroup.com/articles/2025/cash-settlement-vs-physical-delivery.html)
+
+Persist each daily and final clearing run with its clearing date, WAL history,
+market ID, complete WAL boundary, contract version, and official price
+inputs. Use stable venue operation IDs for cash postings and delivery
+instructions so replay or retries reuse the same operations. [Recovery and reconciliation](#recover-and-reconcile-after-a-gap-or-restart)
 
 ## Linear perpetual futures
 
