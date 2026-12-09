@@ -8,53 +8,103 @@ differ. [Venue-cleared matching contract](venue-cleared-matching.md)
 
 ## List an instrument
 
-Keep a durable instrument specification keyed by WAL history and `marketId`.
-Store the version and effective boundary for any rule change used in replay.
-Publish the mapping to the trading gateway, risk service, and clearing
-projection before enabling order entry. For options, use a separate market ID
-and symbol for each combination of underlying, expiration, strike, and right.
+1. **Register the contract.** Store the instrument specification under
+   `(WAL history, marketId)` and give each rule version a committed WAL
+   sequence from which it takes effect. Keep the multiplier, price quotation,
+   underlying, collateral and settlement assets, and the product-specific
+   rules below in the venue catalog. Use a separate market ID and symbol for
+   each futures contract month or combination of option underlying,
+   expiration, strike, and right.
+2. **Check the book definition.** Use `ListMarket.definition` for live
+   listings or define the market in the bootstrap TOML. Check the proposed
+   wire values against the table below. [SBE schema](../schema/lightfin.xml)
+3. **Verify activation.** Send a live listing with the
+   `market_administration` grant. Save the `CommittedMarketChanged` WAL
+   sequence as the initial effective boundary and verify the `Active`
+   definition against `MarketListed` or the committed market catalog. For a
+   bootstrap market, use the bootstrap definition from the start of that
+   history. Publish the verified mapping to trading, risk, and clearing
+   before enabling order entry. [Market lifecycle protocol](protocol.md#market-lifecycle)
+4. **Version subsequent changes.** For a venue-only change, fence order
+   entry and reconcile through a committed pause. Resolve in-flight commands
+   and working orders whose authorizations would be affected before resuming.
+   Persist the pending version with the resume command so a restart can
+   recover the same transition. Record the committed resume sequence as the
+   version's start before reopening ingress. If market `40` is listed at
+   WAL `100` and resumes under a new fee rule at WAL `140`, apply the original
+   rule to fills before `140` and the new rule to later fills. Keep both
+   versions. Lightfin market definitions are fixed after listing. To change
+   wire units or book parameters, list a new ID and symbol and keep the old
+   mapping for replay and clearing.
 
-| Field | Where it goes |
+| Fields | Checks |
 | --- | --- |
-| Market ID and symbol | List with `ListMarket.definition` or define a bootstrap market in the venue TOML. |
-| Price tick and collar, quantity lot and limits, book capacity | Set `tickSize`, `minPrice`, `maxPrice`, `lotSize`, `minOrderSize`, `maxOrderQuantity`, `maxOrders`, and `maxPriceLevels` for the contract's order units. Price and quantity fields use integers scaled by 1e8. A premium tick of 0.05 is `5000000` and a lot of one contract is `100000000`. TOML takes decimal values. |
-| Contract terms | Keep the multiplier, price quotation, underlying, collateral and settlement assets, and product-specific rules below in the venue specification. |
-
-Send live listings with the `market_administration` grant. Record
-`CommittedMarketChanged` and verify the active definition against `MarketListed`
-or the committed market catalog before opening the venue gateway. The listing
-starts `Active`. [SBE schema](../schema/lightfin.xml) · [Market lifecycle protocol](protocol.md#market-lifecycle)
+| `marketId`, `symbol` | Use an unused `uint16` ID and an unused symbol. Live symbols are nonblank UTF-8 strings of up to 24 bytes with zero padding on the wire. IDs and symbols stay reserved after retirement. |
+| `tickSize`, `minPrice`, `maxPrice` | Use a positive tick and align each enabled collar bound to that tick. If both bounds are enabled, the minimum must be at most the maximum. Zero disables the corresponding bound. |
+| `lotSize`, `minOrderSize`, `maxOrderQuantity` | Use a positive lot and minimum. The minimum and any enabled maximum must be lot multiples, and the maximum must be at least the minimum. Zero disables the maximum. |
+| `maxOrders`, `maxPriceLevels` | Use positive capacities with at most one price level per order slot. Live listings cap these at 1,000,000 order slots and 100,000 price levels. |
 
 ## Send orders and apply committed effects
 
-Use a gateway with the `trading` grant. Persist the risk reservation and the
-exact outgoing `Place` bytes together under `(venueId, sequence)`. Send the
-persisted, presequenced SBE frames through your venue SDK. A `Place` includes
-a fresh `orderSequence`, account, market, side, order type, time in force,
-price, and contract quantity. For a protected market order, set the price to
-the worst permitted execution price for that side and use IOC or FOK.
-Use ordinary `Place` for venue-authorized closes or liquidation orders that
-trade on the book. Enforce position limits and any reduce-only policy in the
-venue, accounting for pending and working orders. Send `Cancel` with a fresh
-command sequence, the original order's gateway `venueId` and `orderSequence`,
-and the owner account. Keep its remaining risk reserved until the committed
-outcome. [Gateway protocol](protocol.md)
+1. **Encode and validate `Place` and `Amend`.** Convert from the listed price
+   unit and contract quantity to SBE `uint64` values by multiplying by
+   `100000000`. Use decimal or integer arithmetic and reject values that
+   cannot be represented exactly within the codec's valid range. In bootstrap
+   TOML, use quoted decimal values or already-scaled integers. For example, a
+   premium of `12.35` with a tick of `0.05` encodes as `1235000000` with a
+   tick of `5000000`. Five contracts with a one-contract lot encode as
+   `500000000` with a lot of `100000000`, regardless of the cash multiplier.
+   Check that price and quantity are positive tick and lot multiples within
+   the enabled inclusive bounds. The price check also applies to a protected
+   market order's worst execution price. Use IOC or FOK for that order type.
+   [Wire framing](protocol.md#framing) · [Order validation](../crates/engine/src/lib.rs)
+2. **Reserve and persist before sending.** Use a gateway with the `trading`
+   grant. Serialize risk decisions for the account against its positions,
+   working orders, and pending commands, including for venue-authorized
+   closes and liquidations. Enforce position limits and reduce-only policies
+   in the venue. In the same venue transaction, persist the reservation
+   change and exact outgoing bytes under `(WAL history, venueId, sequence)`.
+   Link the command to the order's `(venueId, orderSequence)`.
+   Send the persisted, presequenced frames through your venue SDK. Use the
+   original bytes and command sequence on retry. [Gateway protocol](protocol.md)
+3. **Cover the order until the committed result.** Assign a fresh order
+   sequence for `Place`. Use the original gateway, `orderSequence`, and owner
+   account with a fresh command sequence for `Amend` or `Cancel`. For an
+   amend, `quantity` is the desired working size at sequencing. Reserve for
+   the replacement and any fills the original can still receive before the
+   amend. For a cancel, keep the working reservation until the committed
+   outcome. [Atomic amendment](protocol.md#atomic-amendment)
+4. **Apply one complete WAL record at a time.** Apply executions in record
+   order before the placement or amendment outcome. Commit ledger changes,
+   reservation changes, and the replay cursor together. Record command
+   acknowledgements, including `CommittedAmended`, as receipts. A receipt
+   can arrive ahead of earlier fills, so wait for the projection to apply
+   the complete record before releasing risk. [Private account state plane](protocol.md#private-account-state-plane)
 
 | Committed input | Venue projection |
 | --- | --- |
 | `VenueExecution` | Decode the actual match price and contract quantity. Apply both account legs using `aggressorSide` for the taker and the opposite side for the maker. Update the working maker to `makerRemainingQuantity` and deduplicate by `(history, walSequence, fillIndex)`. |
 | `VenueOrderPlaced` | Finalize the taker's working reservation after the executions in that record. Use `restingQuantity` to retain exposure for the live remainder and release unused coverage. |
-| `VenueOrderAmended` | Resolve the pending replacement using its command ID. Apply the executions and reconcile the original and replacement reservations in the same transaction, keeping coverage for the actual remainder at the replacement price. |
+| `VenueOrderAmended` | Resolve the pending replacement using its command ID. Reconcile `previousQuantity` with the original remainder at sequencing, then retain coverage for `restingQuantity` at the replacement price under the same order ID. |
 | `VenueOrderCancelled` | Release the committed `cancelledQuantity` from the working reservation after applying any preceding fills. |
-| `CommandRejected` | Resolve the outgoing command by `(venueId, commandSequence)`. Release a rejected placement's pending reservation. For a rejected cancel, retain exposure according to the order's already committed history. |
+| `CommandRejected` | Resolve the outgoing command by `(venueId, commandSequence)` within its WAL history. Release a rejected placement's pending reservation or a rejected amend's extra reservation. For a rejected amend or cancel, reconcile the working reservation against the fills and other outcomes already applied. |
 | `MarketListed`, `MarketStatusChanged` | Apply the public catalog change in WAL order. Use the lifecycle receipt's WAL sequence as a boundary for private replay, even when that record has zero private events. |
 
-Record `CommittedPlaced`, `CommittedVenueCancelled`, `CommittedRejected`,
-and `CommittedMarketChanged` as receipts. Apply fills, positions, cash flows,
-and reservation changes from complete committed records in order. Public
-`Trade.eventIndex` has the same fill ordinal as `VenueExecution.fillIndex` and
-can be used to cross-check the public feed. Join private executions to the
-venue's instrument specification by market ID. [Private account state plane](protocol.md#private-account-state-plane)
+Join executions to the specification version effective at their `walSequence`
+for that history and `marketId`. Public `Trade.eventIndex` has the same fill
+ordinal as `VenueExecution.fillIndex` and can be used to cross-check the
+public feed.
+
+For example, a five-contract GTC placement at WAL `110` fills two and rests
+three. Convert the two fills to position exposure and keep working coverage
+for three. You send an amend for four contracts at a new price. A maker fill
+at WAL `111` reduces the old order to two. The amend at WAL `112` reports
+`previousQuantity` of two, fills one at its execution price, and rests three
+at the replacement price. Apply that fill and keep working coverage for
+three under the same order ID. You send a cancel, then another maker fill at
+WAL `113` reduces the remainder to two. The cancel at WAL `114` releases
+coverage for those two contracts. All quantities in this example are in
+contracts before wire scaling.
 
 ## Linear perpetual futures
 

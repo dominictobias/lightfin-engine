@@ -8,7 +8,7 @@ funding, exercise, and settlement.
 
 ### Integration documentation
 
-- [ ] Add a listing and order-entry checklist to the guide. Show how venues map
+- [x] Add a listing and order-entry checklist to the guide. Show how venues map
   contract terms and effective rule versions to market IDs and WAL history,
   validate price and quantity units against the wire format, and keep risk
   reservations aligned with committed placements, fills, amends, and cancels.
