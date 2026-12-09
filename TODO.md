@@ -1,3 +1,53 @@
 # TODO
 
-No open items.
+## Lightfin support for venue-implemented derivatives
+
+Lightfin provides order matching, market lifecycle controls, and replayable
+execution data. The venue owns instrument rules, risk, positions, collateral,
+funding, exercise, and settlement.
+
+### Integration documentation
+
+- [ ] Add a listing and order-entry checklist to the guide. Show how venues map
+  contract terms and effective rule versions to market IDs and WAL history,
+  validate price and quantity units against the wire format, and keep risk
+  reservations aligned with committed placements, fills, amends, and cancels.
+  [Derivatives integration](lightfin_engine/docs/derivatives-integration.md)
+- [ ] Add a dated futures walkthrough from listing a contract month through
+  daily variation margin and final cash settlement or physical delivery. Show
+  where the venue supplies settlement prices, delivery terms, and calendar rules,
+  and how it uses the committed pause boundary to reconcile expiry positions.
+  [CME clearing calculations](https://www.cmegroup.com/clearing/files/CME-Money-Calculations-Futures-and-Options.pdf)
+- [ ] Extend the options walkthroughs with a fill racing early exercise and an
+  expiry with a distinct exercise cutoff. Show which Lightfin records the venue
+  uses to reconcile premium, positions, and working orders before applying its
+  exercise, assignment, or delivery rules.
+- [ ] Extend the linear and inverse perpetual walkthroughs. Show how a venue
+  records a funding cutoff against committed fills while trading stays open,
+  applies its own index and mark inputs, and handles a halt or delisting. Show
+  how the venue sends protected close orders and handles partial fills, and
+  document the sequencing constraints for strict reduce-only behavior.
+- [ ] Document how to recover a venue projection using complete committed WAL
+  records, snapshots, and archived executions. Show how to tie venue-side
+  funding, exercise, and settlement operations to a committed boundary and
+  recover after a replay cursor expires.
+
+### Engine and SDK compatibility
+
+- [ ] Document the current positive-price limit. If a target instrument needs
+  zero or negative order prices, extend matching, collars, WAL, snapshots,
+  feeds, and SDK codecs together. [CME zero and negative price examples](https://www.cmegroup.com/notices/clearing/2020/04/Chadv20-160.html)
+- [ ] Verify cutoff and emergency-cancel latency at target book sizes. If the
+  venue needs a tighter cutoff or faster cancellation than gateway fencing,
+  committed pause, and individual cancels provide, evaluate sequenced engine
+  controls with bounded work and replayable outcomes.
+- [ ] Validate any requirement for atomic multileg execution against the
+  single-book command model. Document the legging risk of independent orders
+  and use confirmed product requirements to decide whether Lightfin needs an
+  atomic matching primitive.
+- [ ] Test representative futures, option, and linear and inverse perpetual
+  order flows through the engine and SDKs. Verify tick and lot validation, fills
+  and remainders, cutoff ordering, protected IOC/FOK behavior, and market drain
+  and retirement. Verify that command retries, feed gaps, and leader failover
+  preserve execution identities and committed outcomes. Use the documented
+  recovery paths to exercise both available and expired replay cursors.
