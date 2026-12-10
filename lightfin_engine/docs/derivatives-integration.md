@@ -50,6 +50,31 @@ as `ListMarket` and `Place`, and assigns each committed record a
 | `lotSize`, `minOrderSize`, `maxOrderQuantity` | Use a positive lot and minimum. The minimum and any enabled maximum must be lot multiples, and the maximum must be at least the minimum. Zero disables the maximum. |
 | `maxOrders`, `maxPriceLevels` | Use positive capacities with at most one price level per order slot. Live listings cap these at 1,000,000 order slots and 100,000 price levels. |
 
+### Positive order prices
+
+List a directly quoted contract only if its permitted order prices are
+strictly positive. Lightfin uses unsigned 64-bit prices scaled by
+`100000000` for `Place`, `Amend`, and the protection price on market
+orders. The engine rejects a zero order price as `InvalidPrice`, and
+the wire format cannot represent a negative price. Zero in `minPrice`
+or `maxPrice` disables the respective collar bound. With no floor and
+a tick of `0.05`, the smallest valid order price is `0.05`.
+[Gateway protocol](protocol.md#order-prices)
+
+Check the full permitted trading range when choosing instruments. For
+example, CME's advisory covers NYMEX energy futures that can trade at zero
+or negative prices. A venue-owned strike, mark, or settlement value can
+have its own sign rules because it lives in the venue ledger. An option
+with a zero strike can still use a positive premium in Lightfin.
+[CME clearing advisory 20-160](https://www.cmegroup.com/notices/clearing/2020/04/Chadv20-160.html)
+
+If a venue requires zero or negative prices in the order book, change the
+price representation across matching, tick and collar validation, WAL
+records, snapshots, feeds, and all SDK codecs together. Give disabled
+collar bounds an explicit representation so zero can serve as an enabled
+bound. Verify ordering, matching, and replay for prices on both sides of
+zero before listing the instrument.
+
 ## Send orders and apply committed effects
 
 1. **Encode and validate `Place` and `Amend`.** Convert from the listed price

@@ -38,9 +38,9 @@ funding, exercise, and settlement.
 
 ### Engine and SDK compatibility
 
-- [ ] Document the current positive-price limit. If a target instrument needs
+- [x] Document the current positive-price limit. If a target instrument needs
   zero or negative order prices, extend matching, collars, WAL, snapshots,
-  feeds, and SDK codecs together. [CME zero and negative price examples](https://www.cmegroup.com/notices/clearing/2020/04/Chadv20-160.html)
+  feeds, and SDK codecs together. [Positive order prices](lightfin_engine/docs/derivatives-integration.md#positive-order-prices)
 - [ ] Verify cutoff and emergency-cancel latency at target book sizes. If the
   venue needs a tighter cutoff or faster cancellation than gateway fencing,
   committed pause, and individual cancels provide, evaluate sequenced engine

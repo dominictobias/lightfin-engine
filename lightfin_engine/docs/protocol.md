@@ -76,6 +76,15 @@ The four-byte length prefix is Lightfin UDP framing. Pass offset 4 to an SBE mes
 
 Command and reply bodies start with the venue ID and command sequence. A durable reply includes the original WAL sequence. A successful placement uses `CommittedPlaced`. Cancel uses `CommittedVenueCancelled` (111) with the cancelled quantity. Market lifecycle and rejected commands have their own committed reply templates. A `ProtocolError` is a separate session-level reply. In particular, `OutcomeExpired` means a prior result has aged out of the engine's deduplication window and requires reconciliation. A `NotLeader` redirect carries address family 0 (unknown), 4 or 6, a port and sixteen address bytes. IPv4 uses the first four bytes.
 
+### Order prices
+
+`Place.price` and `Amend.price` are scaled `uint64` fields and must be
+strictly positive. For a market order, `Place.price` is the worst
+acceptable execution price. A zero order price fails price validation with
+`InvalidPrice`. An order price must be an exact tick multiple and fall
+within any enabled inclusive collars. A zero market `minPrice` or
+`maxPrice` disables that bound.
+
 ### Order work limits
 
 One `Place` may inspect up to 256 crossing makers, including a maker that
