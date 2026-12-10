@@ -460,49 +460,99 @@ decisions aware of the resulting obligations. [Recovery and reconciliation](#rec
 
 ## Recover and reconcile after a gap or restart
 
-1. Persist the last fully applied private WAL sequence with the projection.
-   On restart, packet gap, or stream epoch change, discard any partial
-   record and open or keep buffering the live
-   socket. Call `replay_private_batch` over a venue-served reliable channel
-   with `RecoveryCursor::after_record(last_applied)`. Use a replay source
-   serving the same engine log and committed through the cursor.
-   On an idle socket, check the reliable replay watermark to catch a lost tail
-   datagram.
-2. In one transaction per complete record, apply all events, record execution
-   identities and resulting venue ledger changes, and advance the durable
-   cursor. Page from `RecoveryCursor::after_record(batch.through)` even when
-   the page contains zero private events. Replay through the first buffered
-   live record used for handoff, skip covered events, then resume applying
-   complete consecutive live records as checked by packet sequence. [Venue ledger recovery example](../../venue_go_example/README.md#recover-the-venue-ledger)
-3. If replay returns `CursorUnavailable`, bridge the gap from archived
-   committed executions and command outcomes or restore a reconciled venue
-   checkpoint that covers it and resume from its completed WAL record.
-   Compare working orders to committed account
-   snapshots at their WAL sequences. Those snapshots provide open orders
-   and remainders. Rebuild positions and settlement from the venue checkpoint,
-   execution history, and venue journals. Keep affected trading and clearing
-   fenced until gaps are resolved. [Committed replay protocol](protocol.md#private-account-state-plane)
-4. At a common committed boundary, reconcile pending commands against
-   receipts and private outcomes, open order IDs and remaining quantities
-   against snapshots, and maker and taker quantities against the execution
-   archive. Reconcile linear settlement cash or inverse settlement coins and
-   funding by period. For options, reconcile premiums, positions eligible for
-   exercise, exercises and assignments, and each cash or delivery obligation.
-   Resume side effects from their durable venue operation IDs so retries reuse
-   prior postings and instructions. After a cluster restore, verify the
-   recovered history and command watermarks before reopening ingress. [Cluster-loss recovery](cluster-recovery.md)
+### Resume from a retained cursor
 
-If your venue stores data from independent engine logs in the same database,
-scope the catalog, command journal, execution records, and replay cursors
-by source. For example, your application can label two sources
-`derivatives-prod` and `derivatives-test` in its endpoint configuration so
-each can have a market `40`. Keep a source label across leader changes and
-restores that continue the same committed log. Treat a fresh log or a fork
-from an earlier point as a separate source.
+1. On restart, packet gap, stream epoch change, or idle timeout, discard
+   any partial record and buffer the live feed. Call `replay_private_batch`
+   over a venue-served reliable channel with
+   `RecoveryCursor::after_record(last_applied)`. Use the same committed log
+   history and, in a Raft cluster, serve replay from the current leader.
+   An idle-time replay check can recover a lost tail datagram.
+2. Verify that every record with events contains indexes `0` through
+   `event_count - 1`. In one transaction per complete record, apply the
+   executions and outcome in order, record their identities, and advance the
+   durable cursor. After processing the batch, advance through its trailing
+   records with zero private events. Page from
+   `RecoveryCursor::after_record(batch.through)` even if the whole page is
+   empty. `committed_through` is the sampled commit watermark. Use
+   `batch.through` to determine how much of that prefix you have scanned.
+3. Replay through the entire first buffered live record used for handoff.
+   Skip covered events and check packet continuity as you resume applying
+   complete live records. WAL sequences can skip on the private feed because
+   some committed records have zero private events. If the replay source
+   returns `CursorAhead`, verify the history and wait for a source committed
+   through your saved cursor. [Committed replay protocol](protocol.md#private-account-state-plane) · [Venue ledger recovery example](../../venue_go_example/README.md#recover-the-venue-ledger)
 
-Retain exact outgoing command bytes across reconnects. Retry ambiguous
-submissions with their original sequence. If the engine returns
-`OutcomeExpired`, resolve it from the venue's durable receipt and outcome
-history before releasing exposure or issuing a new command. Journal funding,
-exercise, and settlement with stable operation IDs, the applicable market and
-WAL boundary, and the versioned inputs used to reproduce them.
+Scope the catalog, command journal, execution IDs, and cursors to their WAL
+history. Keep the same source identity across leader changes and restores
+that continue that history. Assign a new identity to an independent log or
+a fork. Retain the exact outgoing command bytes and retry ambiguous
+submissions with their original sequence. Resolve `OutcomeExpired` from
+the durable receipt and outcome history before releasing exposure or
+issuing a new command.
+
+### Bridge an expired cursor
+
+Archive committed executions and their companion private outcomes before
+compaction. Keep the record sequence, event indexes and counts, and the
+contiguous range covered by each successful replay batch, including records
+that produced zero private events. Keep the outgoing command journal and
+the effective instrument rule history with the data needed for recovery.
+Retain public lifecycle effects or a committed market catalog snapshot if
+the projection also maintains listings and statuses. Store venue
+checkpoints that pair the completed WAL cursor with positions, balances,
+working and pending reservations, and the corresponding venue journal
+position.
+
+On `CursorUnavailable`, fence affected order authorization and clearing
+while you rebuild. Use the archive to apply every missing private record
+after the saved cursor through at least `first_available - 1`. Alternatively,
+restore a reconciled venue checkpoint whose cursor reaches that boundary
+and recover subsequent venue journal entries. Resume reliable replay from
+the last completed record. If replay has compacted further, repeat the
+bridge. Keep the fence in place if any part of the range or journal remains
+unaccounted for.
+
+For example, the venue restarts with a durable cursor at WAL `508`.
+Replay returns `CursorUnavailable` with `first_available = 512`. The
+archive proves that `509` had zero private events and contains both
+complete perpetual close records at `510` and `511`, including each
+execution and its placement outcome. Apply this range to recover the
+three-contract funding positions at `511`. Resume with
+`RecoveryCursor::after_record(511)`. The partial IOC close at `512`
+then reduces the live linear position to one contract.
+
+Compare the recovered working orders to `Engine::account_snapshot(account)`
+at the snapshot's own WAL sequence. Match order IDs, prices, and remaining
+quantities there using a projection at the same sequence. Account snapshots
+cover open orders. Recover fills, positions, premiums, and cash or coin
+balances from the venue checkpoint, archive, and journals. Reconcile pending
+commands against committed outcomes and the execution archive against the
+maker and taker postings. After a cluster restore, verify the recovered
+history and gateway command watermarks before reopening ingress.
+[Cluster-loss recovery](cluster-recovery.md)
+
+### Recover funding, exercise, and settlement
+
+Persist each clearing operation with a stable venue ID, market and log
+identity, the inclusive committed WAL boundary used for its positions, the
+contract rule version, and the exact venue inputs. Reconstruct positions
+as of that boundary from a versioned projection or from an earlier
+checkpoint and the intervening complete records. Include venue-side
+position changes in their recorded order. Keep the eligibility boundary
+and the venue ledger's posting order in the journal so a rebuild preserves
+both even if a posting happened after later fills.
+
+| Operation | Boundary and inputs to recover |
+| --- | --- |
+| Funding | Use the saved period watermark and the saved index, mark, rate, and rounding inputs. In the example, use the three-contract positions at `511` even after applying the IOC at `512`. |
+| Exercise and assignment | For early exercise, use the boundary after resolving fills and conflicting orders, along with the recorded instruction and assignment. At expiry, use positions at the committed trading pause and instructions from the separate exercise cutoff. Recover the assigned quantities and cash or delivery terms. |
+| Settlement | Use the committed pause for positions at expiry or delisting. Recover the official settlement input, contract version, and cash or delivery terms. Apply the drain records separately to resolve working-order reservations. |
+
+Use the saved operation IDs to look up postings already made and to retry
+pending ones. Record ledger effects and their completion state in the
+same venue transaction. For external payments or deliveries, persist the
+instruction before sending it and reconcile its recorded ID with the
+recipient before retrying an ambiguous send. Reconcile funding by period,
+exercise and assignment quantities, and each outstanding settlement
+obligation before resuming the affected workflows.

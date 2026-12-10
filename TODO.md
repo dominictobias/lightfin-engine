@@ -30,10 +30,11 @@ funding, exercise, and settlement.
   how the venue sends protected close orders and handles partial fills, and
   document the sequencing constraints for strict reduce-only behavior.
   [Perpetual funding and closes](lightfin_engine/docs/derivatives-integration.md#fund-perpetual-positions-while-trading-stays-open)
-- [ ] Document how to recover a venue projection using complete committed WAL
+- [x] Document how to recover a venue projection using complete committed WAL
   records, snapshots, and archived executions. Show how to tie venue-side
   funding, exercise, and settlement operations to a committed boundary and
   recover after a replay cursor expires.
+  [Projection recovery and reconciliation](lightfin_engine/docs/derivatives-integration.md#recover-and-reconcile-after-a-gap-or-restart)
 
 ### Engine and SDK compatibility
 
