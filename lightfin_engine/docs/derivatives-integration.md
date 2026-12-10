@@ -8,22 +8,28 @@ differ. [Venue-cleared matching contract](venue-cleared-matching.md)
 
 ## List an instrument
 
-1. **Register the contract.** Store the instrument specification under
-   `(WAL history, marketId)` and give each rule version a committed WAL
-   sequence from which it takes effect. Keep the multiplier, price quotation,
-   underlying, collateral and settlement assets, and the product-specific
-   rules below in the venue catalog. Use a separate market ID and symbol for
-   each futures contract month or combination of option underlying,
-   expiration, strike, and right.
-2. **Check the book definition.** Use `ListMarket.definition` for live
-   listings or define the market in the bootstrap TOML. Check the proposed
-   wire values against the table below. [SBE schema](../schema/lightfin.xml)
+Create the contract in your venue catalog and open its order book in
+Lightfin. Lightfin manages its write-ahead log (WAL), records commands such
+as `ListMarket` and `Place`, and assigns each committed record a
+`walSequence`. The steps below use one Lightfin engine or Raft cluster.
+
+1. **Register the contract.** Choose an unused `uint16` book ID, such as
+   `40`, and store the instrument specification under that `marketId` in
+   your venue catalog. Keep the multiplier, price quotation, underlying,
+   collateral and settlement assets, and the product-specific rules below.
+   Use a separate market ID and symbol for each futures contract month or
+   combination of option underlying, expiration, strike, and right.
+2. **Define the book.** Set `ListMarket.definition.marketId = 40` for a live
+   listing or set `id = 40` in the book's `[[market]]` entry in the bootstrap
+   TOML. Check the proposed wire values against the table below. Use the same
+   ID in `Place.marketId` to send orders to that book.
+   [Bootstrap TOML example](../config/venue.example.toml) · [SBE schema](../schema/lightfin.xml)
 3. **Verify activation.** Send a live listing with the
-   `market_administration` grant. Save the `CommittedMarketChanged` WAL
-   sequence as the initial effective boundary and verify the `Active`
+   `market_administration` grant. Save `CommittedMarketChanged.walSequence`
+   as the first rule version's effective boundary and verify the `Active`
    definition against `MarketListed` or the committed market catalog. For a
-   bootstrap market, use the bootstrap definition from the start of that
-   history. Publish the verified mapping to trading, risk, and clearing
+   bootstrap market, use the bootstrap definition from the start of the log.
+   Publish the verified mapping to trading, risk, and clearing
    before enabling order entry. [Market lifecycle protocol](protocol.md#market-lifecycle)
 4. **Version subsequent changes.** For a venue-only change, fence order
    entry and reconcile through a committed pause. Resolve in-flight commands
@@ -63,7 +69,7 @@ differ. [Venue-cleared matching contract](venue-cleared-matching.md)
    working orders, and pending commands, including for venue-authorized
    closes and liquidations. Enforce position limits and reduce-only policies
    in the venue. In the same venue transaction, persist the reservation
-   change and exact outgoing bytes under `(WAL history, venueId, sequence)`.
+   change and exact outgoing bytes under `(venueId, sequence)`.
    Link the command to the order's `(venueId, orderSequence)`.
    Send the persisted, presequenced frames through your venue SDK. Use the
    original bytes and command sequence on retry. [Gateway protocol](protocol.md)
@@ -83,17 +89,17 @@ differ. [Venue-cleared matching contract](venue-cleared-matching.md)
 
 | Committed input | Venue projection |
 | --- | --- |
-| `VenueExecution` | Decode the actual match price and contract quantity. Apply both account legs using `aggressorSide` for the taker and the opposite side for the maker. Update the working maker to `makerRemainingQuantity` and deduplicate by `(history, walSequence, fillIndex)`. |
+| `VenueExecution` | Decode the actual match price and contract quantity. Apply both account legs using `aggressorSide` for the taker and the opposite side for the maker. Update the working maker to `makerRemainingQuantity` and deduplicate by `(walSequence, fillIndex)`. |
 | `VenueOrderPlaced` | Finalize the taker's working reservation after the executions in that record. Use `restingQuantity` to retain exposure for the live remainder and release unused coverage. |
 | `VenueOrderAmended` | Resolve the pending replacement using its command ID. Reconcile `previousQuantity` with the original remainder at sequencing, then retain coverage for `restingQuantity` at the replacement price under the same order ID. |
 | `VenueOrderCancelled` | Release the committed `cancelledQuantity` from the working reservation after applying any preceding fills. |
-| `CommandRejected` | Resolve the outgoing command by `(venueId, commandSequence)` within its WAL history. Release a rejected placement's pending reservation or a rejected amend's extra reservation. For a rejected amend or cancel, reconcile the working reservation against the fills and other outcomes already applied. |
+| `CommandRejected` | Resolve the outgoing command using the event's `venueId` and `commandSequence`. Release a rejected placement's pending reservation or a rejected amend's extra reservation. For a rejected amend or cancel, reconcile the working reservation against the fills and other outcomes already applied. |
 | `MarketListed`, `MarketStatusChanged` | Apply the public catalog change in WAL order. Use the lifecycle receipt's WAL sequence as a boundary for private replay, even when that record has zero private events. |
 
-Join executions to the specification version effective at their `walSequence`
-for that history and `marketId`. Public `Trade.eventIndex` has the same fill
-ordinal as `VenueExecution.fillIndex` and can be used to cross-check the
-public feed.
+For each execution, look up the contract by `VenueExecution.marketId`. Use
+the latest rule version whose start sequence is at or before the event's
+`walSequence`. Public `Trade.eventIndex` has the same fill ordinal as
+`VenueExecution.fillIndex` and can be used to cross-check the public feed.
 
 For example, a five-contract GTC placement at WAL `110` fills two and rests
 three. Convert the two fills to position exposure and keep working coverage
@@ -179,10 +185,10 @@ settlement method.
   exchange separately from final variation and close the delivery obligation
   after both legs are confirmed. [CME cash settlement and physical delivery](https://www.cmegroup.com/articles/2025/cash-settlement-vs-physical-delivery.html)
 
-Persist each daily and final clearing run with its clearing date, WAL history,
-market ID, complete WAL boundary, contract version, and official price
-inputs. Use stable venue operation IDs for cash postings and delivery
-instructions so replay or retries reuse the same operations. [Recovery and reconciliation](#recover-and-reconcile-after-a-gap-or-restart)
+Persist each daily and final clearing run with its clearing date, `marketId`,
+complete WAL boundary, contract version, and official price inputs. Use
+stable venue operation IDs for cash postings and delivery instructions so
+replay or retries reuse the same operations. [Recovery and reconciliation](#recover-and-reconcile-after-a-gap-or-restart)
 
 ## Linear perpetual futures
 
@@ -196,13 +202,8 @@ instructions so replay or retries reuse the same operations. [Recovery and recon
   Convert to underlying units using the multiplier. For example, two long
   contracts of 0.01 BTC each opened at 50,000 USD/BTC and closed at 51,000
   produce `2 × 0.01 × (51000 − 50000) = 20 USD` of gross price P&L for that
-  leg. Book funding in the venue against the position at the recorded funding
-  boundary, separately from price P&L, using the archived rate and mark inputs.
-- **Lifecycle.** Use `SetMarketStatus(Paused)` for a trading halt. Apply the
-  venue's funding schedule across the halt and reconcile positions and funding
-  before returning to `Active`. A perpetual has no scheduled expiry. On
-  delisting, drain and retire the book and resolve positions using the venue's
-  termination terms.
+  leg. For funding, multiply contracts by underlying units per contract and
+  by the funding mark to get the position value in settlement currency.
 
 ## Inverse perpetual futures
 
@@ -216,12 +217,121 @@ instructions so replay or retries reuse the same operations. [Recovery and recon
   quote face value divided by the execution price. For two long contracts
   with 100 USD face value each, opened at 20,000 USD/BTC and closed at
   25,000, gross price P&L is `2 × 100 × (1/20000 − 1/25000) = 0.002 BTC`.
-  Apply funding on the coin-denominated position value per the instrument
-  rules. Reconcile both the number of contracts and the underlying-denominated
-  ledger, using the recorded price inputs and rounding rules.
-- **Lifecycle.** Pause and resume with `SetMarketStatus`. On delisting, drain
-  and retire the book, record the termination reference and boundary, and
-  settle remaining exposure in the contract's specified underlying asset.
+  For funding, multiply contracts by the fixed quote face value and divide
+  by the funding mark to get the position value in the underlying asset.
+
+## Fund perpetual positions while trading stays open
+
+These examples use separate BTC/USD books on the same Lightfin engine. The
+linear contract is for `0.01 BTC` and settles in USD. The inverse contract
+has a `100 USD` face value and settles in BTC. Both have a one-contract lot.
+The venue's example rules define the 08:00 UTC funding cutoff as the commit
+watermark sampled by its funding scheduler when the period comes due.
+
+1. **Record the boundary.** Sample `committed_through` from a
+   `replay_private_batch` response served from the current leader's committed
+   WAL in a Raft deployment. Persist one boundary per market and funding
+   period with the scheduled time, observation time, and contract version.
+   A retry or leader change reuses the saved boundary. If
+   the scheduled observation is lost before it can be recorded, use the
+   venue's missed-cutoff rule and journal the decision. This policy assigns
+   fills by WAL sequence at the observed watermark. A fill sequenced before
+   08:00 UTC can land after the funding cutoff if it commits after the sample.
+   [Committed replay protocol](protocol.md#public-market-data-exhaust)
+2. **Reconcile the position at that boundary.** Suppose A starts long four
+   contracts and B starts short four in each market. They close one contract
+   against each other in the linear book at WAL `510` and one in the inverse
+   book at `511`. The sampled `committed_through` is `511`. Replay complete
+   private records until `batch.through >= 511` and compute the funding
+   positions using effects through `511`, inclusive. Both books stay active.
+   The linear IOC close at WAL `512` below affects the live position and is
+   outside this funding period. If the live projection has passed `511`, use
+   a versioned position view or reconstruct the boundary from an earlier
+   checkpoint and complete records.
+3. **Record inputs and post funding.** The venue's index source returns
+   `24990 USD/BTC`. The venue applies its mark rule to obtain
+   `25000 USD/BTC` and its funding rate rule to the period's inputs to obtain
+   `+0.04%`. Archive the source observations, timestamps, rule version, final
+   mark and rate, and any fallback decision. For this period A pays B on
+   three contracts in each book. Round in each settlement asset under its
+   contract rules and keep funding separate from trade P&L.
+   [Linear and inverse funding calculations](https://www.bybit.com/en/help-center/article/Funding-fee-calculation)
+
+| Contract | A pays B at WAL boundary `511` |
+| --- | --- |
+| Linear | `3 × 0.01 × 25000 × 0.0004 = 0.30 USD` |
+| Inverse | `3 × 100 ÷ 25000 × 0.0004 = 0.0000048 BTC` |
+
+Use a stable operation ID for each posting. On restart, recover the same
+position boundary and inputs before retrying the ledger transaction.
+Serialize postings with collateral and risk updates. [Recovery and reconciliation](#recover-and-reconcile-after-a-gap-or-restart)
+
+### Submit a protected reduce-only close
+
+In the linear book, A wants to sell up to the three remaining contracts.
+The venue can enforce strict reduce-only for this close by sequencing one
+nonresting order at a time for A's position. Use the same workflow in the
+inverse book, where a buy reduces a short and price P&L settles in BTC.
+
+1. **Fence the affected position.** Across all gateways and venue workflows,
+   block competing orders and other actions that can change the position
+   or leave fillable orders against it. Resolve committed outcomes for pending
+   placements and amendments, cancel the account's working orders in the
+   market, and apply complete records through those outcomes. A resting maker
+   can fill before its cancel sequences. Confirm the position and empty
+   working-order set before sizing the close. Keep the fence durable across
+   retries and restarts.
+2. **Send a protected order.** Use a fresh `Place` with `orderType = Market`,
+   `timeInForce = ImmediateOrCancel`, `postOnly = False`, and quantity at most
+   the reconciled absolute position. For A's sell, `price` is the minimum
+   acceptable execution price. For a buy to close a short it is the maximum.
+   Validate the protection price and quantity against tick, lot, and collar
+   rules. For a USD `0.05` tick and minimum execution price of `24950.00`,
+   encode `price = 2495000000000` and `quantity = 300000000` for three
+   contracts. Use `FillOrKill` when the close must execute its full quantity
+   at protected prices or produce zero fills. [SBE schema](../schema/lightfin.xml)
+3. **Apply the complete outcome.** At WAL `512`, protected liquidity is
+   available for two contracts. Apply the `VenueExecution` records at their
+   actual prices. `VenueOrderPlaced` reports `filledQuantity = 200000000`,
+   `restingQuantity = 0`, and `PartiallyFilledCancelled`. A remains long one
+   contract. Release coverage for the unfilled portion after applying the
+   whole record. While the outcome is uncertain, keep the fence and retry
+   the original command bytes. To attempt the last contract, authorize a
+   fresh order from the reconciled position and recheck price protection.
+
+Lightfin matches using the submitted side, quantity, and price protection.
+The venue must preserve enough reducible position for the entire order until
+it sequences. An IOC remainder terminates with that command. If the venue
+allows working reduce-only orders, it must ensure their fills can only move
+the position toward zero, even when working and pending orders fill in an
+unexpected order. [Venue exposure and command lifecycle](venue-cleared-matching.md#venue-exposure-and-command-lifecycle)
+
+### Halt or delist a perpetual
+
+- **Temporary halt.** Fence new placements and amendments, commit
+  `SetMarketStatus(Paused)`, and replay complete records through its receipt
+  sequence. Cancels can still drain working orders. Apply the instrument's
+  funding schedule and reference-price fallback rules while halted. If a
+  period is due during the halt, record that period's own cutoff and inputs
+  under the same venue policy. Before committing `Active` and reopening order
+  entry, reconcile funding and working-order reservations. Reauthorize or
+  cancel any orders left working under the current risk inputs.
+- **Delisting.** Use the committed pause as the final matching boundary.
+  Reconcile positions there and resolve pending commands and working orders
+  through the drain. Verify an empty committed book and commit `Retired`.
+  Apply the instrument's final funding and termination rules to the
+  reconciled positions. Record the pause boundary, any final funding
+  boundary, and the official termination price with its source and rule
+  version. Settle the linear book in USD and the inverse book in BTC using
+  their respective price P&L formulas and stable posting IDs, then close the
+  positions in the venue ledger. [Pause, drain, and retire a book](#pause-drain-and-retire-a-book)
+
+For example, if A still holds one linear contract and three inverse contracts
+at the respective delisting pauses, with a `24000 USD/BTC` basis and a venue
+termination price of `25000 USD/BTC`, the price P&L is
+`1 × 0.01 × (25000 − 24000) = 10 USD` and
+`3 × 100 × (1/24000 − 1/25000) = 0.0005 BTC`. Post any final funding separately
+under the contract's termination schedule.
 
 ## European cash-settled options
 
@@ -242,6 +352,31 @@ instructions so replay or retries reuse the same operations. [Recovery and recon
   trading. Drain and retire the series. Before paying exercise proceeds,
   reconcile the position at the trading cutoff and record the official
   settlement value, exercise decisions, and cash postings in the venue.
+
+### Expiry with a separate exercise cutoff
+
+Consider a hypothetical cash-settled call with strike `4000` and a USD `10`
+multiplier per point. Its venue rules end trading at 16:00 UTC and require
+the venue to record exercise instructions by 16:30 UTC on expiry day. The
+venue keeps accepting instructions after the book is paused or retired and
+applies valid instructions at expiry using the official settlement value.
+The holder starts the day long two contracts, bought at a premium of `12`
+points each, and has a working offer to close both. The writer of the two
+contracts buys one back just before the pause.
+
+| Boundary | Venue reconciliation |
+| --- | --- |
+| Fill at WAL `410` | Apply `VenueExecution`. At a premium of `15` points, the seller receives USD `150` and the buyer pays USD `150`. Both positions shrink to one contract, and `makerRemainingQuantity` leaves one contract on the offer. The holder's net premium paid is `2 × 12 × 10 − 150 = 90 USD`. |
+| Trading pause at WAL `411` | Record the `CommittedMarketChanged` sequence and replay complete private records through it. Verify `batch.through >= 411`, since the pause produces zero private events. Capture the expiry positions of one long and one short from the venue projection. |
+| Book drain at WAL `412` | Apply `VenueOrderCancelled` for the remaining offer and release its order reservation. Verify the book is empty at a committed snapshot and retire it. Resolve any commands still pending against their committed outcomes. |
+| Exercise cutoff at 16:30 UTC | The holder's instruction for one contract was durably recorded at 16:20 UTC. Reconcile the instruction journal against the positions at WAL `411`, then apply the venue's cutoff and allocation rules. |
+
+The official settlement value is `4040`, so the exercised call creates a
+USD `400` credit to the holder and a USD `400` debit to the assigned writer.
+Post these separately from the trade premiums. Record the pause sequence
+with the market ID, the venue instruction and assignment IDs, and the
+versioned settlement input. Use those records to retry the same cash postings
+and reconcile the series through payment. [Private account state plane](protocol.md#private-account-state-plane)
 
 ## American physically settled options
 
@@ -267,6 +402,45 @@ instructions so replay or retries reuse the same operations. [Recovery and recon
   through its own cutoff. Reconcile exercised and assigned quantities,
   expired positions, and unsettled deliveries independently of book status.
 
+### A fill races an early exercise request
+
+In this example, a holder owns two calls with a USD `50` strike and a
+100-share deliverable. A one-contract sell order is working to close part
+of the position. The holder submits a request to exercise exactly two
+contracts while the series is active. The venue records the request as
+pending, fences conflicting submissions for the holder across its gateways,
+and sends `Cancel` for the working sell. The order can still fill until the
+cancel is sequenced. [Example early exercise and assignment rules](https://www.optionseducation.org/optionsoverview/exercising-options)
+
+1. At WAL `310`, another account buys the resting contract at a premium of
+   USD `2.50` per share. Apply the complete fill record. `VenueExecution`
+   credits the holder USD `250` of premium, reduces its long position to
+   one, and gives the maker a `makerRemainingQuantity` of zero. The buyer
+   opens one long contract and pays the premium.
+2. At WAL `311`, the cancel receives `CommandRejected` with `OrderNotFound`.
+   Apply complete records through `311` before resolving the exercise, even
+   if `CommittedRejected` arrived first. Resolve outstanding placements and
+   amendments, cancel any conflicting remainder, and reconcile open orders
+   against a committed account snapshot at its WAL sequence. The earlier
+   fill accounts for the missing order and sets the available exercise
+   quantity to one. Reject the request for two under this example's
+   exact-quantity rule.
+3. A fresh instruction for one contract arrives inside the exercise window.
+   Repeat the fencing and position checks and verify the holder has the
+   strike cash. Apply the venue assignment rules to the reconciled short
+   positions. In this example the eligible writer has two shorts and no
+   pending or working orders in the series. Serialize its assignment with
+   order authorization and check the share deliverable. In one venue
+   transaction, consume one long and one short and create a delivery
+   obligation for 100 shares from the writer against USD `5000` from the
+   holder. The buyer of the resting order keeps one long and the writer
+   keeps one short.
+
+Persist the exercise, assignment, and delivery with stable venue operation
+IDs, the contract version, and the complete committed WAL boundary used for
+eligibility. Reconcile the delivery confirmations and keep subsequent risk
+decisions aware of the resulting obligations. [Recovery and reconciliation](#recover-and-reconcile-after-a-gap-or-restart)
+
 ## Pause, drain, and retire a book
 
 1. Fence new placements at the venue and send `SetMarketStatus(Paused)`.
@@ -286,13 +460,14 @@ instructions so replay or retries reuse the same operations. [Recovery and recon
 
 ## Recover and reconcile after a gap or restart
 
-1. Persist the WAL history identifier and last fully applied private WAL
-   sequence with the projection. On restart, packet gap, or stream epoch
-   change, discard any partial record and open or keep buffering the live
+1. Persist the last fully applied private WAL sequence with the projection.
+   On restart, packet gap, or stream epoch change, discard any partial
+   record and open or keep buffering the live
    socket. Call `replay_private_batch` over a venue-served reliable channel
-   with `RecoveryCursor::after_record(last_applied)`. Use the matching history
-   and a replay source committed through the cursor. On an idle socket,
-   check the reliable replay watermark to catch a lost tail datagram.
+   with `RecoveryCursor::after_record(last_applied)`. Use a replay source
+   serving the same engine log and committed through the cursor.
+   On an idle socket, check the reliable replay watermark to catch a lost tail
+   datagram.
 2. In one transaction per complete record, apply all events, record execution
    identities and resulting venue ledger changes, and advance the durable
    cursor. Page from `RecoveryCursor::after_record(batch.through)` even when
@@ -316,6 +491,14 @@ instructions so replay or retries reuse the same operations. [Recovery and recon
    Resume side effects from their durable venue operation IDs so retries reuse
    prior postings and instructions. After a cluster restore, verify the
    recovered history and command watermarks before reopening ingress. [Cluster-loss recovery](cluster-recovery.md)
+
+If your venue stores data from independent engine logs in the same database,
+scope the catalog, command journal, execution records, and replay cursors
+by source. For example, your application can label two sources
+`derivatives-prod` and `derivatives-test` in its endpoint configuration so
+each can have a market `40`. Keep a source label across leader changes and
+restores that continue the same committed log. Treat a fresh log or a fork
+from an earlier point as a separate source.
 
 Retain exact outgoing command bytes across reconnects. Retry ambiguous
 submissions with their original sequence. If the engine returns

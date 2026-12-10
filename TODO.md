@@ -18,15 +18,18 @@ funding, exercise, and settlement.
   where the venue supplies settlement prices, delivery terms, and calendar rules,
   and how it uses the committed pause boundary to reconcile expiry positions.
   [Dated futures walkthrough](lightfin_engine/docs/derivatives-integration.md#dated-futures)
-- [ ] Extend the options walkthroughs with a fill racing early exercise and an
+- [x] Extend the options walkthroughs with a fill racing early exercise and an
   expiry with a distinct exercise cutoff. Show which Lightfin records the venue
   uses to reconcile premium, positions, and working orders before applying its
   exercise, assignment, or delivery rules.
-- [ ] Extend the linear and inverse perpetual walkthroughs. Show how a venue
+  [Early exercise](lightfin_engine/docs/derivatives-integration.md#a-fill-races-an-early-exercise-request) ·
+  [Expiry](lightfin_engine/docs/derivatives-integration.md#expiry-with-a-separate-exercise-cutoff)
+- [x] Extend the linear and inverse perpetual walkthroughs. Show how a venue
   records a funding cutoff against committed fills while trading stays open,
   applies its own index and mark inputs, and handles a halt or delisting. Show
   how the venue sends protected close orders and handles partial fills, and
   document the sequencing constraints for strict reduce-only behavior.
+  [Perpetual funding and closes](lightfin_engine/docs/derivatives-integration.md#fund-perpetual-positions-while-trading-stays-open)
 - [ ] Document how to recover a venue projection using complete committed WAL
   records, snapshots, and archived executions. Show how to tie venue-side
   funding, exercise, and settlement operations to a committed boundary and
