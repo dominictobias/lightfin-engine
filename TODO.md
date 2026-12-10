@@ -46,10 +46,10 @@ funding, exercise, and settlement.
   deployment targets would justify evaluating sequenced controls with
   bounded work and replayable outcomes.
   [Cutoff and emergency-cancel benchmarks](lightfin_engine/docs/performance-experiments.md#committed-market-cutoff-and-emergency-cancel)
-- [ ] Validate any requirement for atomic multileg execution against the
+- [x] Validate any requirement for atomic multileg execution against the
   single-book command model. Document the legging risk of independent orders
-  and use confirmed product requirements to decide whether Lightfin needs an
-  atomic matching primitive.
+  and identify which confirmed product requirements would call for an atomic
+  matching primitive. [Multileg execution](lightfin_engine/docs/derivatives-integration.md#trade-multiple-legs)
 - [ ] Test representative futures, option, and linear and inverse perpetual
   order flows through the engine and SDKs. Verify tick and lot validation, fills
   and remainders, cutoff ordering, protected IOC/FOK behavior, and market drain

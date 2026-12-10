@@ -137,6 +137,46 @@ WAL `113` reduces the remainder to two. The cancel at WAL `114` releases
 coverage for those two contracts. All quantities in this example are in
 contracts before wire scaling.
 
+## Trade multiple legs
+
+A `Place` targets one `marketId`. Each leg submitted as a separate
+`Place` has its own command identity, WAL record, and committed outcome.
+Packing the legs in one datagram preserves their independent outcomes.
+`FillOrKill` covers the requested quantity in that order's book.
+[Gateway framing and packing](protocol.md#packing)
+
+For example, a calendar roll buys two near-month contracts and sells two
+far-month contracts. The buy fills at WAL `180`. At WAL `181`, the
+far-month book has insufficient bids at the protected sell price and the
+sell receives a committed `NotFillable` rejection. The account's
+near-month position increases by two contracts. A second attempt to
+sell the far month can trade at a different price or still find
+insufficient liquidity. Per-leg protection bounds each execution price.
+The venue must account for the resulting unhedged position.
+
+If the product allows independent execution, persist a venue strategy ID
+with each leg's exact command bytes and reserve for the worst permitted
+sequence of fills, including an unhedged leg. Apply each complete WAL
+record in order and reconcile ambiguous outcomes before sending any
+compensating order. A hedge or unwind is a fresh, risk-authorized command
+with its own execution price and outcome.
+[Venue exposure and command lifecycle](venue-cleared-matching.md#venue-exposure-and-command-lifecycle)
+
+If traders can meet each other in a dedicated strategy book, the venue
+can list the strategy as a separate instrument with fixed leg ratios and
+a supported price convention. One execution in that book gives the venue
+one committed input from which to post all associated obligations in a
+venue transaction. This uses liquidity posted to the strategy book.
+[Positive order prices](#positive-order-prices)
+
+The products described in this guide use single-book orders. An
+all-or-none guarantee across multiple outright books would require an
+engine primitive. Before designing one, confirm eligible books and
+liquidity, leg ratios, the net-price rule, priority, whether partial
+execution in whole strategy units is allowed, and work limits. Sequence
+and commit all legs of an execution as one bounded, replayable transition
+with a durable outcome that retries can recover.
+
 ## Dated futures
 
 This example uses a hypothetical March 2027 contract for 100 units of a

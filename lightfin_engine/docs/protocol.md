@@ -125,6 +125,10 @@ before submitting the first amendment.
 
 Send one or more complete frames back-to-back in a command-plane datagram, up to 1,400 bytes including the length prefixes. A packet fits 21 place orders. Walk every reply in each datagram. Several durable acknowledgements may arrive packed together even when the sender issued commands individually. Lightfin skips a well-delimited invalid frame and stops at a broken frame boundary.
 
+Packing preserves independent sequencing and outcomes. When two orders
+in one datagram commit, each has its own WAL record even if the orders
+target different markets. [Multileg execution](derivatives-integration.md#trade-multiple-legs)
+
 Live public and private feeds use the same datagram size and packing. Walk every frame in a feed datagram in order. Each event frame carries its own packet sequence, including when several events share a datagram.
 
 ## Durability
