@@ -6,7 +6,8 @@
 //! tiny and every command exercises match + settle) against a node's command
 //! plane, following `NotLeader` redirects. With `--book-config` it seeds deep
 //! two-sided books and runs a mix of cancels, fills, and resting orders across
-//! all configured markets. It measures **committed**
+//! all configured markets. With `--pause-and-drain` it benchmarks a committed
+//! pause followed by individual cancels and verifies retirement. It measures **committed**
 //! throughput and send->commit latency — i.e. the quorum round trip that is the
 //! binding constraint once the matching path is off the critical path.
 //!
@@ -19,6 +20,7 @@
 //! and a `--price`/`--quantity` within that market's limits.
 
 use std::net::{SocketAddr, UdpSocket};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -49,7 +51,8 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     venue_id: u32,
 
-    /// Market to trade. Must exist in the deployed venue config.
+    /// Market to trade in the alternating workload or to pause and drain.
+    /// Must exist in the deployed venue config.
     #[arg(long, default_value_t = 1)]
     market_id: u16,
 
@@ -62,9 +65,8 @@ struct Args {
     #[arg(long, default_value = "1.0")]
     quantity: String,
 
-    /// Use the server's venue TOML to seed and trade all markets. Requires a
-    /// fresh benchmark cluster. Single-market price and quantity flags
-    /// apply only to the default alternating workload.
+    /// Use the server's venue TOML to seed books. The mixed workload trades
+    /// all configured markets. Requires a fresh benchmark cluster.
     #[arg(long)]
     book_config: Option<PathBuf>,
 
@@ -75,6 +77,11 @@ struct Args {
     /// Number of resting orders seeded at each price level.
     #[arg(long, default_value_t = 16, requires = "book_config")]
     orders_per_level: u32,
+
+    /// Seed the selected market, commit its pause, and cancel every seeded
+    /// order. The gateway needs trading and market_administration grants.
+    #[arg(long, requires = "book_config", conflicts_with_all = ["commands", "warmup"])]
+    pause_and_drain: bool,
 
     /// Account that supplies resting liquidity.
     #[arg(long, default_value_t = 1)]
@@ -125,8 +132,18 @@ fn main() -> anyhow::Result<()> {
             args.maker != args.taker,
             "--maker and --taker must differ for deep books"
         );
-        let config =
+        let mut config =
             VenueConfig::load(path).with_context(|| format!("loading {}", path.display()))?;
+        if args.pause_and_drain {
+            config
+                .markets
+                .retain(|market| market.id.0 == args.market_id);
+            ensure!(
+                !config.markets.is_empty(),
+                "unknown --market-id {}",
+                args.market_id
+            );
+        }
         Workload::Deep(Books::new(config, args.levels, args.orders_per_level)?)
     } else {
         Workload::Alternating {
@@ -136,12 +153,12 @@ fn main() -> anyhow::Result<()> {
         }
     };
     let first_seq = 1_u64;
+    let measure_from = first_seq
+        .checked_add(workload.seed_orders())
+        .and_then(|seq| seq.checked_add(args.warmup))
+        .context("command sequences overflow u64")?;
     ensure!(
-        first_seq
-            .checked_add(workload.seed_orders())
-            .and_then(|seq| seq.checked_add(args.warmup))
-            .and_then(|seq| seq.checked_add(args.commands))
-            .is_some(),
+        measure_from.checked_add(args.commands).is_some(),
         "command sequences overflow u64",
     );
 
@@ -156,6 +173,11 @@ fn main() -> anyhow::Result<()> {
     if let Workload::Deep(books) = &workload {
         books.describe();
     }
+    if args.pause_and_drain
+        && let Workload::Deep(books) = workload
+    {
+        return pause_and_drain(&socket, &mut leader, &candidates, &args, books);
+    }
 
     let summary = run_load(
         &socket,
@@ -163,7 +185,8 @@ fn main() -> anyhow::Result<()> {
         &candidates,
         &args,
         &workload,
-        first_seq,
+        first_seq..measure_from + args.commands,
+        measure_from,
     )?;
     summary.print();
     Ok(())
@@ -172,13 +195,15 @@ fn main() -> anyhow::Result<()> {
 enum Workload {
     Alternating { price: u64, quantity: u64 },
     Deep(Books),
+    Status(u16, wire::MarketStatus),
+    Drain { first_order: u64, quantity: u64 },
 }
 
 impl Workload {
     fn seed_orders(&self) -> u64 {
         match self {
-            Self::Alternating { .. } => 0,
             Self::Deep(books) => books.seed_orders(),
+            _ => 0,
         }
     }
 
@@ -186,6 +211,19 @@ impl Workload {
         let (price, quantity) = match *self {
             Self::Alternating { price, quantity } => (price, quantity),
             Self::Deep(ref books) => return books.command(args, first_seq, sequence),
+            Self::Status(market_id, status) => return Command::Status(market_id, status),
+            Self::Drain {
+                first_order,
+                quantity,
+            } => {
+                return Command::Cancel(
+                    wire::CancelOrder {
+                        order_sequence: first_order + (sequence - first_seq),
+                        account_id: args.maker,
+                    },
+                    quantity,
+                );
+            }
         };
         let maker = (sequence - first_seq).is_multiple_of(2);
         let (account_id, side, disposition) = if maker {
@@ -213,14 +251,16 @@ impl Workload {
 
 enum Command {
     Place(wire::PlaceOrder, wire::Disposition),
-    Cancel(wire::CancelOrder),
+    Cancel(wire::CancelOrder, u64),
+    Status(u16, wire::MarketStatus),
 }
 
 impl Command {
     fn request(self) -> wire::Request {
         match self {
             Self::Place(order, _) => wire::Request::Place(order),
-            Self::Cancel(order) => wire::Request::Cancel(order),
+            Self::Cancel(order, _) => wire::Request::Cancel(order),
+            Self::Status(market_id, status) => wire::Request::SetMarketStatus { market_id, status },
         }
     }
 
@@ -241,11 +281,88 @@ impl Command {
                         disposition,
                     })
             }
-            Self::Cancel(order) => {
-                matches!(outcome, wire::Outcome::Cancelled { order_sequence, .. } if order_sequence == order.order_sequence)
+            Self::Cancel(order, quantity) => {
+                outcome
+                    == wire::Outcome::Cancelled {
+                        order_sequence: order.order_sequence,
+                        cancelled_quantity: quantity,
+                    }
+            }
+            Self::Status(market_id, status) => {
+                outcome == wire::Outcome::MarketChanged { market_id, status }
             }
         }
     }
+}
+
+fn pause_and_drain(
+    socket: &UdpSocket,
+    leader: &mut SocketAddr,
+    candidates: &[SocketAddr],
+    args: &Args,
+    books: Books,
+) -> anyhow::Result<()> {
+    let market = books
+        .single_market()
+        .context("--pause-and-drain requires exactly one market")?;
+    let market_id = market.id.0;
+    let quantity = market.min_order_size;
+    let first_order = 1;
+    let pause_sequence = first_order + books.seed_orders();
+    let first_cancel = pause_sequence + 1;
+    let retire_sequence = first_cancel + books.seed_orders();
+
+    // Each phase waits for all its committed replies before submitting the
+    // next. Seeding and retirement sit outside the measured interval.
+    let mut run = |workload: &Workload, range, measure_from| {
+        run_load(
+            socket,
+            leader,
+            candidates,
+            args,
+            workload,
+            range,
+            measure_from,
+        )
+    };
+    run(
+        &Workload::Deep(books),
+        first_order..pause_sequence,
+        pause_sequence,
+    )?;
+    let cutoff = Instant::now();
+    let pause = run(
+        &Workload::Status(market_id, wire::MarketStatus::Paused),
+        pause_sequence..first_cancel,
+        pause_sequence,
+    )?;
+    let drain = run(
+        &Workload::Drain {
+            first_order,
+            quantity,
+        },
+        first_cancel..retire_sequence,
+        first_cancel,
+    )?;
+    let cutoff_to_empty = cutoff.elapsed();
+    run(
+        &Workload::Status(market_id, wire::MarketStatus::Retired),
+        retire_sequence..retire_sequence + 1,
+        retire_sequence,
+    )?;
+    println!(
+        "pause committed at WAL {} in {} µs (retransmitted prefixes: {}, NotLeader redirects: {})",
+        pause.measured_wal_range.0,
+        pause.elapsed.as_micros(),
+        pause.retransmits,
+        pause.not_leader,
+    );
+    println!(
+        "cutoff to all cancels acknowledged: {} µs, with empty book verified by committed retirement",
+        cutoff_to_empty.as_micros(),
+    );
+    drain.print();
+    Ok(())
 }
 
 struct Summary {
@@ -298,11 +415,12 @@ fn run_load(
     candidates: &[SocketAddr],
     args: &Args,
     workload: &Workload,
-    first_seq: u64,
+    sequences: Range<u64>,
+    measure_from: u64,
 ) -> anyhow::Result<Summary> {
-    let total = workload.seed_orders() + args.warmup + args.commands;
-    let last_seq = first_seq + total - 1;
-    let measure_from = last_seq + 1 - args.commands;
+    let first_seq = sequences.start;
+    let total = sequences.end - first_seq;
+    let last_seq = sequences.end - 1;
 
     let window = args.in_flight.max(1);
     let ring = (window * 2).next_power_of_two() as usize;
@@ -316,7 +434,8 @@ fn run_load(
     let mut sent_upto = first_seq - 1;
     let mut highest_sent = sent_upto;
 
-    let mut latencies: Vec<u32> = Vec::with_capacity(args.commands.min(5_000_000) as usize);
+    let mut latencies: Vec<u32> =
+        Vec::with_capacity((sequences.end - measure_from).min(5_000_000) as usize);
     let mut measured: u64 = 0;
     let mut measured_wal_range = (0, 0);
     let mut measure_start = None;

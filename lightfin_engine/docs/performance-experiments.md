@@ -216,6 +216,82 @@ of 16,777,216 private feed events (0.025%). The other trials received every
 expected event on both feeds. All trials had zero retransmitted command
 prefixes, leader redirects, and skipped checkpoints during load.
 
+## Committed market cutoff and emergency cancel
+
+The cutoff has two distinct measurements. The pause receipt reports the
+committed boundary after which the market rejects new places and
+amendments. The drain finishes when every individual cancel has a
+committed receipt. The venue keeps the admission fence and continues to
+cover working orders until it applies the corresponding WAL records.
+[Pause, drain, and retire a book](derivatives-integration.md#pause-drain-and-retire-a-book)
+
+Run on a fresh benchmark log with the same venue TOML on all voters.
+Grant the load generator's gateway both `trading` and
+`market_administration`. Use a dedicated test market with enough order
+and price-level capacity. The load generator seeds both sides, waits for
+all placements to commit, and then sends `SetMarketStatus(Paused)`.
+After the pause receipt it submits one cancel per seeded order using
+the owning gateway and account. It checks the ID and cancelled quantity
+on every receipt and verifies the empty book by committing retirement.
+
+```sh
+lightfin-loadgen --target "$leader" --peers "$voters" \
+  --book-config benchmark.toml --market-id 1 --levels 64 \
+  --orders-per-level 16 --in-flight 1024 --pause-and-drain
+```
+
+The driver reports pause send-to-commit latency, the elapsed time from
+the start of the cutoff phase to the last cancel acknowledgement, and
+individual cancel latency percentiles. Seeding and retirement are
+outside the measured interval. The benchmark driver is the only sender
+to the measured book. For a venue rehearsal, also time fencing across
+its actual gateways and applying private replay through the last cancel.
+Use venue depths, concurrent command load, checkpoint settings, feed
+destinations, and failover conditions that match its deployment.
+
+### Three-voter loopback results
+
+On 10 December 2026, three voters and the load generator ran on one
+Apple silicon Mac with macOS 27.2.1, Rust 1.100.0 release builds, and
+fresh local WAL directories. Voters used `--sync-level data
+--flush-micros 200 --max-batch 4096`, with feeds and checkpoints disabled.
+The benchmark used 1,024 commands in flight. One synthetic futures market
+had a 0.01 tick, a one-contract lot, one million order slots, and 100,000
+price levels. Each price level held 16 orders. The first two depths match
+the per-market depths of the earlier shallow and deep fixtures. The two
+larger depths measure a larger single market and the order-slot limit.
+
+| Orders in one market | Levels per side | Trials | Pause receipt (ms) | Cancel receipt p99.9 (ms) | Cutoff to all cancel receipts (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 2 | 3 | 8.36–11.85 | 20.19–24.30 | 0.029–0.036 |
+| 2,048 | 64 | 3 | 8.03–25.02 | 41.48–52.64 | 0.084–0.097 |
+| 65,536 | 2,048 | 3 | 7.29–8.11 | 61.86–78.86 | 2.70–2.83 |
+| 1,000,000 | 31,250 | 1 | 12.00 | 644.30 | 43.04 |
+
+Ranges span the trials at each depth. All trials verified committed
+retirement. The million-order drain retransmitted five prefixes.
+Pause and drain reported zero leader redirects in these trials.
+
+Three more 65,536-order trials added a separate gateway with 1,024
+alternating maker/taker commands in flight in a second market throughout
+seeding and drain. Pause receipts took 30.54–32.67 ms. The cutoff to all
+cancel receipts took 2.90–3.65 s. Cancel receipt p99.9 ranged from
+63.45 ms to 683.56 ms. The slowest drain retransmitted two prefixes.
+All three verified committed retirement and had zero leader redirects.
+
+The pause sets a single WAL boundary. The drain takes one committed
+command per resting order, so its elapsed time grows with depth and can
+lag the pause by seconds. These results establish a loopback baseline.
+A venue-specific pass/fail decision requires its book depths and separate
+budgets for stopping matching and clearing working orders.
+
+If a venue misses its pause budget, measure gateway fencing, sequencer
+wait, and commit separately before evaluating a faster path to sequence
+the stop. If it misses its drain budget, evaluate a bounded sequenced
+cancel batch with an explicit authorization scope and an outcome for each
+target order. Cap work by order count and encoded WAL size, and preserve
+the results for replay and retry across leader changes.
+
 ## Dashboard collection overhead
 
 On 4 December 2026, three `c6id.2xlarge` voters ran in one cluster placement

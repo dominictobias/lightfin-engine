@@ -52,6 +52,13 @@ impl Books {
         self.markets.len() as u64 * 2 * self.levels * self.orders_per_level
     }
 
+    pub(crate) fn single_market(&self) -> Option<&Market> {
+        match self.markets.as_slice() {
+            [market] => Some(market),
+            _ => None,
+        }
+    }
+
     pub(crate) fn describe(&self) {
         eprintln!(
             "seeding {} markets with {} levels per side and {} orders per level ({} orders)",
@@ -101,10 +108,13 @@ impl Books {
                 } else {
                     sequence - 2 * deep_slots * round_width + 1
                 };
-                Command::Cancel(wire::CancelOrder {
-                    order_sequence,
-                    account_id: args.maker,
-                })
+                Command::Cancel(
+                    wire::CancelOrder {
+                        order_sequence,
+                        account_id: args.maker,
+                    },
+                    market.min_order_size,
+                )
             }
             1 => self.place(
                 market,
@@ -185,8 +195,8 @@ mod tests {
         let market_two = first_round + 4;
         let cancel_target =
             |round: u64| match books.command(&args, first_seed, market_two + 12 * round) {
-                Command::Cancel(cancel) => cancel.order_sequence,
-                Command::Place(..) => panic!("round did not start with a cancel"),
+                Command::Cancel(cancel, _) => cancel.order_sequence,
+                _ => panic!("round did not start with a cancel"),
             };
         assert_eq!(cancel_target(0), 17);
         assert_eq!(cancel_target(1), 21);

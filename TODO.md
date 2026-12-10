@@ -41,10 +41,11 @@ funding, exercise, and settlement.
 - [x] Document the current positive-price limit. If a target instrument needs
   zero or negative order prices, extend matching, collars, WAL, snapshots,
   feeds, and SDK codecs together. [Positive order prices](lightfin_engine/docs/derivatives-integration.md#positive-order-prices)
-- [ ] Verify cutoff and emergency-cancel latency at target book sizes. If the
-  venue needs a tighter cutoff or faster cancellation than gateway fencing,
-  committed pause, and individual cancels provide, evaluate sequenced engine
-  controls with bounded work and replayable outcomes.
+- [x] Benchmark cutoff and emergency-cancel latency from 64 to 1,000,000
+  orders, including contention from another market. Record when a venue's
+  deployment targets would justify evaluating sequenced controls with
+  bounded work and replayable outcomes.
+  [Cutoff and emergency-cancel benchmarks](lightfin_engine/docs/performance-experiments.md#committed-market-cutoff-and-emergency-cancel)
 - [ ] Validate any requirement for atomic multileg execution against the
   single-book command model. Document the legging risk of independent orders
   and use confirmed product requirements to decide whether Lightfin needs an
