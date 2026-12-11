@@ -15,7 +15,7 @@ Run this from the repository root on macOS or Linux.
 bash ./lightfin_engine/deploy/quickstart.sh
 ```
 
-The first run builds both binaries in release mode. Every run creates a fresh directory under `lightfin_engine/data/`, starts a loopback-only engine, runs the gateway, and stops the engine when the gateway exits. The directory preserves the engine log, its write-ahead log, and the matching gateway command log.
+The first run builds both binaries in release mode. Every run creates a fresh directory under `lightfin_engine/data/`, starts a loopback-only engine, runs the gateway, and stops the engine when the gateway exits. The directory preserves the engine log, its write-ahead log, and the matching gateway outbox.
 
 Look for two `Committed` receipts, a public `Trade`, and private `VenueExecution` and `VenueOrderPlaced` events. The sell order rests first. The buy order then fills it at 30,000 USD for 0.001 BTC.
 
@@ -38,7 +38,7 @@ In another terminal, enter `lightfin_engine/` and run the gateway against that e
 ```bash
 cd lightfin_engine
 cargo run --locked --release -p venue-rust-example -- \
-  --command-log data/local/venue.wal
+  --outbox data/local/venue.wal
 ```
 
 The next gateway run reuses its saved command receipts. Live UDP events are emitted when the trade first commits. The [ledger example](https://github.com/dominictobias/lightfin-engine/tree/main/venue_rust_example#recover-the-venue-ledger) shows how a gateway can replay those events after a restart.

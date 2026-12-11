@@ -6,7 +6,7 @@ pub const MAX_BATCH: usize = 1024;
 
 /// A contiguous batch of sequenced commands for one gateway.
 ///
-/// Start with the next sequence from your durable command log and persist
+/// Start with the next sequence from your durable command store and persist
 /// [`Self::as_bytes`] before sending. Retransmissions use those same bytes.
 #[derive(Debug)]
 pub struct Batch {

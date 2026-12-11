@@ -18,10 +18,10 @@
 //! # Send commands
 //!
 //! Give each command worker a [Client] and keep one durable sequencer per
-//! gateway ID. With the default `outbox` feature, the
-//! `outbox::Outbox` command log persists requests before sending and saves
-//! their committed receipts. Gateways with their own transactional command
-//! store can encode a [Batch] and send it with [Client::exchange].
+//! gateway ID. With the default `outbox` feature, `outbox::Outbox`
+//! persists requests before sending and saves their committed receipts.
+//! Gateways with their own transactional command store can encode a [Batch]
+//! and send it with [Client::exchange].
 //!
 //! Retry an uncertain operation using the same gateway ID, sequence, and
 //! request bytes. A `Response::Committed` reply can report either a

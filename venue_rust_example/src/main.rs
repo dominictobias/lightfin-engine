@@ -18,7 +18,7 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:9102")]
     private_data_listen: SocketAddr,
     #[arg(long, default_value = "venue.wal")]
-    command_log: PathBuf,
+    outbox: PathBuf,
 }
 
 fn main() -> Result<()> {
@@ -28,11 +28,11 @@ fn main() -> Result<()> {
     market.set_read_timeout(Some(TIMEOUT))?;
     private.set_read_timeout(Some(TIMEOUT))?;
     let mut client = connect(&args.engine)?;
-    let log = Outbox::open(args.command_log)?;
+    let outbox = Outbox::open(args.outbox)?;
 
     let mut trade_record = 0;
     for (venue, order) in ORDERS {
-        let replies = log.submit(
+        let replies = outbox.submit(
             &mut client,
             venue,
             "example-place",

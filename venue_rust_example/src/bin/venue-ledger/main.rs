@@ -22,7 +22,7 @@ fn main() -> anyhow::Result<()> {
         #[arg(long, default_value = "ledger.redb")]
         projection: PathBuf,
         #[arg(long, default_value = "venue.wal")]
-        command_log: PathBuf,
+        outbox: PathBuf,
     }
 
     let args = Args::parse();
@@ -33,10 +33,10 @@ fn main() -> anyhow::Result<()> {
     recovery.catch_up(0)?;
 
     let mut client = connect(&args.engine)?;
-    let log = Outbox::open(args.command_log)?;
+    let outbox = Outbox::open(args.outbox)?;
     let mut target = 0;
     for (venue, order) in ORDERS {
-        let replies = log.submit(
+        let replies = outbox.submit(
             &mut client,
             venue,
             "example-place",

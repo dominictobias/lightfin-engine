@@ -8,7 +8,7 @@ Lightfin is a low-latency order matching and execution engine written in Rust. A
 
 - Limit and protected market orders with GTC, IOC, or FOK where applicable, plus post-only limit orders and cancel-newest self-trade prevention.
 - Standalone operation or a three-node Raft cluster with automatic leader failover. Acknowledgements and feed events wait for local commit in standalone mode and quorum commit in a cluster.
-- FIX Simple Binary Encoding (SBE) over UDP for trusted venue gateways, with sequenced public market-data and private account feeds. Lightfin ships one venue SDK, written in Rust, with command batching, retries, leader discovery, and a durable command WAL.
+- FIX Simple Binary Encoding (SBE) over UDP for trusted venue gateways, with sequenced public market-data and private account feeds. Lightfin ships one venue SDK, written in Rust, with command batching, retries, leader discovery, and a durable outbox.
 
 Lightfin matches orders and publishes replayable executions for spot and derivatives. The venue owns pre-trade authorization, user balances, positions, fees, and settlement for every market. [Venue clearing](lightfin_engine/docs/venue-cleared-matching.md) · [Derivatives integration](lightfin_engine/docs/derivatives-integration.md)
 
@@ -77,7 +77,7 @@ In a second terminal, enter `lightfin_engine/` and run the Rust gateway. It subm
 ```sh
 cd lightfin_engine
 cargo run --release -p venue-rust-example -- \
-  --command-log data/quickstart-venue.wal
+  --outbox data/quickstart-venue.wal
 ```
 
 Run the engine, SDK, and example tests with `cargo test --workspace --release` from `lightfin_engine/`.

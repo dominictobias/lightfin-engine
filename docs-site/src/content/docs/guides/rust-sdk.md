@@ -16,7 +16,7 @@ Pin the SDK to the same commit as the engine you deploy while the protocol is ev
 lightfin-venue-sdk = { git = "https://github.com/dominictobias/lightfin-engine.git", rev = "<commit-sha>" }
 ```
 
-The default `outbox` feature provides an append-only command log. Gateways with their own transactional command store can disable that feature and use `Batch` to encode commands for `Client::exchange` or `Client::exchange_into`.
+The default `outbox` feature provides a durable outbox backed by an append-only WAL. Gateways with their own transactional command store can disable that feature and use `Batch` to encode commands for `Client::exchange` or `Client::exchange_into`.
 
 ## Submit an authorized order
 
@@ -49,7 +49,7 @@ fn place_order(
 
 A committed rejection is a business outcome inside a receipt. A timeout can mean some or all of the batch committed. Retry with the same operation key and identical commands. On startup, call `Outbox::recover` for each gateway stream before taking new work, then reconcile any returned receipts with the venue's records.
 
-Keep one command log per engine history. An outbox holds one pending operation per gateway stream and retains its completed receipts. Startup time and disk usage grow with that history. If you reuse `Client::exchange` with your own store, persist the exact encoded bytes and sequences before sending them. See the [gateway contract](../../reference/protocol/) for expired outcomes and failover.
+Keep one outbox per engine history. An outbox holds one pending operation per gateway stream and retains its completed receipts. Startup time and disk usage grow with that history. If you reuse `Client::exchange` with your own store, persist the exact encoded bytes and sequences before sending them. See the [gateway contract](../../reference/protocol/) for expired outcomes and failover.
 
 ## Read the live feeds
 

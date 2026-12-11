@@ -20,7 +20,7 @@ For local development, use a path relative to your gateway's manifest.
 lightfin-venue-sdk = { path = "../lightfin-engine/sdk/rust" }
 ```
 
-The durable command log is enabled by default. It stores exact requests and
+The durable outbox is enabled by default. It stores exact requests and
 completed receipts in a local append-only WAL. Set `default-features = false`
 if your gateway already persists command sequences, request bytes, and
 committed outcomes in its own durable store.
@@ -36,21 +36,21 @@ use lightfin_venue_sdk::wire::{PlaceOrder, Request, Response};
 
 fn submit(
     nodes: &[SocketAddr],
-    log_path: &Path,
+    outbox_path: &Path,
     venue_id: u32,
     operation_key: &str,
     order: PlaceOrder,
 ) -> Result<Vec<lightfin_venue_sdk::Reply>, Box<dyn std::error::Error>> {
     let mut client = Client::connect(nodes)?;
-    let command_log = Outbox::open(log_path)?;
+    let outbox = Outbox::open(outbox_path)?;
     let timeout = Duration::from_secs(3);
 
-    if let Some((key, replies)) = command_log.recover(&mut client, venue_id, timeout)? {
+    if let Some((key, replies)) = outbox.recover(&mut client, venue_id, timeout)? {
         // Reconcile the completed operation with the venue's own records.
         println!("Recovered {key}: {replies:?}");
     }
 
-    let replies = command_log.submit(
+    let replies = outbox.submit(
         &mut client, venue_id, operation_key, &[Request::Place(order)], timeout,
     )?;
     for reply in &replies {
@@ -62,13 +62,13 @@ fn submit(
 }
 ```
 
-In a long-lived gateway, open the client and the command log once and reuse them.
+In a long-lived gateway, open the client and outbox once and reuse them.
 A batch supports up to 1,024 contiguous commands for one venue ID, including
 placement, cancellation, amendment, listing, and market status changes.
 Configure the venue ID, source IPs, and permissions on each engine node. Use
 `Client::health` for the unsequenced health probe. [Gateway permissions](../../lightfin_engine/docs/protocol.md#gateway-permissions)
 
-Use one durable command log per engine deployment. The log assigns sequences
+Use one durable outbox per engine deployment. The outbox assigns sequences
 starting at one for a new venue ID, saves exact command bytes before sending,
 and allows one pending operation per venue ID. Keep a stable business
 operation key and repeat it with the same commands to retrieve existing
@@ -78,17 +78,17 @@ Each operation key can be up to 32,768 UTF-8 bytes. Share clones of one open
 
 The WAL syncs the request before sending and syncs the receipts and sequence
 advancement together before returning. It retains all completed receipts.
-Opening the log scans its records to rebuild an in-memory key and offset
-index. Recovery trims incomplete trailing records and reports a corrupted
-complete record. Startup work, disk usage, and index size grow with retained
-history. Use a fresh WAL for a new engine history, where venue sequences start
-at one. Previous SQLite outbox files are rejected.
+Opening the outbox scans its WAL records to rebuild an in-memory key and
+offset index. Recovery trims incomplete trailing records and reports a
+corrupted complete record. Startup work, disk usage, and index size grow with
+retained history. Use a fresh outbox for a new engine history, where venue
+sequences start at one. Previous SQLite outbox files are rejected.
 
-If you own the transactional log, use `Batch` to encode commands starting at
-your persisted next sequence. Save the resulting bytes before passing them to
-`Client::exchange` or `Client::exchange_into`. The client packs UDP datagrams,
-follows leader hints, and retries unanswered commands using the original
-bytes. Replies are in request order. After an error, the engine may have
+With your own transactional command store, use `Batch` to encode commands
+starting at your persisted next sequence. Save the resulting bytes before
+passing them to `Client::exchange` or `Client::exchange_into`. The client packs
+UDP datagrams, follows leader hints, and retries unanswered commands using the
+original bytes. Replies are in request order. After an error, the engine may have
 committed a prefix or the entire batch. Retry with the original bytes.
 `Outcome::Rejected` is a committed result. `Error::Refused` is an engine
 protocol reply. If its code is `OutcomeExpired`, reconcile the missing
@@ -106,7 +106,7 @@ Apply a private WAL record only after receiving all `event_count` events.
 
 ## Run the examples
 
-The standalone gateway demonstrates order entry with the command WAL. The
+The standalone gateway demonstrates order entry with the outbox. The
 ledger example uses committed private-feed replay to recover venue balances.
 [Run the Rust venue examples](../../venue_rust_example/README.md).
 

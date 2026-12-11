@@ -49,4 +49,4 @@ if [[ $ready == false ]] || ! kill -0 "$server_pid" 2>/dev/null; then
     exit 1
 fi
 
-"$target/release/venue-rust-example" --command-log "$run/venue.wal"
+"$target/release/venue-rust-example" --outbox "$run/venue.wal"

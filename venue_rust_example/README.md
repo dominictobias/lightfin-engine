@@ -2,7 +2,7 @@
 
 The gateway crosses two BTC/USD orders, prints both committed placement
 receipts, and reads the public trade and private account events. It uses the
-Rust SDK's append-only command WAL, which syncs requests before sending and
+Rust SDK's durable outbox, which syncs requests before sending and
 persists receipts before returning them.
 
 ## Run the gateway
@@ -19,13 +19,13 @@ cargo run --release -p lightfin-server -- \
 In a second terminal, run the gateway from `venue_rust_example/`.
 
 ```sh
-cargo run --release -- --command-log venue.wal
+cargo run --release -- --outbox venue.wal
 ```
 
 The example config authorizes gateway IDs 7 and 8 from loopback. Reserve those
 IDs for the demo. Pass comma-separated addresses to `--engine` for a cluster.
-Keep the gateway WAL with its engine history. Rerunning the example against
-the same WAL returns the saved receipts. Live feed events are published when
+Keep the gateway outbox with its engine history. Rerunning the example against
+the same outbox returns the saved receipts. Live feed events are published when
 the trade first commits. [Gateway permissions](../lightfin_engine/docs/protocol.md#gateway-permissions)
 
 ## Recover the venue ledger
@@ -47,11 +47,11 @@ Set `demo` to the printed directory in a second terminal and run this from
 ```sh
 cargo run --release --bin venue-ledger -- \
   --recovery-socket "$demo/recovery.sock" --projection "$demo/ledger.redb" \
-  --command-log "$demo/venue.wal"
+  --outbox "$demo/venue.wal"
 ```
 
 The gateway reserves demo collateral in redb before submitting either order.
-The SDK WAL retains both exact requests and their receipts. Keep both files
+The outbox retains both exact requests and their receipts. Keep both files
 with the engine history. The ledger replays from a saved cursor at
 startup, follows the private feed, and recovers after a packet gap, new epoch,
 or idle receive. Each complete engine record and its cursor advance commit

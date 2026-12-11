@@ -1,4 +1,4 @@
-//! Durable command log for venue gateways, backed by an append-only WAL.
+//! Durable outbox for venue gateways, backed by an append-only WAL.
 
 mod log;
 
@@ -15,20 +15,20 @@ use log::Log;
 /// Maximum UTF-8 byte length of a venue-defined operation key.
 pub const MAX_KEY_LEN: usize = 32_768;
 
-/// A command-log, operation-key, or delivery failure.
+/// A storage, operation-key, or delivery failure in the outbox.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Sdk(#[from] crate::Error),
     #[error(transparent)]
     File(#[from] io::Error),
-    #[error("unrecognized command log format or version")]
+    #[error("unrecognized outbox format or version")]
     WrongLog,
-    #[error("command log is already open for writing")]
+    #[error("outbox is already open for writing")]
     AlreadyOpen,
-    #[error("corrupt command log at byte {0}")]
+    #[error("corrupt outbox at byte {0}")]
     Corrupt(u64),
-    #[error("command log must be reopened after a write failure")]
+    #[error("outbox must be reopened after a write failure")]
     ReopenRequired,
     #[error("a nonzero venue ID and an operation key of 1 to {MAX_KEY_LEN} bytes are required")]
     InvalidOperation,
@@ -47,7 +47,7 @@ enum Prepared {
     Completed(Vec<u8>),
 }
 
-/// A durable command log for one engine deployment. Share clones of one open
+/// A durable outbox for one engine deployment. Share clones of one open
 /// handle among workers. Each venue starts at sequence one and has one pending
 /// operation. The WAL retains all completed operation keys and receipts.
 #[derive(Clone)]
@@ -56,8 +56,8 @@ pub struct Outbox {
 }
 
 impl Outbox {
-    /// Opens or creates a command log and acquires its exclusive writer lock.
-    /// Reuse this log with the same engine history across gateway restarts.
+    /// Opens or creates an outbox and acquires its exclusive writer lock.
+    /// Reuse this outbox with the same engine history across gateway restarts.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Ok(Self {
             log: Arc::new(Mutex::new(Log::open(path.as_ref())?)),
