@@ -28,11 +28,12 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: docs-site/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: docs-site/package.json
       - uses: dtolnay/rust-toolchain@stable
-      - run: npm ci
-      - run: npm run build
-      - run: npm run deploy
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - run: bun run deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

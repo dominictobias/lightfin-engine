@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 400" fill="none">
+  <defs>
+    <pattern id="hero-grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M.5 28V.5H28" stroke="currentColor" stroke-opacity=".22"/>
+    </pattern>
+    <radialGradient id="hero-pattern-fade">
+      <stop offset=".3" stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="hero-pattern-mask">
+      <rect width="560" height="400" fill="url(#hero-pattern-fade)"/>
+    </mask>
+  </defs>
+  <g mask="url(#hero-pattern-mask)">
+    <rect width="560" height="400" fill="currentColor" opacity=".055"/>
+    <rect width="560" height="400" fill="url(#hero-grid)"/>
+  </g>
+</svg>

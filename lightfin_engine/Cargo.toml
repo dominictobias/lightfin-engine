@@ -28,8 +28,6 @@ clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 crc32fast = "1"
-rand = "0.9"
-proptest = "1"
 criterion = "0.7"
 tempfile = "3"
 postcard = { version = "1", features = ["alloc"] }
