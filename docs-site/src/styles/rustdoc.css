@@ -1,0 +1,35 @@
+:root[data-theme='light'], :root:not([data-theme]) {
+  --main-background-color: #f5efdf;
+  --main-color: #283c34;
+  --sidebar-background-color: #eee8d7;
+  --sidebar-background-color-hover: #e5e9d8;
+  --link-color: #285643;
+  --border-color: #cec5af;
+  --code-block-background-color: #fbf7eb;
+  --inline-code-background-color: #eee8d7;
+}
+
+.main-heading h1, .docblock :is(h1, h2, h3), .section-header {
+  font-family: Georgia, serif;
+  letter-spacing: -0.025em;
+}
+
+body { padding-block-start: 3.5rem; }
+
+.lightfin-doc-nav {
+  position: absolute;
+  inset: 0 0 auto;
+  display: flex;
+  gap: 1.2rem;
+  align-items: center;
+  height: 3.5rem;
+  padding-inline: clamp(1rem, 3vw, 2rem);
+  border-block-end: 1px solid var(--border-color);
+  background: var(--sidebar-background-color);
+  font-size: 0.9rem;
+}
+
+.lightfin-doc-nav a:first-child {
+  font: bold 1.3rem Georgia, serif;
+  letter-spacing: -0.04em;
+}

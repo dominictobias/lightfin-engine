@@ -1,0 +1,95 @@
+---
+import { Image } from 'astro:assets';
+import { Code, Icon } from '@astrojs/starlight/components';
+import plate from '../assets/flying-fish.webp';
+import '../styles/tokens.css';
+import '../styles/landing.css';
+
+const base = import.meta.env.BASE_URL;
+const repository = 'https://github.com/dominictobias/lightfin-engine';
+const quickstart = `${base}guides/quickstart/`;
+const architecture = `${base}concepts/architecture/`;
+const api = `${base}api/lightfin_venue_sdk/index.html`;
+const features = [
+  { icon: 'random', title: 'Price–time matching', text: 'Limit and protected market orders, atomic amendments, and self-trade prevention.', link: 'concepts/orders/' },
+  { icon: 'database', title: 'Durable by default', text: 'A complete record of every sequenced command, ready to replay after a restart.', link: 'concepts/architecture/#one-command-one-record' },
+  { icon: 'code-branch', title: 'Run one node or three', text: 'Start on a laptop. Run a three-node Raft cluster when you need automatic failover.', link: 'operations/deploy/' },
+] as const;
+---
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Lightfin is a low-latency Rust matching engine with durable order execution and replayable outcomes." />
+    <meta name="theme-color" content="#f5efdf" />
+    <link rel="icon" href={`${base}fin.svg`} type="image/svg+xml" />
+    <title>Lightfin — Low-latency Rust matching engine</title>
+  </head>
+  <body>
+    <header class="top">
+      <div class="wrap top-inner">
+        <a class="wordmark" href={base}>
+          <img src={`${base}fin.svg`} alt="" width="34" height="34" />
+          Lightfin
+        </a>
+        <nav aria-label="Main">
+          <a href={quickstart}>Docs</a>
+          <a href={architecture}>Architecture</a>
+          <a href={api}>Rust API</a>
+          <a class="github" href={repository}><Icon name="github" size="1.05rem" /> GitHub</a>
+        </nav>
+      </div>
+    </header>
+    <main class="wrap">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="intro">
+          <p class="eyebrow"><span></span> Rust matching engine <span class="separator">/</span> Pre-alpha</p>
+          <h1 id="hero-title">Match orders.<br class="hero-break" /> <em>Replay outcomes.</em></h1>
+          <p class="lead">Lightfin matches orders with low latency and records every outcome for replay. Build your venue around it, with your own gateway, risk rules, and settlement.</p>
+          <div class="actions">
+            <a class="button primary" href={quickstart}>Get started <Icon name="right-arrow" size="1.25rem" /></a>
+            <a class="button secondary" href={architecture}>Explore the architecture</a>
+          </div>
+        </div>
+        <figure class="plate">
+          <Image src={plate} alt="An engraved flying fish against fine drafting lines on vellum" widths={[520, 800, 1080, 1360]} sizes="(max-width: 760px) calc(100vw - 64px), (max-width: 1280px) 42vw, 560px" priority />
+        </figure>
+      </section>
+
+      <section class="features" aria-label="Engine features">
+        {features.map(({ icon, title, text, link }) => (
+          <a class="feature" href={`${base}${link}`}>
+            <span class="feature-icon"><Icon name={icon} size="1.15rem" /></span>
+            <span>
+              <span class="feature-title">{title} <Icon name="right-arrow" size="1rem" /></span>
+              <span class="feature-copy">{text}</span>
+            </span>
+          </a>
+        ))}
+      </section>
+
+      <section class="try" aria-labelledby="try-title">
+        <div>
+          <h2 id="try-title">See your first trade.</h2>
+          <p>Run a standalone engine and a Rust gateway from a local checkout. One command matches two BTC/USD orders and prints the committed receipts and feed events.</p>
+          <a class="text-link" href={quickstart}>Open the quickstart <Icon name="right-arrow" size="1.1rem" /></a>
+        </div>
+        <div class="example">
+          <Code lang="bash" title="Terminal" frame="terminal" wrap code="bash ./lightfin_engine/deploy/quickstart.sh" />
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap footer-inner">
+        <a class="wordmark" href={base}>Lightfin</a>
+        <nav aria-label="Footer">
+          <a href={`${base}guides/rust-sdk/`}>Rust SDK</a>
+          <a href={`${base}reference/protocol/`}>Wire protocol</a>
+          <a href={`${base}operations/deploy/`}>Deployment</a>
+        </nav>
+      </div>
+    </footer>
+  </body>
+</html>

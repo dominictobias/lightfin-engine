@@ -14,6 +14,7 @@ const MAX_ATTEMPTS: usize = 6;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
 const UNAVAILABLE_BACKOFF: Duration = Duration::from_millis(5);
 
+/// A response paired with its gateway ID and command sequence.
 pub type Reply = Frame<Response>;
 
 /// Connected UDP command session with one in-flight exchange at a time.
@@ -30,7 +31,8 @@ pub struct Client {
 }
 
 impl Client {
-    /// Opens a UDP session. The endpoints should belong to one deployment.
+    /// Opens a UDP session. Provide endpoints from one deployment.
+    /// Use [Self::health] to check whether an engine responds.
     pub fn connect(nodes: &[SocketAddr]) -> Result<Self, Error> {
         if let Some(&node) = nodes.iter().find(|node| !valid_endpoint(**node)) {
             return Err(Error::InvalidEndpoint(node));

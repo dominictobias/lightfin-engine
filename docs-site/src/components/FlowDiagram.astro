@@ -1,0 +1,39 @@
+---
+import { renderMermaidSVG } from 'beautiful-mermaid';
+
+interface Props {
+  source: string;
+  alt: string;
+}
+
+const { source, alt } = Astro.props;
+const svg = renderMermaidSVG(source, {
+  bg: '#fbf7eb',
+  fg: '#263d33',
+  accent: '#315746',
+  line: '#657a64',
+  surface: '#eee8d7',
+  border: '#a5ab94',
+  font: 'system-ui',
+  padding: 18,
+}).replace(/@import\s+url\([^)]*\);/g, '');
+const image = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+---
+<figure class="flow-diagram">
+  <img src={image} alt={alt} loading="lazy" decoding="async" />
+</figure>
+<style>
+  .flow-diagram {
+    background: var(--paper-raised);
+    border: 1px solid var(--rule);
+    border-radius: 0.375rem;
+    margin-inline: 0;
+    padding: 0.75rem;
+    overflow-x: auto;
+  }
+  .flow-diagram img {
+    display: block;
+    width: auto;
+    margin: auto;
+  }
+</style>

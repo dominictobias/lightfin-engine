@@ -1,8 +1,39 @@
-//! Blocking Rust SDK for the Lightfin venue gateway protocol.
+//! Blocking Rust client for the trusted Lightfin venue gateway protocol.
 //!
-//! Use a [Client] for command entry and separate [MarketFeed] and [PrivateFeed]
-//! sockets for live events. The optional durable command log stores command
-//! identities and committed outcomes in an append-only WAL.
+//! # Check an engine endpoint
+//!
+//! ```no_run
+//! use std::time::Duration;
+//! use lightfin_venue_sdk::Client;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let endpoint = "127.0.0.1:9000".parse()?;
+//! let mut client = Client::connect(&[endpoint])?;
+//! let health = client.health(Duration::from_secs(2))?;
+//! println!("ready={} leader={}", health.ready, health.is_leader);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Send commands
+//!
+//! Give each command worker a [Client] and keep one durable sequencer per
+//! gateway ID. With the default `outbox` feature, the
+//! `outbox::Outbox` command log persists requests before sending and saves
+//! their committed receipts. Gateways with their own transactional command
+//! store can encode a [Batch] and send it with [Client::exchange].
+//!
+//! Retry an uncertain operation using the same gateway ID, sequence, and
+//! request bytes. A `Response::Committed` reply can report either a
+//! successful command or a business rejection.
+//!
+//! # Receive events
+//!
+//! Use a [MarketFeed] for public book and trade events and a [PrivateFeed] for
+//! account effects. On a [Discontinuity], recover from your last fully applied
+//! WAL record using the venue's replay service before applying live events.
+//! Use the [wire protocol](../lightfin_protocol/index.html) reference for
+//! command, reply, and event types exposed through `wire`.
 
 mod batch;
 mod client;
@@ -21,6 +52,7 @@ use std::{io, net::SocketAddr};
 use thiserror::Error;
 use wire::{CodecError, ProtocolErrorCode};
 
+/// A local transport or codec failure, or a protocol response that interrupted an exchange.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error(transparent)]
@@ -33,6 +65,7 @@ pub enum Error {
     NoEndpoints,
     #[error("invalid engine endpoint {0}")]
     InvalidEndpoint(SocketAddr),
+    /// The exchange deadline elapsed. The engine may have committed some or all of the batch.
     #[error("exchange deadline elapsed")]
     Timeout,
     #[error("exchange timeout is too large")]

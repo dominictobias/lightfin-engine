@@ -110,4 +110,24 @@ The standalone gateway demonstrates order entry with the command WAL. The
 ledger example uses committed private-feed replay to recover venue balances.
 [Run the Rust venue examples](../../venue_rust_example/README.md).
 
-Run the SDK tests with `cargo test --manifest-path sdk/rust/Cargo.toml`.
+From `lightfin_engine/`, run the SDK tests with `cargo test -p lightfin-venue-sdk`.
+
+## Generate the API reference
+
+From `lightfin_engine/`, generate the reference with stable rustdoc and run the SDK documentation tests.
+
+```sh
+cargo doc --locked --no-deps --all-features \
+  -p lightfin-venue-sdk -p lightfin-protocol -p lightfin_sbe
+cargo test --locked -p lightfin-venue-sdk --doc
+```
+
+Open `target/doc/lightfin_venue_sdk/index.html` to browse the result.
+
+Add crate and module guides with `//!`, document public items with `///`, and
+use intra-doc links such as `[Client::exchange]` in the comments. Rust code
+blocks become documentation tests. Mark examples that need a live engine
+`no_run` so Cargo still checks that they compile.
+
+The [documentation site](../../docs-site/README.md) builds a themed version
+alongside the guides and includes the linked wire protocol and SBE types.

@@ -298,16 +298,17 @@ See [systemd unit start limits](https://www.freedesktop.org/software/systemd/man
 
 ### Check cluster health
 
-On a machine with UDP access to all three voters, build the read-only probe
-from the repository root. Load the same `cluster.env` used by the voters and
-query each endpoint individually.
+On a machine with UDP access to all three voters, load a copy of the voters'
+`cluster.env` from the repository root. Then build the read-only probe from
+`lightfin_engine/` and query each endpoint individually.
 
 ```sh
-cargo build --manifest-path venue_rust_example/Cargo.toml --release --bin lightfin-health
 . ./cluster.env
-./lightfin_engine/target/release/lightfin-health "${LIGHTFIN_NODE_1_IP}:9000"
-./lightfin_engine/target/release/lightfin-health "${LIGHTFIN_NODE_2_IP}:9000"
-./lightfin_engine/target/release/lightfin-health "${LIGHTFIN_NODE_3_IP}:9000"
+cd lightfin_engine
+cargo build --release -p venue-rust-example --bin lightfin-health
+./target/release/lightfin-health "${LIGHTFIN_NODE_1_IP}:9000"
+./target/release/lightfin-health "${LIGHTFIN_NODE_2_IP}:9000"
+./target/release/lightfin-health "${LIGHTFIN_NODE_3_IP}:9000"
 ```
 
 Wait for three responses with `ready=true`, `poisoned=false`, and agreement

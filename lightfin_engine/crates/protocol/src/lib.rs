@@ -14,7 +14,8 @@
 //! Every field is little-endian and decoded directly from a caller-owned
 //! buffer. Encoding and decoding do not allocate.
 //!
-//! Message accessors are generated from the Lightfin FIX SBE schema.
+//! The [generated SBE accessors](../lightfin_sbe/index.html) implement the
+//! Lightfin FIX SBE schema and are available through the `sbe` re-export.
 
 use core::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

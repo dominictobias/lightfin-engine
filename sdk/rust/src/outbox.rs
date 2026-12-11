@@ -15,6 +15,7 @@ use log::Log;
 /// Maximum UTF-8 byte length of a venue-defined operation key.
 pub const MAX_KEY_LEN: usize = 32_768;
 
+/// A command-log, operation-key, or delivery failure.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -55,6 +56,8 @@ pub struct Outbox {
 }
 
 impl Outbox {
+    /// Opens or creates a command log and acquires its exclusive writer lock.
+    /// Reuse this log with the same engine history across gateway restarts.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Ok(Self {
             log: Arc::new(Mutex::new(Log::open(path.as_ref())?)),

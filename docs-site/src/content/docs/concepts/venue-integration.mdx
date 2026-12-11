@@ -1,0 +1,33 @@
+---
+title: Venue integration
+description: Connect your gateway, risk system, and ledger to Lightfin.
+---
+
+import FlowDiagram from '../../../components/FlowDiagram.astro';
+
+The venue owns authentication, entitlements, rate limits, pre-trade risk, balances, positions, fees, and settlement. Lightfin sequences authorized commands and publishes committed book changes and executions. The same split works for spot and derivatives.
+
+## Follow an order through your venue
+
+<FlowDiagram alt="The venue reserves exposure and saves the command, sends it to Lightfin, then settles complete committed records and saves the cursor in the venue ledger." source={`flowchart TB
+  A[Authorize order and reserve exposure] --> B[Persist exact sequenced command]
+  B --> C[Submit to Lightfin]
+  C --> D[Record committed receipt]
+  C --> E[Read committed private events]
+  E --> F[Settle complete record and advance cursor]
+`} />
+
+1. Assign stable numeric account IDs for order ownership and self-trade prevention. Reserve enough buying power, inventory, or margin to cover the order at its worst allowed price.
+2. Save the exact command bytes and ordered command sequence. If a timeout or leader change interrupts delivery, resend the original bytes with the original sequence. Keep the reservation until the outcome is resolved.
+3. Settle the committed execution in your ledger. For spot, debit and credit the appropriate legs using the venue's rounding and fee rules. For derivatives, use the execution to update your position and margin records.
+4. Release only the unused reservation after accounting for committed fills, and maintain coverage for any quantity still resting. Keep working exposure when a cancel is pending. An amend may need coverage for fills of the old order before the replacement is sequenced.
+
+## Replay account effects in order
+
+A receipt answers one command. Use the private stream in WAL order to apply effects that depend on earlier commands or fills. Each private event carries the record's `event_index` and `event_count`. Apply all events in that record and advance your saved cursor in one venue transaction.
+
+Within one engine history, `(wal_sequence, fill_index)` identifies a fill. Include the history identity when you persist keys across deployments or reseeds. A new leader continues the same history and uses a new live feed epoch.
+
+When a feed gaps or changes epoch, recover from the last fully applied record over a reliable connection. The engine provides snapshot and replay primitives for a venue to expose through its own recovery service. Retain the execution and outcome history your venue needs beyond engine compaction. If a cursor has expired, reconcile from a trusted venue checkpoint or retained execution archive before rejoining the live feed.
+
+[Venue clearing details](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/venue-cleared-matching.md) · [Derivatives integration](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/derivatives-integration.md) · [Working Rust ledger example](https://github.com/dominictobias/lightfin-engine/tree/main/venue_rust_example#recover-the-venue-ledger)

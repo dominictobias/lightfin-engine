@@ -630,9 +630,9 @@ from the last complete record, and bridges a cursor expired by checkpointing.
 The three-node Raft test verifies the original protected fill and its receipt
 after a leader election.
 
-Run from the repository root with Rust and Cargo installed.
+Run from `lightfin_engine/` with Rust and Cargo installed.
 
 ```sh
-cargo test --manifest-path lightfin_engine/Cargo.toml -p lightfin-transport --test derivatives
-cargo test --manifest-path lightfin_engine/Cargo.toml -p lightfin-consensus --test cluster automatic_failover_preserves_committed_state_and_execution_ids
+cargo test -p lightfin-transport --test derivatives
+cargo test -p lightfin-consensus --test cluster automatic_failover_preserves_committed_state_and_execution_ids
 ```

@@ -1,0 +1,39 @@
+---
+title: Architecture
+description: Follow a Lightfin command from an authorized order to a replayable result.
+---
+
+import FlowDiagram from '../../../components/FlowDiagram.astro';
+
+Lightfin is an order matching engine written in Rust. It runs behind your venue gateway and keeps a replayable history of orders, executions, and command outcomes. Your venue owns the customer API and the business rules around trading.
+
+## Where Lightfin fits
+
+<FlowDiagram alt="Traders send orders to a venue gateway. It authorizes and forwards orders to Lightfin. Lightfin returns committed receipts and emits separate public and private feeds." source={`flowchart TB
+  A[Traders] --> B[Venue gateway]
+  B -->|Authorized commands| C[Lightfin]
+  C --> D[Command receipts]
+  C --> E[Public and private feeds]
+`} />
+
+Traders reach the venue gateway over its REST, WebSocket, or FIX API. The gateway authenticates the trader, checks limits, and reserves exposure. Lightfin validates the market and order fields, then matches using price–time priority. The venue settles committed executions in its own ledger. See [venue integration](../venue-integration/) for the boundary in more detail.
+
+## One command, one record
+
+1. A single writer assigns the command its position in the log and plans the order book changes.
+2. One write-ahead log (WAL) record captures the complete outcome, including fills, book changes, remainders, and the command receipt. Business rejections are recorded too.
+3. The engine can apply the pending record in memory to plan later commands. The receipt and events become visible after commit.
+4. On restart, the engine loads its latest checkpoint and applies the recorded decisions in order. Book reconstruction preserves the priority of resting orders.
+
+A retry with an identical command identity can retrieve the original receipt while it remains in the engine's deduplication window. The [gateway protocol](../../reference/protocol/) explains what to do if the receipt has expired.
+
+## Where commit happens
+
+| Mode | Commit boundary at the default `data` sync level |
+| --- | --- |
+| Standalone | The node forces the record's data to storage. |
+| Replicated | A quorum of two of three Raft voters persists the record and the leader advances the commit index. |
+
+When a leader fails, the remaining quorum can elect another one. The gateway retries the original commands and reconnects its feed projections using their saved WAL cursors. See [deployment](../../operations/deploy/) and [recovery](../../operations/recovery/) for the operational details.
+
+[Engine design notes](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/engine.md) · [Raft implementation](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/replication.md)

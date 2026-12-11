@@ -56,9 +56,13 @@ The default `data` mode forces WAL data to storage on a quorum before acknowledg
 
 ## Run locally
 
-Install Rust with Cargo and the Protocol Buffers compiler (`protoc`).
+Install Rust with Cargo and the Protocol Buffers compiler (`protoc`). From the repository root, build and run the standalone engine and gateway demo in one command.
 
-From the repository root, start a standalone engine with both feeds enabled.
+```sh
+bash ./lightfin_engine/deploy/quickstart.sh
+```
+
+To keep a standalone engine running with both feeds enabled, start it from `lightfin_engine/`.
 
 ```sh
 cd lightfin_engine
@@ -68,16 +72,19 @@ cargo run --release -p lightfin-server -- \
   --private-data 127.0.0.1:9102
 ```
 
-In a second terminal at the repository root, run the Rust gateway. It submits two BTC/USD orders and prints their committed outcomes and live events. The ledger example also posts the trade to a durable venue-owned ledger. [Rust venue examples](venue_rust_example/README.md)
+In a second terminal, enter `lightfin_engine/` and run the Rust gateway. It submits two BTC/USD orders and prints their committed outcomes and live events. The ledger example also posts the trade to a durable venue-owned ledger. [Rust venue examples](venue_rust_example/README.md)
 
 ```sh
-cargo run --manifest-path venue_rust_example/Cargo.toml --release -- \
-  --command-log lightfin_engine/data/quickstart-venue.wal
+cd lightfin_engine
+cargo run --release -p venue-rust-example -- \
+  --command-log data/quickstart-venue.wal
 ```
 
 Run the engine, SDK, and example tests with `cargo test --workspace --release` from `lightfin_engine/`.
 
 ## Documentation
+
+The [documentation site source](docs-site/README.md) contains the landing page, guided quickstart, deployment guides, and generated Rust API reference.
 
 - [Engine architecture and recovery](lightfin_engine/docs/engine.md)
 - [Raft replication, failover, and deployment](lightfin_engine/docs/replication.md)

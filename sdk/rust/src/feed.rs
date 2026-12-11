@@ -10,7 +10,10 @@ use crate::wire::{
     decode_private_event, frame_len,
 };
 
+/// Receiver for public book changes and trades.
 pub type MarketFeed = Feed<EventFrame>;
+/// Receiver for private account effects. Apply every event in a WAL record
+/// together with its replay cursor.
 pub type PrivateFeed = Feed<PrivateEventFrame>;
 
 /// Live packet continuity. Recover using the last applied durable WAL
@@ -42,10 +45,12 @@ pub struct Feed<F> {
 }
 
 impl MarketFeed {
+    /// Listens for unicast public market data at the given local address.
     pub fn bind(addr: SocketAddr) -> io::Result<Self> {
         Ok(Self::from_socket(UdpSocket::bind(addr)?))
     }
 
+    /// Joins the public multicast group on the given interface.
     pub fn subscribe(group: SocketAddr, interface: MulticastInterface) -> io::Result<Self> {
         Ok(Self::from_socket(multicast_socket(group, interface)?))
     }
@@ -59,10 +64,12 @@ impl MarketFeed {
 }
 
 impl PrivateFeed {
+    /// Listens for unicast private events at the given local address.
     pub fn bind(addr: SocketAddr) -> io::Result<Self> {
         Ok(Self::from_socket(UdpSocket::bind(addr)?))
     }
 
+    /// Joins the private multicast group on the given interface.
     pub fn subscribe(group: SocketAddr, interface: MulticastInterface) -> io::Result<Self> {
         Ok(Self::from_socket(multicast_socket(group, interface)?))
     }
