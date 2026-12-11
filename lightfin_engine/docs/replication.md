@@ -303,11 +303,11 @@ from the repository root. Load the same `cluster.env` used by the voters and
 query each endpoint individually.
 
 ```sh
-(cd sdk/go && go build -o ../../lightfin-health ./cmd/lightfin-health)
+cargo build --manifest-path venue_rust_example/Cargo.toml --release --bin lightfin-health
 . ./cluster.env
-./lightfin-health "${LIGHTFIN_NODE_1_IP}:9000"
-./lightfin-health "${LIGHTFIN_NODE_2_IP}:9000"
-./lightfin-health "${LIGHTFIN_NODE_3_IP}:9000"
+./lightfin_engine/target/release/lightfin-health "${LIGHTFIN_NODE_1_IP}:9000"
+./lightfin_engine/target/release/lightfin-health "${LIGHTFIN_NODE_2_IP}:9000"
+./lightfin_engine/target/release/lightfin-health "${LIGHTFIN_NODE_3_IP}:9000"
 ```
 
 Wait for three responses with `ready=true`, `poisoned=false`, and agreement

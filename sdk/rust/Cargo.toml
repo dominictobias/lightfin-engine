@@ -9,17 +9,13 @@ description = "Rust client for Lightfin venue gateways"
 
 [features]
 default = ["outbox"]
-outbox = ["dep:rusqlite"]
+outbox = ["dep:crc32fast"]
 
 [dependencies]
 lightfin-protocol = { path = "../../lightfin_engine/crates/protocol" }
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"], optional = true }
+crc32fast = { workspace = true, optional = true }
 socket2 = "0.6"
 thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-
-[[example]]
-name = "venue"
-required-features = ["outbox"]

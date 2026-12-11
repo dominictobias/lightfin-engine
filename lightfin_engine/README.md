@@ -98,7 +98,7 @@ per second with SBE and 90,000 with the previous codec across three runs each.
 Both used three local nodes, page-cache sync, 1,024 commands in flight, packed
 UDP, enabled feed publishers, and 150,000 measured commands per run. These
 runs measured the engine wire path.
-[Protocol framing](docs/protocol.md) · [Rust SDK](../sdk/rust/README.md) · [Go SDK](../sdk/go/README.md) · [JVM SDK](../sdk/jvm/README.md)
+[Protocol framing](docs/protocol.md) · [Rust SDK](../sdk/rust/README.md)
 
 | Path | Cost | Throughput |
 | --- | --- | --- |
@@ -197,7 +197,7 @@ rather than replaying orders under different ticks, lots, or
 capacities.
 
 Gateway grants are loaded at startup. Deploy the same grants to all voters.
-The example authorizes loopback sources for the local Go demo and load
+The example authorizes loopback sources for the local Rust demo and load
 generator.
 
 Changing any market field, adding or removing a market, or changing

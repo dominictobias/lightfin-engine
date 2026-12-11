@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*", "../sdk/rust"]
+members = ["crates/*", "../sdk/rust", "../venue_rust_example"]
 exclude = ["generated/lightfin_sbe"]
 resolver = "2"
 

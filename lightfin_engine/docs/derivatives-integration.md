@@ -546,7 +546,7 @@ decisions aware of the resulting obligations. [Recovery and reconciliation](#rec
    complete live records. WAL sequences can skip on the private feed because
    some committed records have zero private events. If the replay source
    returns `CursorAhead`, verify the history and wait for a source committed
-   through your saved cursor. [Committed replay protocol](protocol.md#private-account-state-plane) · [Venue ledger recovery example](../../venue_go_example/README.md#recover-the-venue-ledger)
+   through your saved cursor. [Committed replay protocol](protocol.md#private-account-state-plane) · [Venue ledger recovery example](../../venue_rust_example/README.md#recover-the-venue-ledger)
 
 Scope the catalog, command journal, execution IDs, and cursors to their WAL
 history. Keep the same source identity across leader changes and restores
@@ -628,16 +628,11 @@ The transport test uses the Rust SDK against a live engine for the dated
 future, option, and both perpetuals. It drops a private feed frame, replays
 from the last complete record, and bridges a cursor expired by checkpointing.
 The three-node Raft test verifies the original protected fill and its receipt
-after a leader election. The Go SDK exercises both perpetuals and the JVM SDK
-exercises the dated future and option against separately started local servers.
+after a leader election.
 
-Run from the repository root with Rust, Go, and a JDK installed.
+Run from the repository root with Rust and Cargo installed.
 
 ```sh
 cargo test --manifest-path lightfin_engine/Cargo.toml -p lightfin-transport --test derivatives
 cargo test --manifest-path lightfin_engine/Cargo.toml -p lightfin-consensus --test cluster automatic_failover_preserves_committed_state_and_execution_ids
-cargo build --manifest-path lightfin_engine/Cargo.toml -p lightfin-server --bin lightfin
-export LIGHTFIN_TEST_SERVER="$PWD/lightfin_engine/target/debug/lightfin"
-(cd sdk/go && go test ./... -count=1)
-(cd sdk/jvm && ./gradlew test --rerun)
 ```

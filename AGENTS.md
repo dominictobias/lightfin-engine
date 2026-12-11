@@ -3,4 +3,4 @@
 - Lightfin will sit behind a public facing API that the venue creates themselves (REST/Websocket/FIX).
 - Exercise your own common sense when picking up a task; don't do something if it doesn't make sense or there's a better way.
 - Install the latest versions of crates unless there is a compatibility reason not to.
-- Go SDK is just the first SDK, don't write docs as if it's the only one.
+- Keep the venue protocol documentation language-independent.

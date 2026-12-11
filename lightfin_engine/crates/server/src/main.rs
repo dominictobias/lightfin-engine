@@ -11,7 +11,7 @@
 //! The command plane is request/response and only acknowledges a command once
 //! its engine record is committed. The two feeds carry the committed effects
 //! of those records in WAL order. A venue gateway consumes all three; see
-//! `venue_go_example` for a worked example.
+//! `venue_rust_example` for a worked example.
 //!
 //! # Replicated mode
 //!

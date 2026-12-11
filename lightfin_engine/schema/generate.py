@@ -16,7 +16,7 @@ ENGINE = SCHEMA.parents[1]
 
 
 def files(directory):
-    patterns = ["Cargo.toml", "src/*.rs", "*.go"]
+    patterns = ["Cargo.toml", "src/*.rs"]
     return {p.relative_to(directory) for pattern in patterns for p in directory.glob(pattern) if p.is_file()}
 
 
@@ -28,23 +28,21 @@ def main():
     if hashlib.sha256(args.jar.read_bytes()).hexdigest() != SHA256:
         parser.error(f"expected the official sbe-all-{VERSION}.jar")
     with tempfile.TemporaryDirectory() as tmp:
-        for language, dest in [("Rust", ENGINE / "generated"), ("Golang", ENGINE.parent / "sdk/go")]:
-            stage = Path(tmp, language)
-            subprocess.run(["java", "--add-opens", "java.base/jdk.internal.misc=ALL-UNNAMED",
-                            f"-Dsbe.target.language={language}", f"-Dsbe.output.dir={stage}",
-                            "-Dsbe.go.generate.generate.flyweights=true", "-jar", args.jar,
-                            SCHEMA], check=True)
-            source, target = stage / "lightfin_sbe", dest / "lightfin_sbe"
-            if language == "Rust":
-                subprocess.run(["rustfmt", "--edition", "2021", source / "src/lib.rs"], check=True)
-            before, after = files(target), files(source)
-            if args.check:
-                if before != after or any(not filecmp.cmp(source/p, target/p, shallow=False) for p in after):
-                    sys.exit(f"{target} differs from the schema; regenerate the bindings")
-            else:
-                for obsolete in before - after:
-                    (target / obsolete).unlink()
-                shutil.copytree(source, target, dirs_exist_ok=True)
+        stage = Path(tmp)
+        subprocess.run(["java", "--add-opens", "java.base/jdk.internal.misc=ALL-UNNAMED",
+                        "-Dsbe.target.language=Rust", f"-Dsbe.output.dir={stage}",
+                        "-jar", args.jar, SCHEMA], check=True)
+        source = stage / "lightfin_sbe"
+        target = ENGINE / "generated" / "lightfin_sbe"
+        subprocess.run(["rustfmt", "--edition", "2021", source / "src/lib.rs"], check=True)
+        before, after = files(target), files(source)
+        if args.check:
+            if before != after or any(not filecmp.cmp(source/p, target/p, shallow=False) for p in after):
+                sys.exit(f"{target} differs from the schema; regenerate the bindings")
+        else:
+            for obsolete in before - after:
+                (target / obsolete).unlink()
+            shutil.copytree(source, target, dirs_exist_ok=True)
 
 
 if __name__ == "__main__":

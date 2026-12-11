@@ -2,7 +2,7 @@
 //!
 //! Use a [Client] for command entry and separate [MarketFeed] and [PrivateFeed]
 //! sockets for live events. The optional durable command log stores command
-//! identities and committed outcomes in SQLite.
+//! identities and committed outcomes in an append-only WAL.
 
 mod batch;
 mod client;

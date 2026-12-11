@@ -348,10 +348,10 @@ fn outbox_replays_original_bytes_and_keeps_receipts_after_reopen() {
     use lightfin_venue_sdk::outbox::{Error as OutboxError, Outbox};
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("venue.sqlite");
+    let path = dir.path().join("venue.wal");
     let server = socket();
     let mut client = Client::connect(&[server.local_addr().unwrap()]).unwrap();
-    let mut outbox = Outbox::open(&path).unwrap();
+    let outbox = Outbox::open(&path).unwrap();
     let order = [cancel(42), cancel(43)];
     let first_reply = cancelled(7, 1, 42);
     let second_reply = Frame {
@@ -373,7 +373,7 @@ fn outbox_replays_original_bytes_and_keeps_receipts_after_reopen() {
     let (original, _) = receive(&server); // Engine received the commands before the client timed out.
     drop(outbox);
 
-    let mut outbox = Outbox::open(&path).unwrap();
+    let outbox = Outbox::open(&path).unwrap();
     assert!(matches!(
         outbox.submit(&mut client, 7, "other", &[cancel(44)], TIMEOUT),
         Err(OutboxError::PendingOperation { key }) if key == "original"
@@ -400,7 +400,7 @@ fn outbox_replays_original_bytes_and_keeps_receipts_after_reopen() {
     assert_eq!(receipts, [first_reply, second_reply]);
     drop(outbox);
 
-    let mut outbox = Outbox::open(&path).unwrap();
+    let outbox = Outbox::open(&path).unwrap();
     assert!(outbox.recover(&mut client, 7, TIMEOUT).unwrap().is_none());
     assert_eq!(
         outbox
@@ -421,12 +421,12 @@ fn a_late_duplicate_receipt_cannot_rewind_the_outbox_cursor() {
     use lightfin_venue_sdk::outbox::Outbox;
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("venue.sqlite");
+    let path = dir.path().join("venue.wal");
     let server = socket();
     let address = server.local_addr().unwrap();
-    let submit = |path: std::path::PathBuf| {
+    let outbox = Outbox::open(path).unwrap();
+    let submit = |outbox: Outbox| {
         thread::spawn(move || {
-            let mut outbox = Outbox::open(path).unwrap();
             let mut client = Client::connect(&[address]).unwrap();
             outbox
                 .submit(&mut client, 7, "same operation", &[cancel(42)], TIMEOUT)
@@ -434,9 +434,9 @@ fn a_late_duplicate_receipt_cannot_rewind_the_outbox_cursor() {
         })
     };
 
-    let first = submit(path.clone());
+    let first = submit(outbox.clone());
     let (original, first_from) = receive(&server);
-    let duplicate = submit(path.clone());
+    let duplicate = submit(outbox.clone());
     let (retry, duplicate_from) = receive(&server);
     assert_eq!(original, retry);
     let first_reply = cancelled(7, 1, 42);
@@ -444,7 +444,6 @@ fn a_late_duplicate_receipt_cannot_rewind_the_outbox_cursor() {
     assert_eq!(first.join().unwrap(), [first_reply]);
 
     let later = thread::spawn(move || {
-        let mut outbox = Outbox::open(path).unwrap();
         let mut client = Client::connect(&[address]).unwrap();
         outbox
             .submit(&mut client, 7, "later operation", &[cancel(43)], TIMEOUT)
@@ -454,7 +453,7 @@ fn a_late_duplicate_receipt_cannot_rewind_the_outbox_cursor() {
     let (data, from) = receive(&server);
     assert_eq!(decode_request(&data).unwrap().sequence, 2);
     respond(&server, from, &[cancelled(7, 2, 43)]);
-    let (mut outbox, mut client) = later.join().unwrap();
+    let (outbox, mut client) = later.join().unwrap();
 
     respond(&server, duplicate_from, &[first_reply]);
     assert_eq!(duplicate.join().unwrap(), [first_reply]);

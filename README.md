@@ -8,7 +8,7 @@ Lightfin is a low-latency order matching and execution engine written in Rust. A
 
 - Limit and protected market orders with GTC, IOC, or FOK where applicable, plus post-only limit orders and cancel-newest self-trade prevention.
 - Standalone operation or a three-node Raft cluster with automatic leader failover. Acknowledgements and feed events wait for local commit in standalone mode and quorum commit in a cluster.
-- FIX Simple Binary Encoding (SBE) over UDP for trusted venue gateways, with sequenced public market-data and private account feeds. The Rust, Go, and JVM venue SDKs provide command batching, retries, leader discovery, and a durable command log.
+- FIX Simple Binary Encoding (SBE) over UDP for trusted venue gateways, with sequenced public market-data and private account feeds. Lightfin ships one venue SDK, written in Rust, with command batching, retries, leader discovery, and a durable command WAL.
 
 Lightfin matches orders and publishes replayable executions for spot and derivatives. The venue owns pre-trade authorization, user balances, positions, fees, and settlement for every market. [Venue clearing](lightfin_engine/docs/venue-cleared-matching.md) · [Derivatives integration](lightfin_engine/docs/derivatives-integration.md)
 
@@ -56,7 +56,7 @@ The default `data` mode forces WAL data to storage on a quorum before acknowledg
 
 ## Run locally
 
-Install Rust with Cargo and the Protocol Buffers compiler (`protoc`). The venue example also requires Go 1.26 or newer.
+Install Rust with Cargo and the Protocol Buffers compiler (`protoc`).
 
 From the repository root, start a standalone engine with both feeds enabled.
 
@@ -68,14 +68,14 @@ cargo run --release -p lightfin-server -- \
   --private-data 127.0.0.1:9102
 ```
 
-In a second terminal at the repository root, run the Go example gateway. It submits two authorized BTC/USD orders and prints their committed outcomes and execution events. The recovery demo also posts the trade to a venue-owned ledger. For a Cargo-only walkthrough, use the Rust SDK example. [Go venue example](venue_go_example/README.md) · [Rust venue example](sdk/rust/README.md#run-the-example)
+In a second terminal at the repository root, run the Rust gateway. It submits two BTC/USD orders and prints their committed outcomes and live events. The ledger example also posts the trade to a durable venue-owned ledger. [Rust venue examples](venue_rust_example/README.md)
 
 ```sh
-cd venue_go_example
-go run . --engine 127.0.0.1:9000 --command-log ./venue.outbox
+cargo run --manifest-path venue_rust_example/Cargo.toml --release -- \
+  --command-log lightfin_engine/data/quickstart-venue.wal
 ```
 
-Run the engine and Rust SDK tests with `cargo test --workspace --release` from `lightfin_engine/`, the Go SDK tests with `go test ./...` from `sdk/go/`, and the JVM SDK tests with `./gradlew test` from `sdk/jvm/`.
+Run the engine, SDK, and example tests with `cargo test --workspace --release` from `lightfin_engine/`.
 
 ## Documentation
 
@@ -83,6 +83,4 @@ Run the engine and Rust SDK tests with `cargo test --workspace --release` from `
 - [Raft replication, failover, and deployment](lightfin_engine/docs/replication.md)
 - [Admin dashboard](lightfin_engine/docs/admin-dashboard.md)
 - [Rust venue SDK](sdk/rust/README.md)
-- [Go venue SDK and C ABI](sdk/go/README.md)
-- [JVM venue SDK for Java and Kotlin](sdk/jvm/README.md)
-- [Go venue example](venue_go_example/README.md)
+- [Rust venue examples](venue_rust_example/README.md)

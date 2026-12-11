@@ -20,11 +20,10 @@ For local development, use a path relative to your gateway's manifest.
 lightfin-venue-sdk = { path = "../lightfin-engine/sdk/rust" }
 ```
 
-The durable command log is enabled by default. It uses SQLite to store the
-gateway's pending engine commands and completed receipts in a local database
-file. Set `default-features = false` on the dependency if your gateway already
-persists command sequences, exact request bytes, and committed outcomes in its
-own log.
+The durable command log is enabled by default. It stores exact requests and
+completed receipts in a local append-only WAL. Set `default-features = false`
+if your gateway already persists command sequences, request bytes, and
+committed outcomes in its own durable store.
 
 ## Submit commands
 
@@ -37,13 +36,13 @@ use lightfin_venue_sdk::wire::{PlaceOrder, Request, Response};
 
 fn submit(
     nodes: &[SocketAddr],
-    database: &Path,
+    log_path: &Path,
     venue_id: u32,
     operation_key: &str,
     order: PlaceOrder,
 ) -> Result<Vec<lightfin_venue_sdk::Reply>, Box<dyn std::error::Error>> {
     let mut client = Client::connect(nodes)?;
-    let mut command_log = Outbox::open(database)?;
+    let command_log = Outbox::open(log_path)?;
     let timeout = Duration::from_secs(3);
 
     if let Some((key, replies)) = command_log.recover(&mut client, venue_id, timeout)? {
@@ -74,7 +73,16 @@ starting at one for a new venue ID, saves exact command bytes before sending,
 and allows one pending operation per venue ID. Keep a stable business
 operation key and repeat it with the same commands to retrieve existing
 receipts. `recover` retries an outstanding operation from the saved bytes.
-The log retains completed receipts for the life of the database.
+Each operation key can be up to 32,768 UTF-8 bytes. Share clones of one open
+`Outbox` among command workers. The file lock prevents a second writer.
+
+The WAL syncs the request before sending and syncs the receipts and sequence
+advancement together before returning. It retains all completed receipts.
+Opening the log scans its records to rebuild an in-memory key and offset
+index. Recovery trims incomplete trailing records and reports a corrupted
+complete record. Startup work, disk usage, and index size grow with retained
+history. Use a fresh WAL for a new engine history, where venue sequences start
+at one. Previous SQLite outbox files are rejected.
 
 If you own the transactional log, use `Batch` to encode commands starting at
 your persisted next sequence. Save the resulting bytes before passing them to
@@ -96,24 +104,10 @@ recover from the last applied WAL coordinate before applying more live events.
 Apply a private WAL record only after receiving all `event_count` events.
 [Public feed handoff](../../lightfin_engine/docs/protocol.md#public-market-data-exhaust) · [Private account feed](../../lightfin_engine/docs/protocol.md#private-account-state-plane)
 
-## Run the example
+## Run the examples
 
-Use fresh paths for the engine data directory and the durable command log.
-From the repository root, start an engine.
-
-```sh
-cargo run --manifest-path lightfin_engine/Cargo.toml --release -p lightfin-server -- \
-  --config lightfin_engine/config/venue.example.toml --data-dir lightfin_engine/data/rust-example \
-  --bind 127.0.0.1:9000 --market-data 127.0.0.1:9101 \
-  --private-data 127.0.0.1:9102
-```
-
-In a second terminal at the repository root, send two crossing BTC/USD orders
-and print their committed outcomes and live events.
-
-```sh
-cargo run --manifest-path sdk/rust/Cargo.toml --release --example venue -- \
-  127.0.0.1:9000 lightfin_engine/data/rust-venue.sqlite 127.0.0.1:9101 127.0.0.1:9102
-```
+The standalone gateway demonstrates order entry with the command WAL. The
+ledger example uses committed private-feed replay to recover venue balances.
+[Run the Rust venue examples](../../venue_rust_example/README.md).
 
 Run the SDK tests with `cargo test --manifest-path sdk/rust/Cargo.toml`.

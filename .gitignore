@@ -1,4 +1,4 @@
 .DS_Store
 ./claude
-/venue_go_example/venue.outbox
-/venue_go_example/venue.projection
+/venue_rust_example/venue.wal
+/venue_rust_example/ledger.redb

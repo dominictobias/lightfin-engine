@@ -51,16 +51,17 @@ funding, exercise, and settlement.
       and identify which confirmed product requirements would call for an atomic
       matching primitive. [Multileg execution](lightfin_engine/docs/derivatives-integration.md#trade-multiple-legs)
 - [x] Test representative futures, option, and linear and inverse perpetual
-      order flows through the engine and SDKs. Verify tick and lot validation, fills
-      and remainders, cutoff ordering, protected IOC/FOK behavior, and market drain
-      and retirement. Verify that command retries, feed gaps, and leader failover
-      preserve execution identities and committed outcomes. Use the documented
-      recovery paths to exercise both available and expired replay cursors.
+      order flows through the engine and Rust venue SDK. Verify tick and lot
+      validation, fills and remainders, cutoff ordering, protected IOC/FOK behavior,
+      and market drain and retirement. Verify that command retries, feed gaps,
+      and leader failover preserve execution identities and committed outcomes.
+      Use the documented recovery paths to exercise both available and expired
+      replay cursors.
       [Derivatives integration tests](lightfin_engine/docs/derivatives-integration.md#run-the-derivatives-integration-tests)
 
 ## Venue examples
 
-- [ ] Remove `sdk/rust/examples` and `make venue_rust_example/` and `venue_java_example/`, mirroring `venue_go_example/`. Only pick up once derivs examples are in `venue_go_example/`.
+- [x] Move the gateway and ledger recovery examples into `venue_rust_example/`.
 
 ## Perf
 

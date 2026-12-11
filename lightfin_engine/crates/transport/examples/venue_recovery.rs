@@ -1,4 +1,4 @@
-//! Standalone embedder for venue_go_example. The Unix socket is this venue's
+//! Standalone embedder for venue_rust_example. The Unix socket is this venue's
 //! reliable transport. Live commands and feeds still use the UDP protocol.
 
 use std::error::Error;

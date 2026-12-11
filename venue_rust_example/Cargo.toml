@@ -1,0 +1,20 @@
+[package]
+name = "venue-rust-example"
+workspace = "../lightfin_engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+default-run = "venue-rust-example"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+lightfin-venue-sdk = { path = "../sdk/rust" }
+
+[target.'cfg(unix)'.dependencies]
+redb = "5.0.1"
+
+[dev-dependencies]
+tempfile.workspace = true
