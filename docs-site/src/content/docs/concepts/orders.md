@@ -3,7 +3,7 @@ title: Orders and matching
 description: Order types, priority, price protection, and market controls.
 ---
 
-Lightfin trades against the best price first. Orders with the same price fill in arrival order. All prices and quantities are unsigned integers scaled by `100,000,000` and validated against the market's ticks, lots, limits, and price collars.
+Lightfin trades against the best price first. Orders with the same price fill in arrival order. Prices and quantities support up to eight decimal places and are encoded as unsigned integers scaled by `100,000,000`. Prices must be multiples of the market's tick size, and quantities must be multiples of its lot size. Market limits and price collars also apply.
 
 ## Choose an order type
 
