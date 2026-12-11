@@ -121,9 +121,11 @@ aws ec2 describe-instances --instance-ids $IDS \
 
 The command plane is UDP with no flow control, so the kernel socket buffers must
 be large enough to hold a deep in-flight window or datagrams are silently
-dropped (the loadgen reports these as `retransmitted prefixes`). The server
-takes the OS default receive buffer; the loadgen asks for a large one but the
-kernel caps it at `rmem_max`:
+dropped (the loadgen reports these as `retransmitted prefixes`). Lightfin
+requests 32 MiB send and receive buffers on its command socket when the
+existing buffers are smaller. The load generator also requests socket
+buffers. Linux caps requests at `rmem_max` and `wmem_max`. This benchmark
+profile raises those ceilings and the default receive buffer.
 
 ```sh
 sudo tee /etc/sysctl.d/99-lightfin.conf >/dev/null <<'EOF'

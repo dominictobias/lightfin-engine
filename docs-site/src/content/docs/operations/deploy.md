@@ -30,7 +30,9 @@ sudo reboot
 
 ## Mount each voter’s WAL storage
 
-On each voter, identify its prepared ext4 WAL filesystem, create the mount point, and edit `/etc/fstab`.
+Use a persistent, low-latency SSD for each voter's WAL and snapshots. The deep-book benchmark used XFS on local instance-store NVMe on `c6id.2xlarge` with Amazon Linux 2023 and kernel `6.18.65`. EC2 instance-store disks lose their contents when an instance is stopped or terminated, so use persistent storage for this deployment. [Performance experiments](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/performance-experiments.md#three-voter-ec2-comparison) · [EC2 instance-store lifetime](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-store-lifetime.html)
+
+On each voter, identify the prepared WAL filesystem, create the mount point, and edit `/etc/fstab`.
 
 ```bash
 lsblk -o NAME,SIZE,FSTYPE,UUID,MOUNTPOINTS
@@ -38,10 +40,10 @@ sudo mkdir -p /var/lib/lightfin
 sudoedit /etc/fstab
 ```
 
-Add this entry with that host’s filesystem UUID.
+Add one entry with the volume's UUID. This example uses XFS. For an ext4 volume, set the last four fields to `ext4 defaults 0 2`.
 
 ```text
-UUID=<wal-filesystem-uuid> /var/lib/lightfin ext4 defaults 0 2
+UUID=<wal-filesystem-uuid> /var/lib/lightfin xfs defaults 0 0
 ```
 
 Apply and check the mount on each voter. Both the installer and the service require `/var/lib/lightfin` to be a mount point.
@@ -50,6 +52,28 @@ Apply and check the mount on each voter. Both the installer and the service requ
 sudo systemctl daemon-reload
 sudo mount /var/lib/lightfin
 mountpoint /var/lib/lightfin
+```
+
+## Set Linux socket buffer limits
+
+Lightfin requests 32 MiB send and receive buffers on its UDP command socket. Larger buffers help absorb bursts of incoming orders and outgoing committed receipts. Linux caps the requests at `net.core.rmem_max` and `net.core.wmem_max`. Check both limits on every voter before starting the service. [Linux socket options](https://manpages.ubuntu.com/manpages/noble/man7/socket.7.html)
+
+```bash
+sysctl net.core.rmem_max net.core.wmem_max
+```
+
+If either limit is below `33554432`, open `/etc/sysctl.d/90-lightfin.conf` with `sudoedit` and add the corresponding setting. Preserve higher limits already configured on the host. [systemd sysctl configuration](https://www.freedesktop.org/software/systemd/man/257/sysctl.d.html)
+
+```ini
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+```
+
+Apply the file and verify the effective limits. If the service is already running, restart one voter at a time so Lightfin requests the buffers on a new socket.
+
+```bash
+sudo sysctl -p /etc/sysctl.d/90-lightfin.conf
+sysctl net.core.rmem_max net.core.wmem_max
 ```
 
 ## Build and configure one deployment bundle
@@ -111,7 +135,7 @@ cd "$HOME/lightfin-deploy"
 sudo bash ./deploy/install-systemd.sh voter 1 ./lightfin ./venue.toml ./cluster.env
 ```
 
-The installer checks the mount, creates the `lightfin` service account, stages the configuration under `/etc/lightfin`, verifies the unit, and enables and starts `lightfin.service`. The unit uses `--sync-level data` for WAL durability. Raft elects a leader once two voters can communicate. Configure your gateway with all three UDP command addresses so it can rediscover the leader.
+The installer checks the mount, creates the `lightfin` service account, stages the configuration under `/etc/lightfin`, verifies the unit, and enables and starts `lightfin.service`. The unit uses `--sync-level data` for WAL durability. The server defaults already match the experiment settings for WAL batching and polling (`--flush-micros 200 --max-batch 4096 --spin-micros 1000`). Raft elects a leader once two voters can communicate. Configure your gateway with all three UDP command addresses so it can rediscover the leader.
 
 ## Verify quorum and operate the service
 
@@ -145,3 +169,9 @@ sudo systemctl start lightfin.service
 For planned restarts, run `sudo systemctl restart lightfin.service` on one voter at a time, starting with a follower. Repeat the cluster health and catch-up checks before touching the next voter. To rehearse failover before sending production traffic, stop the leader with `sudo systemctl stop lightfin.service` and check that the other two report a new leader. Start the stopped voter and verify it catches up.
 
 For systemd overrides and version-compatible upgrades, follow the [replication runbook](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/replication.md#deployment-with-systemd). See the [EC2 walkthrough](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/ec2-cluster.md) for feed destinations, [Lightfin Admin](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md) for monitoring, and [recovery](../recovery/) for cluster-loss procedures.
+
+## Benchmark on your deployment topology
+
+Measure send-to-commit latency with `data` sync, your chosen checkpoint interval, and your actual book depth and feed consumers. The EC2 benchmarks ran inside one availability zone, so measure on your own placement if the voters span zones. [Performance guide](../performance/) · [EC2 benchmark walkthrough](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/ec2-cluster.md)
+
+On the tested `c6id.2xlarge` topology, CPU isolation improved mean throughput by 17% and reduced loaded p99.9 latency by 16% in the `page-cache` trials with feeds disabled. The combined profile with ENA queue and IRQ tuning, kernel busy polling, and transparent huge pages increased single-command p99.9 latency by 31%. Follow the benchmark procedure to test CPU affinity on similar hardware. [CPU isolation experiment](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/performance-experiments.md#cpu-isolation-and-multishot-udp-receive)
