@@ -1,0 +1,42 @@
+---
+// Spread the contours through the trough and draw them closer on the rise.
+const contourCount = 48;
+const contours = Array.from({ length: contourCount }, (_, index) => {
+  const t = index / (contourCount - 1);
+  const path = `M -28 ${117 + 137 * t}
+    C ${65 + 24 * t} ${90 + 108 * t}, ${113 + 39 * t} ${250 + 92 * t}, ${193 + 57 * t} ${256 + 66 * t}
+    C ${299 + 31 * t} ${265 + 58 * t}, ${360 - 14 * t} ${50 + 61 * t}, ${449 - 35 * t} ${74 + 69 * t}
+    S ${555 - 18 * t} ${128 + 74 * t}, ${645 - 12 * t} ${1 + 126 * t}`;
+  return path.replace(/-?\d+\.\d+/g, (value) => Number(value).toFixed(1));
+});
+---
+
+<svg class="wave" viewBox="0 0 620 365" fill="none" aria-hidden="true" focusable="false">
+  <defs>
+    <linearGradient id="wave-ink" x1="0" y1="0" x2="620" y2="0" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6c7add" stop-opacity="0" />
+      <stop offset=".17" stop-color="#818def" />
+      <stop offset=".42" stop-color="var(--accent)" />
+      <stop offset=".65" stop-color="var(--accent-bright)" />
+      <stop offset=".83" stop-color="#ac9cf5" />
+      <stop offset="1" stop-color="#8072c5" stop-opacity="0" />
+    </linearGradient>
+    <pattern id="wave-grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" stroke="#7c88be" stroke-opacity=".24" />
+      <path d="M0 3V0H3" stroke="var(--accent)" stroke-opacity=".44" />
+    </pattern>
+    <radialGradient id="grid-fade">
+      <stop offset=".38" stop-color="white" />
+      <stop offset="1" stop-color="white" stop-opacity="0" />
+    </radialGradient>
+    <mask id="wave-mask"><rect width="620" height="365" fill="url(#grid-fade)" /></mask>
+  </defs>
+  <rect width="620" height="365" fill="url(#wave-grid)" mask="url(#wave-mask)" />
+  <g stroke="url(#wave-ink)" stroke-width=".8">
+    {contours.map(d => <path {d} />)}
+  </g>
+</svg>
+
+<style>
+  .wave { display: block; width: 100%; height: auto; }
+</style>

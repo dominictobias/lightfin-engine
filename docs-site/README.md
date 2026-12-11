@@ -4,7 +4,7 @@ The landing page lives in `src/pages/index.astro`. Starlight renders the Markdow
 
 ## Run locally
 
-From `docs-site/`, with Node.js 22.23.4 or newer and a current Rust toolchain on your `PATH`:
+From `docs-site/`, with a supported Node.js version (22.23.4+, 24.22.0+, or 26.12.0+ within those release lines) and a current Rust toolchain on your `PATH`:
 
 ```sh
 npm ci
@@ -20,14 +20,26 @@ npm run build
 npm run preview
 ```
 
-Publish `dist/` on a static host. Set `DOCS_SITE` to the canonical origin to generate the sitemap. For a project site served under a prefix, build with `DOCS_BASE_PATH=/lightfin-engine/ npm run build` and use the same base path for `npm run preview`. Publish the contents of `dist/` at that prefix.
+The production build uses `https://lightfin.io` as its canonical origin. Set `DOCS_SITE` to override it for another host. For a site served under a prefix, build with `DOCS_BASE_PATH=/lightfin-engine/ npm run build` and use the same base path for `npm run preview`.
 
 The build runs stable rustdoc with all SDK features, including the wire protocol and generated SBE types exposed by the SDK. It copies API HTML and assets to `/api/` in the same site, with a matching stylesheet and a link back to the SDK guide. Starlight search covers the guides. Rustdoc provides its own symbol search.
 
 Use `//!` for crate and module introductions and `///` for public items. Use intra-doc links such as <code>[Client::exchange]</code> and Rust example fences. From `lightfin_engine/`, run `cargo test -p lightfin-venue-sdk --doc` to compile runnable and `no_run` documentation examples.
 
-## Landing artwork
+## Deploy to Cloudflare
 
-The [flying fish engraving](src/assets/flying-fish.webp) was generated with built-in ImageGen and saved as a WebP for the site.
+The [Deploy docs workflow](../.github/workflows/deploy-docs.yml) builds the site and publishes `dist/` as static assets on the `lightfin-engine-docs` Worker. Configure the repository secret `CLOUDFLARE_API_TOKEN` with Workers Scripts write access on the account and Workers Routes write access on the `lightfin.io` zone.
 
-> Use case: ads-marketing. Create a landscape 3:2 hero illustration for Lightfin, a Rust financial matching engine, as an antique scientific engraving printed in a single deep forest-green ink (#20433a) on lightly textured warm ivory vellum (#f4edda). Depict one elegant slender Atlantic flying fish in anatomical side profile with anatomically plausible extended translucent striped pectoral fins, fast and precise, head pointing right and slightly up, tail to lower left. Finely hatched and crosshatched copperplate ink marks, one composed specimen occupying about 78% of frame width. Surround it with very delicate thin geometric drafting guides: concentric circles, dashed reference axes, sparse small registration crosses, and subtle light green horizontal squiggles suggesting fluid motion. The precision of an engineering blueprint meets a 19th-century natural history monograph. Wide margins, near-uniform light paper surface without pronounced edge vignette, meticulous but restrained. Use only a muted single ink on paper. No typography, letters, labels, numerals, words, borders, boxes, shadows, watermarks or opaque collage. Standalone artwork, no UI.
+For the first cutover, deploy the chart site to `chart.lightfin.io` before running the engine workflow. This releases `lightfin.io` and `www.lightfin.io` from the chart Worker so the engine Worker can attach them.
+
+```sh
+npm run build
+npm run deploy -- --dry-run
+npm run deploy
+```
+
+The last command needs a Cloudflare login or `CLOUDFLARE_API_TOKEN` in the environment.
+
+## Branding
+
+The engine and chart sites share the [Lightfin logo](src/assets/fin.svg) and [favicon](public/fin.svg). The engine uses periwinkle accents and a [rising SignalWave banner](src/components/SignalWave.astro).

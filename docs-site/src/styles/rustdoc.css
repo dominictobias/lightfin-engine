@@ -1,17 +1,22 @@
 :root[data-theme='light'], :root:not([data-theme]) {
-  --main-background-color: #f5efdf;
-  --main-color: #283c34;
-  --sidebar-background-color: #eee8d7;
-  --sidebar-background-color-hover: #e5e9d8;
-  --link-color: #285643;
-  --border-color: #cec5af;
-  --code-block-background-color: #fbf7eb;
-  --inline-code-background-color: #eee8d7;
+  --main-background-color: #faf8f1;
+  --main-color: #19213b;
+  --sidebar-background-color: #f5f1e6;
+  --sidebar-background-color-hover: #e0e6ff;
+  --link-color: #303e90;
+  --border-color: #e4ddcb;
+  --code-block-background-color: #f3efe3;
+  --inline-code-background-color: #f3efe3;
 }
 
-.main-heading h1, .docblock :is(h1, h2, h3), .section-header {
-  font-family: Georgia, serif;
-  letter-spacing: -0.025em;
+:root[data-theme='dark'] {
+  --main-background-color: #0b0f14;
+  --sidebar-background-color: #161b21;
+  --sidebar-background-color-hover: #222b55;
+  --link-color: #bdcaff;
+  --border-color: #35414b;
+  --code-block-background-color: #1b2026;
+  --inline-code-background-color: #1b2026;
 }
 
 body { padding-block-start: 3.5rem; }
@@ -30,6 +35,6 @@ body { padding-block-start: 3.5rem; }
 }
 
 .lightfin-doc-nav a:first-child {
-  font: bold 1.3rem Georgia, serif;
-  letter-spacing: -0.04em;
+  color: var(--main-color);
+  font: 700 1rem system-ui, sans-serif;
 }

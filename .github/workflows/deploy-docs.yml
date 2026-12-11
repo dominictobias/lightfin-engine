@@ -1,0 +1,38 @@
+name: Deploy docs
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - docs-site/**
+      - lightfin_engine/**
+      - sdk/rust/**
+      - venue_rust_example/Cargo.toml
+      - .github/workflows/deploy-docs.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-docs-production
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docs-site
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: docs-site/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - run: npm run build
+      - run: npm run deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

@@ -8,12 +8,12 @@ interface Props {
 
 const { source, alt } = Astro.props;
 const svg = renderMermaidSVG(source, {
-  bg: '#fbf7eb',
-  fg: '#263d33',
-  accent: '#315746',
-  line: '#657a64',
-  surface: '#eee8d7',
-  border: '#a5ab94',
+  bg: '#faf8f1',
+  fg: '#19213b',
+  accent: '#303e90',
+  line: '#5d6895',
+  surface: '#f1ede0',
+  border: '#938e7d',
   font: 'system-ui',
   padding: 18,
 }).replace(/@import\s+url\([^)]*\);/g, '');
@@ -24,8 +24,8 @@ const image = `data:image/svg+xml,${encodeURIComponent(svg)}`;
 </figure>
 <style>
   .flow-diagram {
-    background: var(--paper-raised);
-    border: 1px solid var(--rule);
+    background: #faf8f1;
+    border: 1px solid var(--sl-color-gray-5);
     border-radius: 0.375rem;
     margin-inline: 0;
     padding: 0.75rem;

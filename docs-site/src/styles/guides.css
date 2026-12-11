@@ -1,47 +1,61 @@
-:root, :root[data-theme='light'], :root[data-theme='dark'] {
-  color-scheme: light;
-  --sl-font: var(--sans);
-  --sl-font-mono: var(--mono);
-  --sl-color-white: var(--ink);
-  --sl-color-gray-1: var(--text);
-  --sl-color-gray-2: var(--muted);
-  --sl-color-gray-3: #5e6759;
-  --sl-color-gray-4: #747368;
-  --sl-color-gray-5: var(--rule);
-  --sl-color-gray-6: var(--paper-deep);
-  --sl-color-gray-7: #f0ead8;
-  --sl-color-black: var(--paper);
-  --sl-color-accent-low: var(--moss);
-  --sl-color-accent: var(--green);
-  --sl-color-accent-high: #254f3d;
-  --sl-color-bg: var(--paper);
-  --sl-color-bg-nav: var(--paper-raised);
-  --sl-color-bg-sidebar: var(--paper);
-  --sl-color-text-accent: #254f3d;
-  --sl-content-width: 46rem;
+:root {
+  --sl-color-accent-low: #222b55;
+  --sl-color-accent: #7589f1;
+  --sl-color-accent-high: #bdcaff;
+  /* Match the marketing landing's background so the body and header read as
+     one surface. */
+  --sl-color-bg: #0b0f14;
+  --sl-color-bg-nav: #0b0f14;
+  --sl-color-bg-sidebar: #161b21;
+  /* Starlight's Expressive Code integration (useStarlightUiThemeColors) maps the
+     code-block background to --sl-color-gray-6/7, overriding both --code-background
+     and expressiveCode styleOverrides. Set the source variable it reads instead. */
+  --ec-frm-edBg: #1b2026;
+  --ec-brdCol: #1b2026;
+  --ec-frm-trmBg: #161b21;
+  /* Widen the prose column past Starlight's 45rem default. The right
+     "On this page" sidebar is sized from the space left over after the content
+     column, so a wider column also narrows that TOC — giving the (often wide)
+     reference tables more room without touching the layout formulas. */
+  --sl-content-width: 52rem;
+}
+/* Light theme. NOTE: our custom properties above live on a bare `:root`, which
+   is *unlayered* and therefore outranks Starlight's own light values (they sit
+   inside `@layer starlight.base`). So every surface/accent we set in the dark
+   block must get a light counterpart here, or it leaks its dark value into light
+   mode and the page reads as a broken dark theme. */
+:root[data-theme='light'] {
+  --sl-color-accent-low: #e0e6ff;
+  --sl-color-accent: #4a59ae;
+  --sl-color-accent-high: #303e90;
+  /* A subtle "old paper" cream for the reading column, with the nav and sidebar
+     a touch warmer/deeper so the chrome still reads as layered — mirroring the
+     dark theme's three surfaces. Kept low-chroma so it warms the page without
+     looking tinted. */
+  --sl-color-bg: #faf8f1;
+  --sl-color-bg-nav: #f1ede0;
+  --sl-color-bg-sidebar: #f5f1e6;
+  /* Expressive Code: a warm light code surface with a visible hairline border
+     (the dark theme deliberately hides the border by matching it to the fill). */
+  --ec-frm-edBg: #f3efe3;
+  --ec-frm-trmBg: #ebe5d6;
+  --ec-brdCol: #e4ddcb;
 }
 
+/* Match the size and contrast of the Lightfin wordmark on the landing page. */
 .site-title {
-  font-family: var(--serif);
-  font-size: 1.7rem;
-  font-weight: 650;
-  letter-spacing: -0.04em;
+  color: var(--sl-color-white);
+  font-size: 1rem;
+  font-weight: 700;
+  /* Starlight's title gap is --sl-nav-gap, which follows content padding and
+     opens up to 1.5rem on wide screens. Match the marketing nav lockup. */
+  gap: 0.6rem;
 }
-.site-title img { width: 1.85rem; height: 1.85rem; }
-
-.header .social-icons::after { content: none; }
-
-main h1, .sl-markdown-content :is(h2, h3, h4) {
-  color: var(--ink);
-  font-family: var(--serif);
-  font-weight: 550;
-  letter-spacing: -0.035em;
+.site-title::before {
+  content: '';
+  flex: 0 0 20px;
+  height: 20px;
+  background-color: currentColor;
+  mask: url('../assets/fin.svg') center / contain no-repeat;
+  print-color-adjust: exact;
 }
-main h1 { font-size: clamp(2.45rem, 5vw, 4.2rem); line-height: 1.05; }
-.sl-markdown-content { color: var(--text); line-height: 1.75; }
-
-.sidebar-content .top-level > li + li { margin-top: 1.55rem; }
-.sidebar-content .large { font-size: 0.94rem; }
-.sidebar-content [aria-current='page'] { background: var(--moss); color: var(--ink); }
-.sl-markdown-content th { background: var(--paper-deep); text-align: left; }
-.sl-markdown-content :not(pre) > code { background: var(--paper-deep); }
