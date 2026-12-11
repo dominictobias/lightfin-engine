@@ -87,7 +87,8 @@ Run the engine, SDK, and example tests with `cargo test --workspace --release` f
 The [documentation site source](docs-site/README.md) contains the landing page, guided quickstart, deployment guides, and generated Rust API reference.
 
 - [Engine architecture and recovery](lightfin_engine/docs/engine.md)
-- [Raft replication, failover, and deployment](lightfin_engine/docs/replication.md)
+- [Deploy a three-node cluster with Ansible](docs-site/src/content/docs/operations/deploy.md)
+- [Raft replication and failover](lightfin_engine/docs/replication.md)
 - [Admin dashboard](lightfin_engine/docs/admin-dashboard.md)
 - [Rust venue SDK](sdk/rust/README.md)
 - [Rust venue examples](venue_rust_example/README.md)

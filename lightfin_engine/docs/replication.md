@@ -255,60 +255,30 @@ The automated consensus and transport suites cover:
   single failure, while an uncommitted command produces neither an
   acknowledgement nor a private feed event and is discarded on demotion.
 
-## Deployment with systemd
+## Deployment with Ansible
 
-Assign each voter a unique ID, a data directory, and a private IPv4 address. Allow TCP
-7001 between voters and UDP 9000 between voters and from trusted gateways
-and health clients. Configure gateways with all three UDP addresses so
-they can follow `NotLeader` redirects and rediscover leadership on timeout.
+Follow the [Ansible deployment guide](../../docs-site/src/content/docs/operations/deploy.md)
+to prepare the inventory, deploy three voters, and perform rolling binary
+upgrades. The playbook uses systemd to supervise each voter and mounts its
+assigned WAL filesystem before starting the service.
 
-On each host, configure its local NVMe filesystem to mount at
-`/var/lib/lightfin`, for example in `/etc/fstab` by filesystem UUID. Keep each
-voter on its own existing filesystem across upgrades. The units require
-this path to be a mount point before starting. Use the same venue config,
-including [gateway grants](protocol.md#gateway-permissions), on all three
-hosts. Use a matching copy of `/etc/lightfin/cluster.env` with the three real
-addresses substituted for these examples.
-
-```sh
-LIGHTFIN_NODE_1_IP=192.0.2.11
-LIGHTFIN_NODE_2_IP=192.0.2.12
-LIGHTFIN_NODE_3_IP=192.0.2.13
-```
-
-Build `lightfin` with `cargo build --locked --release -p lightfin-server`
-from `lightfin_engine/` on a compatible Linux build host with `protoc`.
-On each voter, stage the executable binary, `venue.toml`, and `cluster.env`
-in `lightfin_engine/`. Run the installer with that host's assigned ID.
-
-```sh
-sudo ./deploy/install-systemd.sh voter 1 ./lightfin ./venue.toml ./cluster.env
-```
-
-The installer checks the WAL mount, prepares the service account, and verifies
-and enables `lightfin.service`. Use systemd drop-ins for host overrides and
-follow the [rolling upgrade procedure](#rolling-upgrade) on live clusters.
-
-Raft elects a leader once a quorum is online. Each unit uses `--sync-level data`
-and retries process exits after two seconds. A sixth start within 60 seconds
-is denied and systemd reports the failure. Use `systemctl status lightfin`
-and `journalctl -u lightfin -n 100` to diagnose it. After addressing the cause,
-run `sudo systemctl reset-failed lightfin` and `sudo systemctl start lightfin`.
-See [systemd unit start limits](https://www.freedesktop.org/software/systemd/man/252/systemd.unit.html#StartLimitIntervalSec=interval).
+Use systemd drop-ins for host-specific settings. The units use
+`--sync-level data` and retry process exits after two seconds. A sixth start
+within 60 seconds is denied. Use `systemctl status lightfin` and
+`journalctl -u lightfin -n 100` to diagnose a stopped voter. After addressing
+the cause, clear the start limit with `sudo systemctl reset-failed lightfin`
+and apply the [Ansible deployment guide](../../docs-site/src/content/docs/operations/deploy.md)
+to restore service. [systemd unit start limits](https://www.freedesktop.org/software/systemd/man/252/systemd.unit.html#StartLimitIntervalSec=interval)
 
 ### Check cluster health
 
-On a machine with UDP access to all three voters, load a copy of the voters'
-`cluster.env` from the repository root. Then build the read-only probe from
-`lightfin_engine/` and query each endpoint individually.
+The playbook installs the read-only `lightfin-health` probe. Run it from a
+voter against each of the three private UDP endpoints.
 
 ```sh
-. ./cluster.env
-cd lightfin_engine
-cargo build --release -p venue-rust-example --bin lightfin-health
-./target/release/lightfin-health "${LIGHTFIN_NODE_1_IP}:9000"
-./target/release/lightfin-health "${LIGHTFIN_NODE_2_IP}:9000"
-./target/release/lightfin-health "${LIGHTFIN_NODE_3_IP}:9000"
+lightfin-health 192.0.2.11:9000
+lightfin-health 192.0.2.12:9000
+lightfin-health 192.0.2.13:9000
 ```
 
 Wait for three responses with `ready=true`, `poisoned=false`, and agreement
@@ -318,31 +288,6 @@ leader's `committed_through` first, then check that all three voters report
 both `applied_through` and `committed_through` at or beyond that sample. This
 gives catch-up a fixed target while writes continue. Repeat the checks if the
 term or leader changes during the sample.
-
-### Rolling upgrade
-
-1. Confirm the current and new binaries can replicate together and read the
-   existing WAL and snapshots. Keep the current binary available and run the
-   cluster health check before the first restart.
-2. Upgrade one host at a time. Choose a follower among the remaining hosts
-   whenever possible. Restarting the serving leader triggers an election and
-   command processing pauses until the new leader commits its term barrier.
-   Stage `lightfin.new` on the selected host and replace the binary atomically.
-
-   ```sh
-   sudo install -m 0755 ./lightfin.new /usr/local/bin/lightfin.next &&
-     sudo mv -f /usr/local/bin/lightfin.next /usr/local/bin/lightfin &&
-   sudo systemctl restart lightfin.service
-   ```
-
-3. Check `systemctl is-active lightfin.service` on that host, then repeat the
-   cluster health check, including the fresh commit sample and the serving
-   leader check. Proceed to the next host only once the restarted voter has
-   rejoined and all three pass. Repeat until all three have been upgraded.
-4. If any check fails, stop the rollout with the other two voters running.
-   Inspect the restarted voter's journal and restore the previous binary on
-   that host if it can read the WAL and snapshots written by the new version.
-   Repeat the same health check before continuing.
 
 ## Tradeoffs
 

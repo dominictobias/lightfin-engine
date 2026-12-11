@@ -1,0 +1,60 @@
+---
+- name: Read the prepared WAL filesystem type
+  ansible.builtin.command:
+    argv: [blkid, -s, TYPE, -o, value, "/dev/disk/by-uuid/{{ lightfin_wal_uuid }}"]
+  changed_when: false
+  register: wal_filesystem
+
+- name: Read the current WAL mount
+  ansible.builtin.command:
+    argv: [findmnt, -rn, --mountpoint, /var/lib/lightfin, -o, 'UUID,FSTYPE']
+  changed_when: false
+  failed_when: wal_mounted.rc not in [0, 1]
+  register: wal_mounted
+
+- name: Read the configured WAL mount
+  ansible.builtin.command:
+    argv: [findmnt, --fstab, -rn, --mountpoint, /var/lib/lightfin, -o, 'SOURCE,FSTYPE']
+  changed_when: false
+  failed_when: wal_configured.rc not in [0, 1]
+  register: wal_configured
+
+- name: Check where the assigned WAL filesystem is mounted
+  ansible.builtin.command:
+    argv: [findmnt, -rn, --source, "UUID={{ lightfin_wal_uuid }}", -o, TARGET]
+  changed_when: false
+  failed_when: wal_targets.rc not in [0, 1]
+  register: wal_targets
+
+- name: Reject conflicting WAL storage
+  ansible.builtin.assert:
+    that:
+      - wal_filesystem.stdout == lightfin_wal_fstype
+      - wal_mounted.rc == 1 or wal_mounted.stdout.split() == [lightfin_wal_uuid, lightfin_wal_fstype]
+      - wal_configured.rc == 1 or wal_configured.stdout.split() == ['UUID=' ~ lightfin_wal_uuid, lightfin_wal_fstype]
+      - wal_targets.stdout_lines | difference(['/var/lib/lightfin']) | length == 0
+    fail_msg: Check the prepared disk and the existing mount and fstab entry for /var/lib/lightfin.
+
+- name: Create the WAL mount point
+  ansible.builtin.file:
+    path: /var/lib/lightfin
+    state: directory
+    mode: '0755'
+  when: wal_mounted.rc == 1
+
+- name: Persist the WAL mount by filesystem UUID
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    line: "UUID={{ lightfin_wal_uuid }} /var/lib/lightfin {{ lightfin_wal_fstype }} defaults 0 {{ 2 if lightfin_wal_fstype == 'ext4' else 0 }}"
+  when: wal_configured.rc == 1
+
+- name: Mount the WAL filesystem
+  ansible.builtin.command: mount /var/lib/lightfin
+  when: wal_mounted.rc == 1
+
+- name: Verify the WAL filesystem mounted at the intended path
+  ansible.builtin.command:
+    argv: [findmnt, -rn, --mountpoint, /var/lib/lightfin, -o, 'UUID,FSTYPE']
+  changed_when: false
+  failed_when: wal_verified.rc != 0 or wal_verified.stdout.split() != [lightfin_wal_uuid, lightfin_wal_fstype]
+  register: wal_verified

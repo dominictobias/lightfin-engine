@@ -4,8 +4,8 @@ This walks through standing up the three-node replicated cluster on EC2 and
 driving it with `lightfin-loadgen` to measure **committed throughput** and
 latency over a real LAN — the number loopback cannot give you honestly (see
 `docs/replication-throughput.md`). It is a test/benchmark runbook, not a
-production hardening guide; for supervision and rolling upgrades see
-`docs/replication.md`.
+production hardening guide. For persistent storage and rolling upgrades, see
+the [Ansible deployment guide](../../docs-site/src/content/docs/operations/deploy.md).
 
 ## What you are measuring, and where to run the load
 
@@ -117,95 +117,54 @@ aws ec2 describe-instances --instance-ids $IDS \
   --output table
 ```
 
-## 3. OS tuning (do this on all three nodes)
+## 3. Prepare the benchmark disks
 
-The command plane is UDP with no flow control, so the kernel socket buffers must
-be large enough to hold a deep in-flight window or datagrams are silently
-dropped (the loadgen reports these as `retransmitted prefixes`). Lightfin
-requests 32 MiB send and receive buffers on its command socket when the
-existing buffers are smaller. The load generator also requests socket
-buffers. Linux caps requests at `rmem_max` and `wmem_max`. This benchmark
-profile raises those ceilings and the default receive buffer.
+On each host, use `lsblk -o NAME,SIZE,FSTYPE,UUID,MOUNTPOINTS` to identify its
+empty instance-store NVMe device. Run `sudo mkfs.xfs` with that device's path,
+then run `lsblk` again to record its filesystem UUID. Instance store is ephemeral
+and suited to this benchmark.
 
-```sh
-sudo tee /etc/sysctl.d/99-lightfin.conf >/dev/null <<'EOF'
-net.core.rmem_max     = 268435456
-net.core.rmem_default = 268435456
-net.core.wmem_max     = 268435456
-EOF
-sudo sysctl --system
-```
+The playbook mounts the assigned filesystem at `/var/lib/lightfin`. For the
+benchmark's larger default receive buffer, set `net.core.rmem_default = 268435456`
+in `/etc/sysctl.d/91-lightfin-benchmark.conf` on each host and apply it with
+`sudo sysctl -p /etc/sysctl.d/91-lightfin-benchmark.conf`.
 
-Mount the local NVMe for the data directory (instance store is ephemeral —
-fine for a benchmark):
+## 4. Build the benchmark binaries
+
+Follow the [deployment guide's build instructions](../../docs-site/src/content/docs/operations/deploy.md#build-and-deploy)
+on a compatible Linux build host. On Amazon Linux 2023, install build tools with
+`sudo dnf install git gcc protobuf-compiler`. Also build the load generator
+from `lightfin_engine/`.
 
 ```sh
-lsblk                                   # find the instance-store device, e.g. nvme1n1
-sudo mkfs.xfs /dev/nvme1n1
-sudo mkdir -p /var/lib/lightfin
-sudo mount /dev/nvme1n1 /var/lib/lightfin
-sudo chown "$USER" /var/lib/lightfin
+cargo build --locked --release -p lightfin-loadgen --bin lightfin-loadgen
 ```
 
-## 4. Build and distribute
+Make `lightfin` and `lightfin-health` available to the Ansible control machine.
+Copy `lightfin-loadgen` to the hosts that may drive the load. Give their private
+IP addresses the trading grant in the common venue config for this benchmark.
 
-`protoc` is a build-time dependency (the Raft prost codec). Build **on one node**
-and copy the two binaries + the venue config to the other two (identical AMI =
-identical arch):
+## 5. Deploy with Ansible
+
+Copy the [example inventory](../deploy/ansible/inventory.example.yml), enter
+the three private IP addresses and the XFS filesystem UUIDs, and set
+`ansible_user: ec2-user`. The control machine needs SSH access, for example
+through a private route or a bastion. Set `lightfin_socket_buffer_bytes: 268435456`
+under the voter group's variables to match the benchmark's UDP socket ceilings.
+Keep the edited `venue.toml` next to the inventory.
+
+From the repository root on the control machine, run the standard playbook.
 
 ```sh
-# on n1
-sudo dnf install -y git gcc protobuf-compiler        # AL2023; apt on Ubuntu
-curl https://sh.rustup.rs -sSf | sh -s -- -y && source "$HOME/.cargo/env"
-git clone <your-repo> lightfin && cd lightfin/lightfin_engine
-cargo build --release -p lightfin-server -p lightfin-loadgen
-
-# Use the same market definitions and command-plane grants on every voter.
-cp config/venue.example.toml venue.toml
-# Before copying, set source_ips for gateway venue_id 1 to the private IPs
-# of the hosts that will run loadgen. Its commands need the trading grant.
-
-for H in <N2_IP> <N3_IP>; do
-  scp target/release/lightfin target/release/lightfin-loadgen venue.toml "$H":
-  ssh "$H" 'sudo mv lightfin lightfin-loadgen /usr/local/bin/ && mkdir -p ~/cfg && mv venue.toml ~/cfg/'
-done
-sudo mv target/release/lightfin target/release/lightfin-loadgen /usr/local/bin/
-mkdir -p ~/cfg && cp venue.toml ~/cfg/
+ansible-playbook -i "$HOME/lightfin-deploy/inventory.yml" \
+  --private-key "$HOME/.ssh/lightfin.pem" lightfin_engine/deploy/ansible/deploy.yml
 ```
 
-## 5. Start the cluster
-
-Use the private IPs. Raft elects a leader once a quorum is online.
-`--flush-micros 200 --max-batch 4096` match the in-repo
-benchmark's WAL tuning so the hosted numbers are comparable; start at
-`--sync-level page-cache` to isolate the network from fsync, then repeat at
-`data`.
-
-```sh
-# node 1 — on N1
-lightfin --node-id 1 --repl-bind <N1_IP>:7001 --bind <N1_IP>:9000 \
-  --config ~/cfg/venue.toml --data-dir /var/lib/lightfin \
-  --sync-level page-cache --flush-micros 200 --max-batch 4096 \
-  --peer 2=<N2_IP>:7001@<N2_IP>:9000 --peer 3=<N3_IP>:7001@<N3_IP>:9000
-
-# node 2 — on N2
-lightfin --node-id 2 --repl-bind <N2_IP>:7001 --bind <N2_IP>:9000 \
-  --config ~/cfg/venue.toml --data-dir /var/lib/lightfin \
-  --sync-level page-cache --flush-micros 200 --max-batch 4096 \
-  --peer 1=<N1_IP>:7001@<N1_IP>:9000 --peer 3=<N3_IP>:7001@<N3_IP>:9000
-
-# node 3 — on N3
-lightfin --node-id 3 --repl-bind <N3_IP>:7001 --bind <N3_IP>:9000 \
-  --config ~/cfg/venue.toml --data-dir /var/lib/lightfin \
-  --sync-level page-cache --flush-micros 200 --max-batch 4096 \
-  --peer 1=<N1_IP>:7001@<N1_IP>:9000 --peer 2=<N2_IP>:7001@<N2_IP>:9000
-```
-
-For a quick run, background the commands (`nohup … &`). For supervised runs,
-follow the [systemd install and health check](replication.md#deployment-with-systemd)
-and use a service drop-in to set the benchmark flags. The serving leader logs
-`leadership established; serving command plane` after its election. Use the
-[health probe](replication.md#check-cluster-health) to identify the current leader.
+The unit uses `--sync-level data` and the server defaults of `--flush-micros 200`
+and `--max-batch 4096`. For the network-only comparison on a throwaway cluster,
+use a systemd drop-in on each voter to change the unit's `ExecStart` sync level
+to `page-cache`. Restart and [check cluster health](replication.md#check-cluster-health)
+one voter at a time. Restore `data` for the durable comparison.
 
 ## 6. Drive the load (on the leader node)
 
@@ -237,7 +196,7 @@ Reading it:
   round trip. For the minimal send→commit latency, run a short
   `--in-flight 1 --commands 2000` pass.
 - **`retransmitted prefixes` must be ~0.** Non-zero means the node's UDP ingress
-  is dropping datagrams: lower `--in-flight`, or confirm the step-3 sysctls
+  is dropping datagrams: lower `--in-flight`, or confirm the benchmark socket-buffer settings
   applied. **Do not trust a number taken with drops.**
 
 ## 7. Sweep the axes that matter

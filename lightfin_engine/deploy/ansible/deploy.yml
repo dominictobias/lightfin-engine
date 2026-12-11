@@ -1,0 +1,168 @@
+---
+- name: Deploy Lightfin Raft voters
+  hosts: lightfin_voters
+  become: true
+  strategy: linear
+  any_errors_fatal: true
+  vars:
+    lightfin_upgrade: false
+    engine_artifact: "{{ lightfin_binary | default(playbook_dir ~ '/../../target/release/lightfin') }}"
+    health_artifact: "{{ lightfin_health_binary | default(playbook_dir ~ '/../../target/release/lightfin-health') }}"
+    venue_config: "{{ lightfin_venue_config | default(inventory_dir ~ '/venue.toml') }}"
+    socket_buffer_bytes: "{{ lightfin_socket_buffer_bytes | default(33554432) | int }}"
+    voters: "{{ groups['lightfin_voters'] | map('extract', hostvars) | sort(attribute='lightfin_voter_id') }}"
+    voter_ips: "{{ voters | map(attribute='ansible_host') | list }}"
+    stage: /var/cache/lightfin/deploy
+    voter_unit: "lightfin-node{{ lightfin_voter_id }}.service"
+    other_voters: "{{ groups['lightfin_voters'] | difference([inventory_hostname]) | sort }}"
+
+  pre_tasks:
+    - name: Validate the voter inventory and deployment target
+      ansible.builtin.assert:
+        that:
+          - voters | map(attribute='lightfin_voter_id') | list == [1, 2, 3]
+          - voter_ips | unique | length == 3
+          - voter_ips | reject('match', '^[0-9]{1,3}(\.[0-9]{1,3}){3}$') | list | length == 0
+          - voters | map(attribute='lightfin_wal_uuid') | unique | length == 3
+          - ansible_play_hosts_all | length == (1 if lightfin_upgrade | bool else 3)
+        fail_msg: Supply three distinct voters with IDs 1, 2, and 3. Use --limit for exactly one voter during an upgrade.
+      run_once: true
+
+    - name: Validate the Linux host and its assigned storage
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.system == 'Linux'
+          - ansible_facts.service_mgr == 'systemd'
+          - ansible_host in ansible_facts.all_ipv4_addresses
+          - lightfin_wal_uuid is match('^[a-fA-F0-9-]+$')
+          - lightfin_wal_fstype in ['xfs', 'ext4']
+          - socket_buffer_bytes >= 33554432
+        fail_msg: Check the systemd host, its private IPv4 address, its WAL filesystem UUID and type, and the UDP buffer limit.
+
+    - name: Check deployment inputs on the controller
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        get_checksum: false
+      delegate_to: localhost
+      become: false
+      register: deploy_inputs
+      failed_when: not deploy_inputs.stat.exists or not deploy_inputs.stat.isreg
+      loop: "{{ [engine_artifact, health_artifact] + ([] if lightfin_upgrade | bool else [venue_config]) }}"
+
+  tasks:
+    - name: Configure the assigned WAL mount
+      ansible.builtin.import_tasks: wal.yml
+
+    - name: Bootstrap or verify the voter installation
+      when: not lightfin_upgrade | bool
+      block:
+        - name: Configure socket buffers
+          ansible.builtin.include_tasks: socket-buffers.yml
+
+        - name: Create the private deployment staging directory
+          ansible.builtin.file:
+            path: "{{ stage }}/systemd"
+            state: directory
+            owner: root
+            group: root
+            mode: '0700'
+
+        - name: Stage the installer and deployment files
+          ansible.builtin.copy:
+            src: "{{ item.src }}"
+            dest: "{{ stage }}/{{ item.dest }}"
+            owner: root
+            group: root
+            mode: "{{ item.mode }}"
+          loop:
+            - { src: '../install-systemd.sh', dest: install-systemd.sh, mode: '0700' }
+            - { src: "../systemd/{{ voter_unit }}", dest: "systemd/{{ voter_unit }}", mode: '0644' }
+            - { src: "{{ engine_artifact }}", dest: lightfin, mode: '0700' }
+            - { src: "{{ venue_config }}", dest: venue.toml, mode: '0600' }
+
+        - name: Stage the common Raft peer configuration
+          ansible.builtin.copy:
+            dest: "{{ stage }}/cluster.env"
+            content: |
+              LIGHTFIN_NODE_1_IP={{ voter_ips[0] }}
+              LIGHTFIN_NODE_2_IP={{ voter_ips[1] }}
+              LIGHTFIN_NODE_3_IP={{ voter_ips[2] }}
+            owner: root
+            group: root
+            mode: '0644'
+
+        - name: Read the current voter service state
+          ansible.builtin.command: systemctl show --property=ActiveState --value lightfin.service
+          changed_when: false
+          register: voter_state
+
+        - name: Verify files on a voter that is already running
+          ansible.builtin.command:
+            argv: [cmp, -s, "{{ stage }}/{{ item.staged }}", "{{ item.installed }}"]
+          changed_when: false
+          register: voter_files
+          failed_when: false
+          when: voter_state.stdout not in ['inactive', 'failed']
+          loop:
+            - { staged: lightfin, installed: /usr/local/bin/lightfin }
+            - { staged: venue.toml, installed: /etc/lightfin/venue.toml }
+            - { staged: cluster.env, installed: /etc/lightfin/cluster.env }
+            - { staged: "systemd/{{ voter_unit }}", installed: /etc/systemd/system/lightfin.service }
+
+        - name: Refuse to overwrite a running voter during initial deployment
+          ansible.builtin.assert:
+            that: voter_files.results | rejectattr('skipped', 'defined') | rejectattr('rc', 'equalto', 0) | list | length == 0
+            fail_msg: The running voter differs from the staged installation. Use the targeted rolling upgrade procedure for binary changes.
+
+        - name: Install and start the assigned voter
+          ansible.builtin.command:
+            argv:
+              - "{{ stage }}/install-systemd.sh"
+              - voter
+              - "{{ lightfin_voter_id }}"
+              - "{{ stage }}/lightfin"
+              - "{{ stage }}/venue.toml"
+              - "{{ stage }}/cluster.env"
+          when: voter_state.stdout in ['inactive', 'failed']
+
+    - name: Upgrade the selected voter's binary
+      when: lightfin_upgrade | bool
+      block:
+        - name: Verify the selected voter's systemd unit matches its assigned ID
+          ansible.builtin.command:
+            argv: [cmp, -s, /etc/systemd/system/lightfin.service, "{{ stage }}/systemd/{{ voter_unit }}"]
+          changed_when: false
+
+        - name: Verify both other voters can maintain quorum
+          ansible.builtin.script: "check-health.py --exclude-id {{ lightfin_voter_id }} {{ voter_ips | join(' ') }}"
+          delegate_to: "{{ other_voters[0] }}"
+          become: false
+          changed_when: false
+
+        - name: Replace the engine binary atomically
+          ansible.builtin.copy:
+            src: "{{ engine_artifact }}"
+            dest: /usr/local/bin/lightfin
+            owner: root
+            group: root
+            mode: '0755'
+
+        - name: Restart the selected voter
+          ansible.builtin.systemd_service:
+            name: lightfin.service
+            state: restarted
+
+    - name: Install the read-only health probe
+      ansible.builtin.copy:
+        src: "{{ health_artifact }}"
+        dest: /usr/local/bin/lightfin-health
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Verify all three voters agree and have caught up
+      ansible.builtin.script: "check-health.py {{ voter_ips | join(' ') }}"
+      delegate_to: "{{ other_voters[0] if lightfin_upgrade | bool else inventory_hostname }}"
+      become: false
+      changed_when: false
+      run_once: true

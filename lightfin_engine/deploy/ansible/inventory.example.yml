@@ -1,0 +1,19 @@
+all:
+  children:
+    lightfin_voters:
+      vars:
+        ansible_user: ubuntu
+        lightfin_wal_fstype: xfs
+      hosts:
+        voter1:
+          ansible_host: 10.20.0.11
+          lightfin_voter_id: 1
+          lightfin_wal_uuid: replace-with-voter-1-filesystem-uuid
+        voter2:
+          ansible_host: 10.20.0.12
+          lightfin_voter_id: 2
+          lightfin_wal_uuid: replace-with-voter-2-filesystem-uuid
+        voter3:
+          ansible_host: 10.20.0.13
+          lightfin_voter_id: 3
+          lightfin_wal_uuid: replace-with-voter-3-filesystem-uuid
