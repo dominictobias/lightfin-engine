@@ -1072,7 +1072,9 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
 
     let mut market = venue().markets.remove(0);
     market.id = MarketId(2);
-    market.symbol = "BTC-PERP".into();
+    market.symbol = "BTC-USD-INVERSE".into();
+    market.lot_size = SCALE;
+    market.min_order_size = SCALE;
     let market_id = market.id;
     let receipt = cluster
         .commit_on_leader(
@@ -1099,6 +1101,7 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
         place.market_id = market_id;
         Command::Place(place)
     };
+    let protection = price(25_000);
     let resting = cluster
         .commit_on_leader(
             1,
@@ -1107,7 +1110,7 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
                 1,
                 SELLER,
                 Side::Sell,
-                price(100),
+                protection,
                 qty_millis(2000),
             ),
         )
@@ -1121,7 +1124,7 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
                 2,
                 SELLER,
                 Side::Sell,
-                price(100),
+                protection,
                 qty_millis(2000),
             ),
         )
@@ -1129,7 +1132,13 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
     let after = Some(RecoveryCursor::after_record(resting.sequence));
     resting.confirm().await.unwrap();
 
-    let sweep = order(cmd(3, 1), 1, BUYER, Side::Buy, price(100), qty_millis(3000));
+    let Command::Place(mut sweep) = order(cmd(3, 1), 1, BUYER, Side::Buy, protection, 3 * SCALE)
+    else {
+        unreachable!()
+    };
+    sweep.order_type = OrderType::Market;
+    sweep.time_in_force = TimeInForce::FillOrKill;
+    let sweep = Command::Place(sweep);
     let commit = cluster.commit_on_leader(1, sweep.clone()).await;
     let sweep_sequence = commit.sequence;
     let sweep_outcome = commit.confirm().await.unwrap();
@@ -1202,7 +1211,7 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
     // The partially filled maker and both committed trades survive the election.
     assert_eq!(
         cluster.node(leader).engine().best_ask(market_id),
-        Some((price(100), u128::from(qty_millis(1000))))
+        Some((protection, u128::from(SCALE)))
     );
     assert_eq!(replay(cluster.node(leader)), before);
 
@@ -1223,14 +1232,15 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
     let fill = cluster
         .commit_on_leader(
             leader,
-            order(cmd(3, 2), 2, BUYER, Side::Buy, price(100), qty_millis(1000)),
+            order(cmd(3, 2), 2, BUYER, Side::Buy, protection, SCALE),
         )
         .await;
+    let fill_sequence = fill.sequence;
     let outcome = fill.confirm().await.unwrap();
     match outcome {
         engine::Outcome::Placed {
             filled_quantity, ..
-        } => assert_eq!(filled_quantity, qty_millis(1000)),
+        } => assert_eq!(filled_quantity, SCALE),
         other => panic!("unexpected outcome: {other:?}"),
     }
 
@@ -1238,6 +1248,28 @@ async fn automatic_failover_preserves_committed_state_and_execution_ids() {
         cluster.node(leader).engine(),
         cluster.node(follower).engine(),
     );
+    let (public, private) = replay(cluster.node(leader));
+    assert_eq!(&public[..2], &before.0);
+    assert_eq!(&private[..3], &before.1);
+    assert_eq!(public.len(), 3);
+    assert_eq!(private.len(), 5);
+    assert!(fill_sequence > sweep_sequence);
+    assert_eq!(
+        (public[2].wal_sequence, public[2].event_index),
+        (fill_sequence, 0)
+    );
+    assert_eq!(
+        (
+            private[3].wal_sequence,
+            private[3].event_index,
+            private[3].event_count
+        ),
+        (fill_sequence, 0, 2)
+    );
+    assert!(matches!(private[3].event, AccountEvent::VenueExecution {
+        market_id: 2, fill_index: 0, maker_order_sequence: 2, taker_order_sequence: 2,
+        price, quantity: SCALE, maker_remaining_quantity: 0, ..
+    } if price == protection));
 }
 
 #[tokio::test]

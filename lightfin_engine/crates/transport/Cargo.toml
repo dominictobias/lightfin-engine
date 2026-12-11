@@ -15,5 +15,6 @@ libc = "0.2"
 socket2 = "0.6"
 
 [dev-dependencies]
+lightfin-venue-sdk = { path = "../../../sdk/rust", default-features = false }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }

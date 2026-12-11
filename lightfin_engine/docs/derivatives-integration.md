@@ -621,3 +621,23 @@ instruction before sending it and reconcile its recorded ID with the
 recipient before retrying an ambiguous send. Reconcile funding by period,
 exercise and assignment quantities, and each outstanding settlement
 obligation before resuming the affected workflows.
+
+## Run the derivatives integration tests
+
+The transport test uses the Rust SDK against a live engine for the dated
+future, option, and both perpetuals. It drops a private feed frame, replays
+from the last complete record, and bridges a cursor expired by checkpointing.
+The three-node Raft test verifies the original protected fill and its receipt
+after a leader election. The Go SDK exercises both perpetuals and the JVM SDK
+exercises the dated future and option against separately started local servers.
+
+Run from the repository root with Rust, Go, and a JDK installed.
+
+```sh
+cargo test --manifest-path lightfin_engine/Cargo.toml -p lightfin-transport --test derivatives
+cargo test --manifest-path lightfin_engine/Cargo.toml -p lightfin-consensus --test cluster automatic_failover_preserves_committed_state_and_execution_ids
+cargo build --manifest-path lightfin_engine/Cargo.toml -p lightfin-server --bin lightfin
+export LIGHTFIN_TEST_SERVER="$PWD/lightfin_engine/target/debug/lightfin"
+(cd sdk/go && go test ./... -count=1)
+(cd sdk/jvm && ./gradlew test --rerun)
+```

@@ -1040,6 +1040,7 @@ dependencies = [
  "libc",
  "lightfin-engine",
  "lightfin-protocol",
+ "lightfin-venue-sdk",
  "lightfin-wal",
  "socket2",
  "tempfile",

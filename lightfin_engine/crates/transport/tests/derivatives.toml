@@ -1,0 +1,25 @@
+venue_id = "derivatives-test"
+
+[[gateway]]
+venue_id = 7
+source_ips = ["127.0.0.1"]
+permissions = ["trading"]
+
+[[gateway]]
+venue_id = 8
+source_ips = ["127.0.0.1"]
+permissions = ["trading"]
+
+[[gateway]]
+venue_id = 9
+source_ips = ["127.0.0.1"]
+permissions = ["market_administration"]
+
+[[market]]
+id = 1
+symbol = "BTC-USD"
+tick_size = "0.01"
+lot_size = "0.0001"
+min_order_size = "0.0001"
+max_orders = 64
+max_price_levels = 16
