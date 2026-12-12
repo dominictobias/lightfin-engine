@@ -42,15 +42,14 @@ The Availability Zone layout follows the EC2 recovery drill. The leader waits fo
 
 ## Measured on Amazon EC2
 
-The 2 December 2026 benchmarks ran on three `c6id.2xlarge` instances in one cluster placement group in `us-east-1a`, with local NVMe WAL storage and checkpoints every two seconds. The load generator ran on the leader and alternated resting limit orders with orders that fully filled them. It measured throughput and latency from command acknowledgements after inter-host Raft quorum commit.
+The 12 December 2026 benchmark used three `c6id.2xlarge` instances in one cluster placement group in `us-east-1a`, with local NVMe WAL storage and checkpoints every two seconds. The load generator ran on the leader and alternated resting limit orders with orders that fully filled them. All runs used both packed UDP feeds and 1,024 commands in flight. Latency measures the time from sending a command to receiving its Raft quorum acknowledgement.
 
-| Benchmark configuration                  | WAL sync     | Committed commands/s | Send-to-commit p99.9 |
-| ---------------------------------------- | ------------ | -------------------: | -------------------: |
-| Feeds disabled, experimental host tuning | `page-cache` |      750,408–781,879 |         3.56–5.49 ms |
-| Packed public and private feeds          | `page-cache` |      487,911–504,762 |         9.64–9.90 ms |
-| Packed public and private feeds          | `data`       |              446,375 |             18.36 ms |
+| Full host tuning | Committed commands/s | Median send-to-commit | p99 send-to-commit |
+| --- | ---: | ---: | ---: |
+| `data` sync (default) | 534,755–536,253 | 1.871 ms | 2.247–2.397 ms |
+| `page-cache` sync | 786,054–792,143 | 1.256–1.270 ms | 1.880–1.900 ms |
 
-All rows used 1,024 commands in flight. The two `page-cache` rows each summarize two runs, while the `data` row shows one run. With one command in flight, CPU isolation, feeds disabled, and `page-cache` sync, median send-to-commit latency was 115–117 µs. [EC2 measurements](lightfin_engine/docs/performance-experiments.md) · [Benchmark runbook](lightfin_engine/docs/ec2-cluster.md)
+Each row covers two runs. See the baseline and CPU isolation results in the full comparison. [EC2 measurements](lightfin_engine/docs/performance-experiments.md#host-tuning-with-both-feeds-enabled) · [Benchmark runbook](lightfin_engine/docs/ec2-cluster.md)
 
 The default `data` mode forces WAL data to storage on a quorum before acknowledgement. In `page-cache` mode, a quorum can acknowledge from the OS page cache, so some host or power failures can lose acknowledged commands. [Durability model](lightfin_engine/docs/replication.md#sync-levels-weaken-durable-and-therefore-committed)
 

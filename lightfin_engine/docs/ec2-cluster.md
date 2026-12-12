@@ -195,6 +195,10 @@ Reading it:
   to `in_flight` others, so it tracks `in_flight / throughput`, not the unloaded
   round trip. For the minimal send→commit latency, run a short
   `--in-flight 1 --commands 2000` pass.
+- **Report p50 and p99 with throughput.** Use the same in-flight depth, feed
+  destinations, and WAL sync level when comparing host tuning. Run both feed
+  receivers and check their event counts so the benchmark captures feed delivery
+  as well as command commits.
 - **`retransmitted prefixes` must be ~0.** Non-zero means the node's UDP ingress
   is dropping datagrams: lower `--in-flight`, or confirm the benchmark socket-buffer settings
   applied. **Do not trust a number taken with drops.**

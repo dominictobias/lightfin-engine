@@ -5,11 +5,20 @@ description: Read Lightfin throughput and latency measurements in context.
 
 The benchmark that matters for a venue is the time to a committed receipt under its actual workload. Load tests should record send-to-commit latency, feed configuration, WAL sync level, and the number of commands outstanding.
 
-## A three-node baseline
+## Three-node EC2 benchmark
 
-The repository records a December 2026 run on three `c6id.2xlarge` hosts in one EC2 placement group, using local NVMe and two-second checkpoints. The workload alternated a resting limit order with a full fill and kept 1,024 commands in flight. Public and private feeds were enabled, and acknowledgements waited for the default `data` sync on a Raft quorum.
+The 12 December 2026 comparison used three `c6id.2xlarge` hosts in one EC2 placement group, local NVMe, and two-second checkpoints. Every run used both packed UDP feeds and kept 1,024 commands in flight. The workload alternated resting BTC/USD limit orders with orders that filled them completely. Latency measures the time from sending a command to receiving its Raft quorum acknowledgement.
 
-The run measured **446,375 committed commands/s** with **18.36 ms send-to-commit at p99.9**. This describes the tested workload and hardware. Reproduce the setup and measure your book depth, order mix, arrival pattern, and tail latency before sizing a deployment.
+| Host profile | WAL sync | Committed commands/s | Median send-to-commit | p99 send-to-commit |
+| --- | --- | ---: | ---: | ---: |
+| Baseline | `data` (default) | 504,829–509,285 | 1.901–1.923 ms | 2.676–2.719 ms |
+| Core isolation | `data` | 528,159–535,089 | 1.870–1.905 ms | 2.303–2.314 ms |
+| Full host tuning | `data` | 534,755–536,253 | 1.871 ms | 2.247–2.397 ms |
+| Baseline | `page-cache` | 637,080–660,881 | 1.465–1.513 ms | 2.630–2.733 ms |
+| Core isolation | `page-cache` | 736,478–756,272 | 1.337–1.454 ms | 1.991–2.035 ms |
+| Full host tuning | `page-cache` | 786,054–792,143 | 1.256–1.270 ms | 1.880–1.900 ms |
+
+Each row covers two runs. For `data` sync, core isolation captured most of the full profile’s throughput gain. The full profile also changed ENA queues, IRQ affinity, kernel busy polling, and transparent huge pages. The benchmark applied these settings separately from Ansible. Reproduce the workload and measure your own book depth, order mix, arrival pattern, and feed receivers before sizing a deployment. [Per-trial results and feed counts](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/performance-experiments.md#host-tuning-with-both-feeds-enabled)
 
 ## Keep the sync level visible
 

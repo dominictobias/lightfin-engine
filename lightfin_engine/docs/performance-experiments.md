@@ -103,6 +103,53 @@ with `sudo sh -c "echo $$ > $partition/cgroup.procs"`, and prefix the load
 generator command with `taskset -c 3`. Use this profile for a fixed-leader run
 because affinity applies to the thread IDs present when the commands run.
 
+## Host tuning with both feeds enabled
+
+On 12 December 2026, three `c6id.2xlarge` voters ran in one cluster placement
+group in `us-east-1a`, using Amazon Linux 2023, kernel `6.18.65`, and release
+binaries built from `c562af1` with Rust `1.100.1`. Every trial used fresh
+WAL directories on instance-store NVMe formatted with XFS, two-second
+checkpoints, a 32 MiB default UDP receive buffer, and
+`--flush-micros 200 --max-batch 4096 --spin-micros 1000`. Loadgen kept 1,024
+commands in flight on the fixed leader and alternated
+resting BTC/USD orders with orders that filled them completely. Voter 3
+received both packed feeds over the LAN.
+
+Each measured trial ran eight million commands after a 100,000-command
+warmup. The baseline left host tuning at OS defaults. The core isolation
+and full host tuning profiles used the CPU layout and Linux settings
+described above. The full profile set two combined ENA queues, requested IRQ
+affinity on CPUs 0 and 4, set busy polling to 50 µs, and enabled transparent huge
+pages for all eligible mappings. Host tuning was applied separately from Ansible.
+
+Run order was baseline, core isolation, full host tuning, full host tuning,
+core isolation, baseline, with one run per sync level in each block. Values
+in each row preserve trial order. Latency is send-to-commit at 1,024 commands
+in flight.
+
+| Host profile | WAL sync | Committed commands/s | Median | p99 |
+| --- | --- | ---: | ---: | ---: |
+| Baseline | `data` | 504,829 / 509,285 | 1.901 / 1.923 ms | 2.719 / 2.676 ms |
+| Core isolation | `data` | 528,159 / 535,089 | 1.905 / 1.870 ms | 2.303 / 2.314 ms |
+| Full host tuning | `data` | 536,253 / 534,755 | 1.871 / 1.871 ms | 2.247 / 2.397 ms |
+| Baseline | `page-cache` | 660,881 / 637,080 | 1.465 / 1.513 ms | 2.630 / 2.733 ms |
+| Core isolation | `page-cache` | 756,272 / 736,478 | 1.337 / 1.454 ms | 1.991 / 2.035 ms |
+| Full host tuning | `page-cache` | 786,054 / 792,143 | 1.270 / 1.256 ms | 1.900 / 1.880 ms |
+
+With `data` sync, full host tuning raised mean throughput 5.6% over baseline
+and lowered the mean of the two p99 readings 13.9%. Core isolation alone raised
+throughput 4.8% and lowered p99 by 14.4% on the same basis. With `page-cache`,
+full tuning raised mean throughput 21.6% and lowered mean trial p99 by 29.5%.
+Core isolation alone raised throughput 15.0% and lowered mean trial p99 by
+24.9%. These are loaded measurements. The earlier one-command trials used
+disabled feeds and measured a different workload.
+
+All 12 trials had zero command retransmits and leader redirects. The receiver
+counted unique packet sequences across warmup and measurement and saw all
+8,100,000 expected public events each time. It saw all 12,150,000 expected
+private events in 11 trials and missed 48 in the second core isolation
+`data` trial.
+
 ## Background leader checkpoint serialization
 
 The matching thread cloned committed engine state and handed it to a Tokio

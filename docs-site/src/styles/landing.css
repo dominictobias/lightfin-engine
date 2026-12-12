@@ -213,6 +213,66 @@ main,
   margin: 0;
   color: var(--muted);
 }
+.performance {
+  margin-block: clamp(3.5rem, 7vw, 6.5rem);
+}
+.performance__head h2 {
+  margin: 0 0 1rem;
+  font-size: clamp(2.15rem, 4vw, 3.5rem);
+  line-height: 1.03;
+  font-weight: 570;
+  letter-spacing: -0.06em;
+}
+.performance__head p {
+  max-width: 60ch;
+  color: var(--muted);
+}
+.performance__results {
+  display: grid;
+  gap: 1.5rem;
+  margin-top: 2rem;
+}
+.result__label {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+}
+.result__label strong {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.result__track {
+  height: 0.55rem;
+  margin-top: 0.55rem;
+  border-radius: 1rem;
+  background: var(--surface);
+  overflow: hidden;
+}
+.result__track span {
+  display: block;
+  width: var(--width);
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+.result p,
+.performance__note {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+.result p {
+  margin: 0.45rem 0 0;
+}
+.performance__note {
+  max-width: 90ch;
+  margin: 2rem 0 0;
+}
+.performance__note a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
 .quickstart {
   margin-block: clamp(3.5rem, 7vw, 6.5rem);
 }
