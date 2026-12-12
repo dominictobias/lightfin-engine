@@ -44,7 +44,9 @@
 
 /* Match the size and contrast of the Lightfin wordmark on the landing page. */
 .site-title {
+  align-items: baseline;
   color: var(--sl-color-white);
+  text-decoration: none;
   font-size: 1rem;
   font-weight: 700;
   /* Starlight's title gap is --sl-nav-gap, which follows content padding and
@@ -53,6 +55,7 @@
 }
 .site-title::before {
   content: '';
+  align-self: center;
   flex: 0 0 20px;
   height: 20px;
   background-color: currentColor;
@@ -63,4 +66,5 @@
   color: var(--sl-color-gray-2);
   font-size: 0.8rem;
   font-weight: 500;
+  margin-left: -2px;
 }
