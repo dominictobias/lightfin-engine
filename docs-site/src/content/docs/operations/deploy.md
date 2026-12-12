@@ -21,7 +21,7 @@ cp lightfin_engine/deploy/ansible/inventory.example.yml "$HOME/lightfin-deploy/i
 cp lightfin_engine/config/venue.example.toml "$HOME/lightfin-deploy/venue.toml"
 ```
 
-In `inventory.yml`, set the SSH username, the three voters' private IP addresses, and their WAL filesystem UUIDs. The inventory defaults to XFS. Set `lightfin_wal_fstype: ext4` for any voter with an ext4 filesystem. In `venue.toml`, set the venue identity, bootstrap markets, and trusted gateway grants. Use the same venue config across all voters and keep the venue identity and bootstrap market definitions consistent with the persisted history. [Example inventory](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/deploy/ansible/inventory.example.yml) · [Venue configuration example](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/config/venue.example.toml)
+In `inventory.yml`, set the SSH username, the three voters' private IP addresses, and their WAL filesystem UUIDs. The inventory defaults to XFS. Set `lightfin_wal_fstype: ext4` for any voter with an ext4 filesystem. In `venue.toml`, set the venue identity, bootstrap markets, and trusted gateway grants. Use the same venue config across all voters and keep the venue identity and bootstrap market definitions consistent with the persisted history. [Example inventory](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/deploy/ansible/inventory.example.yml) · [Venue configuration example](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/config/venue.example.toml)
 
 ## Build and deploy
 
@@ -73,10 +73,10 @@ sudo systemctl status lightfin.service
 sudo journalctl -u lightfin.service -n 100 --no-pager
 ```
 
-For systemd overrides, voter replacement, and failover behavior, see the [replication runbook](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/replication.md#deployment-with-ansible). See [Get started with Lightfin Admin](../admin-getting-started/) to set up the dashboard and operator accounts, and [recovery](../recovery/) for cluster-loss procedures.
+For systemd overrides, voter replacement, and failover behavior, see the [replication runbook](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/replication.md#deployment-with-ansible). See [Get started with Lightfin Admin](../admin-getting-started/) to set up the dashboard and operator accounts, and [recovery](../recovery/) for cluster-loss procedures.
 
 ## Benchmark on your deployment topology
 
-Measure send-to-commit latency with `data` sync, your chosen checkpoint interval, and your actual book depth and feed consumers. The EC2 benchmarks ran inside one availability zone, so measure on your own placement if the voters span zones. [Performance guide](../performance/) · [EC2 benchmark walkthrough](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/ec2-cluster.md)
+Measure send-to-commit latency with `data` sync, your chosen checkpoint interval, and your actual book depth and feed consumers. The EC2 benchmarks ran inside one availability zone, so measure on your own placement if the voters span zones. [Performance guide](../performance/) · [EC2 benchmark walkthrough](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/ec2-cluster.md)
 
-On the tested `c6id.2xlarge` topology, CPU isolation improved mean throughput by 17% and reduced loaded p99.9 latency by 16% in the `page-cache` trials with feeds disabled. The combined profile with ENA queue and IRQ tuning, kernel busy polling, and transparent huge pages increased single-command p99.9 latency by 31%. Follow the benchmark procedure to test CPU affinity on similar hardware. [CPU isolation experiment](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/performance-experiments.md#cpu-isolation-and-multishot-udp-receive)
+On the tested `c6id.2xlarge` topology, CPU isolation improved mean throughput by 17% and reduced loaded p99.9 latency by 16% in the `page-cache` trials with feeds disabled. The combined profile with ENA queue and IRQ tuning, kernel busy polling, and transparent huge pages increased single-command p99.9 latency by 31%. Follow the benchmark procedure to test CPU affinity on similar hardware. [CPU isolation experiment](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/performance-experiments.md#cpu-isolation-and-multishot-udp-receive)

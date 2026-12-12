@@ -10,7 +10,7 @@ Lightfin commit deployed by your venue so the engine and SDK use the same schema
 
 ```toml
 [dependencies]
-lightfin-venue-sdk = { git = "https://github.com/dominictobias/lightfin-engine.git", rev = "<commit-sha>" }
+lightfin-venue-sdk = { git = "https://github.com/lightfin-io/lightfin-engine.git", rev = "<commit-sha>" }
 ```
 
 For local development, use a path relative to your gateway's manifest.

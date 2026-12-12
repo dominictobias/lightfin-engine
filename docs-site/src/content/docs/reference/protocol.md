@@ -3,7 +3,7 @@ title: Gateway protocol
 description: Lightfin's transport, message framing, command identity, and feed recovery contract.
 ---
 
-Lightfin's trusted gateway protocol uses FIX Simple Binary Encoding (SBE) over UDP. The [SBE schema](../../reference-schema.xml) defines the application messages and supports generating bindings for your language. The [protocol specification](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/protocol.md) covers template details, limits, and stream recovery.
+Lightfin's trusted gateway protocol uses FIX Simple Binary Encoding (SBE) over UDP. The [SBE schema](../../reference-schema.xml) defines the application messages and supports generating bindings for your language. The [protocol specification](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/protocol.md) covers template details, limits, and stream recovery.
 
 ## Send commands in sequence
 
@@ -27,10 +27,10 @@ All fields are little-endian. A UDP datagram can pack several complete frames up
 | 10 | 2 | Schema version (`3`) |
 | 12 | Block length | Message body |
 
-Prices and quantities are unsigned integers scaled by `100,000,000`. See the [schema](../../reference-schema.xml) for message bodies, and the [framing specification](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/protocol.md#framing) for packing and validation rules.
+Prices and quantities are unsigned integers scaled by `100,000,000`. See the [schema](../../reference-schema.xml) for message bodies, and the [framing specification](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/protocol.md#framing) for packing and validation rules.
 
 ## Track feed continuity
 
 Public and private feed frames carry a stream epoch, packet sequence, and WAL sequence. Use packet sequences to detect gaps within an epoch and WAL coordinates to persist progress. On a gap or an epoch change, recover from the last fully applied record before rejoining live UDP. Private frames include `event_index` and `event_count` so the consumer can apply a complete record atomically.
 
-[Public snapshots and replay](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/protocol.md#public-market-data-exhaust) · [Private account state plane](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/protocol.md#private-account-state-plane)
+[Public snapshots and replay](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/protocol.md#public-market-data-exhaust) · [Private account state plane](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/protocol.md#private-account-state-plane)

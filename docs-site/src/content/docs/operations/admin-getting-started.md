@@ -3,7 +3,7 @@ title: Get started with Lightfin Admin
 description: Start the admin dashboard, enroll the first administrator, and set up operator invitations and approvals.
 ---
 
-Use local accounts to give operators access to the Lightfin dashboard. You’ll need a Linux operations host, an HTTPS origin for the dashboard, and a browser with ML-DSA Web Crypto support, such as a current Chromium browser. [Admin runbook](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md#get-started-with-the-first-administrator)
+Use local accounts to give operators access to the Lightfin dashboard. You’ll need a Linux operations host, an HTTPS origin for the dashboard, and a browser with ML-DSA Web Crypto support, such as a current Chromium browser. [Admin runbook](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md#get-started-with-the-first-administrator)
 
 ## Start the dashboard
 
@@ -13,7 +13,7 @@ Use local accounts to give operators access to the Lightfin dashboard. You’ll 
    ./deploy/build-admin.sh
    ```
 
-2. Create `admin.json` with every Raft voter, using the same IDs and private command addresses as the engine. Add the following top-level settings. Replace the example origin with the exact HTTPS origin operators will open, without a trailing slash. Use durable storage for `state_dir` and keep it outside the UI directory. [Voter configuration example](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md#build-and-run)
+2. Create `admin.json` with every Raft voter, using the same IDs and private command addresses as the engine. Add the following top-level settings. Replace the example origin with the exact HTTPS origin operators will open, without a trailing slash. Use durable storage for `state_dir` and keep it outside the UI directory. [Voter configuration example](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md#build-and-run)
 
    ```json
    {
@@ -26,7 +26,7 @@ Use local accounts to give operators access to the Lightfin dashboard. You’ll 
    ```
 
 3. Configure the HTTPS proxy on the operations host to serve the dashboard and API from that origin and forward requests to `127.0.0.1:8080`.
-4. On the operations host, run the installer from `lightfin_engine/` with the built binary, configuration, and UI. It creates the example state directory with mode `0700` under the service account and starts `lightfin-admin.service`. If you choose a different state path, create it with the same permissions and ownership before starting the service. [Systemd installation and staging](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md#install-on-an-operations-host)
+4. On the operations host, run the installer from `lightfin_engine/` with the built binary, configuration, and UI. It creates the example state directory with mode `0700` under the service account and starts `lightfin-admin.service`. If you choose a different state path, create it with the same permissions and ownership before starting the service. [Systemd installation and staging](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md#install-on-an-operations-host)
 
    ```sh
    sudo ./deploy/install-systemd.sh admin target/release/lightfin-admin \
@@ -76,7 +76,7 @@ Market administration and recovery have separate approval settings. Configure th
 | Market administration | Set `market_administration.approvals_required` per action (`list`, `pause`, `resume`, `retire`). Each defaults to zero. | Distinct identities in `market_administration.operators`, excluding the requester. |
 | Recovery | Set `recovery.approvals_required` for `rebuild_projection`, `restore_cluster`, `pause_and_reconcile`, and `reopen_ingress`. Launches default to zero and reopening ingress defaults to one. | Distinct identities in `recovery.approvers`, excluding the original requester. Launch and ingress votes are separate. |
 
-Lightfin checks at startup that the market and recovery configurations have enough eligible approvers. In both workflows, each new request saves its required counts. Use the same account IDs operators use to sign in. [Market administration configuration](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md#manage-markets) · [Recovery configuration](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md#run-recovery-jobs)
+Lightfin checks at startup that the market and recovery configurations have enough eligible approvers. In both workflows, each new request saves its required counts. Use the same account IDs operators use to sign in. [Market administration configuration](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md#manage-markets) · [Recovery configuration](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md#run-recovery-jobs)
 
 After changing approval settings in the installed configuration, restart the service. Operators will need to sign in again.
 

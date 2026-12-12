@@ -13,7 +13,7 @@ Pin the SDK to the same commit as the engine you deploy while the protocol is ev
 
 ```toml title="Cargo.toml"
 [dependencies]
-lightfin-venue-sdk = { git = "https://github.com/dominictobias/lightfin-engine.git", rev = "<commit-sha>" }
+lightfin-venue-sdk = { git = "https://github.com/lightfin-io/lightfin-engine.git", rev = "<commit-sha>" }
 ```
 
 The default `outbox` feature provides a durable outbox backed by an append-only WAL. Gateways with their own transactional command store can disable that feature and use `Batch` to encode commands for `Client::exchange` or `Client::exchange_into`.

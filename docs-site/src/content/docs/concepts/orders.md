@@ -21,7 +21,7 @@ GTC means good till cancelled, IOC means immediate or cancel, and FOK means fill
 
 An amendment atomically changes the price and working quantity of a resting order and keeps its identity. Reducing quantity at the same price keeps queue priority. A price change or size increase gets a new priority if the order still rests. The command receipt includes the pre-amend quantity, fills, and actual resting quantity.
 
-Lightfin limits the amount of work a single placement can spend walking makers. See the [protocol specification](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/protocol.md#order-work-limits) for exact budgets and rejection codes.
+Lightfin limits the amount of work a single placement can spend walking makers. See the [protocol specification](https://github.com/lightfin-io/lightfin-engine/blob/main/lightfin_engine/docs/protocol.md#order-work-limits) for exact budgets and rejection codes.
 
 ## Run a market
 

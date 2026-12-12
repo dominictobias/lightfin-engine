@@ -12,7 +12,7 @@ export default defineConfig({
       title: 'Lightfin',
       description: 'Build a trading venue with the Lightfin matching engine.',
       favicon: '/fin.svg',
-      social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/dominictobias/lightfin-engine' }],
+      social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/lightfin-io/lightfin-engine' }],
       customCss: ['./src/styles/guides.css'],
       components: { SiteTitle: './src/components/SiteTitle.astro' },
       sidebar: [

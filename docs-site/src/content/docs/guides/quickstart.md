@@ -7,7 +7,7 @@ Run a local exchange in miniature. The demo starts Lightfin, sends two BTC/USD o
 
 ## Run your first trade
 
-You need a checkout of [Lightfin](https://github.com/dominictobias/lightfin-engine), a current Rust toolchain with Cargo, and `protoc` on your `PATH`. On macOS, install `protoc` with `brew install protobuf`. On Debian or Ubuntu, use `sudo apt install protobuf-compiler`.
+You need a checkout of [Lightfin](https://github.com/lightfin-io/lightfin-engine), a current Rust toolchain with Cargo, and `protoc` on your `PATH`. On macOS, install `protoc` with `brew install protobuf`. On Debian or Ubuntu, use `sudo apt install protobuf-compiler`.
 
 Run this from the repository root on macOS or Linux.
 
@@ -41,7 +41,7 @@ cargo run --locked --release -p venue-rust-example -- \
   --outbox data/local/venue.wal
 ```
 
-The next gateway run reuses its saved command receipts. Live UDP events are emitted when the trade first commits. The [ledger example](https://github.com/dominictobias/lightfin-engine/tree/main/venue_rust_example#recover-the-venue-ledger) shows how a gateway can replay those events after a restart.
+The next gateway run reuses its saved command receipts. Live UDP events are emitted when the trade first commits. The [ledger example](https://github.com/lightfin-io/lightfin-engine/tree/main/venue_rust_example#recover-the-venue-ledger) shows how a gateway can replay those events after a restart.
 
 :::tip[If a port is already in use]
 The demo uses loopback UDP ports `9000`, `9101`, and `9102`. Stop the local demo or test process occupying those ports. To run both side by side, use the manual commands with matching engine and gateway addresses.
