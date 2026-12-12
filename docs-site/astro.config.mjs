@@ -18,7 +18,7 @@ export default defineConfig({
       sidebar: [
         { label: 'Start here', items: ['guides/quickstart', 'guides/rust-sdk'] },
         { label: 'Understand the engine', items: ['concepts/architecture', 'concepts/orders', 'concepts/venue-integration'] },
-        { label: 'Operate Lightfin', items: ['operations/deploy', 'operations/recovery', 'operations/performance'] },
+        { label: 'Operate Lightfin', items: ['operations/deploy', 'operations/admin-getting-started', 'operations/recovery', 'operations/performance'] },
         { label: 'Reference', items: ['reference/protocol', { label: 'Rust API', link: '/api/lightfin_venue_sdk/index.html' }] },
       ],
     }),

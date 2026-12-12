@@ -73,7 +73,7 @@ sudo systemctl status lightfin.service
 sudo journalctl -u lightfin.service -n 100 --no-pager
 ```
 
-For systemd overrides, voter replacement, and failover behavior, see the [replication runbook](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/replication.md#deployment-with-ansible). See [Lightfin Admin](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md) for monitoring and [recovery](../recovery/) for cluster-loss procedures.
+For systemd overrides, voter replacement, and failover behavior, see the [replication runbook](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/replication.md#deployment-with-ansible). See [Get started with Lightfin Admin](../admin-getting-started/) to set up the dashboard and operator accounts, and [recovery](../recovery/) for cluster-loss procedures.
 
 ## Benchmark on your deployment topology
 
