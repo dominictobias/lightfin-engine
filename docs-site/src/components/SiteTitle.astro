@@ -1,0 +1,8 @@
+---
+const { siteTitle, siteTitleHref } = Astro.locals.starlightRoute;
+---
+
+<a href={siteTitleHref} class="site-title sl-flex">
+  <span translate="no">{siteTitle}</span>
+  <span class="site-title__edition">Engine</span>
+</a>

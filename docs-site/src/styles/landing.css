@@ -71,6 +71,12 @@ main,
   width: 1.5rem;
   height: 1.5rem;
 }
+.nav__edition {
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 500;
+  letter-spacing: 0;
+}
 .nav__links,
 .footer nav {
   gap: clamp(1rem, 3vw, 2rem);

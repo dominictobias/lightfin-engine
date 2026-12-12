@@ -14,6 +14,7 @@ export default defineConfig({
       favicon: '/fin.svg',
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/dominictobias/lightfin-engine' }],
       customCss: ['./src/styles/guides.css'],
+      components: { SiteTitle: './src/components/SiteTitle.astro' },
       sidebar: [
         { label: 'Start here', items: ['guides/quickstart', 'guides/rust-sdk'] },
         { label: 'Understand the engine', items: ['concepts/architecture', 'concepts/orders', 'concepts/venue-integration'] },

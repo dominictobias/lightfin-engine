@@ -59,3 +59,8 @@
   mask: url('../assets/fin.svg') center / contain no-repeat;
   print-color-adjust: exact;
 }
+.site-title .site-title__edition {
+  color: var(--sl-color-gray-2);
+  font-size: 0.8rem;
+  font-weight: 500;
+}
