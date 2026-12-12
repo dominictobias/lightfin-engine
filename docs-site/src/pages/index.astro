@@ -78,25 +78,25 @@ const features = [
           <div class="result">
             <div class="result__label"><span><code>data</code> sync (default) · baseline hosts</span><strong>504,829–509,285 commands/s</strong></div>
             <div class="result__track" aria-hidden="true"><span style="--width: 64.3%"></span></div>
-            <p>1.901–1.923 ms median send-to-commit</p>
+            <p>Send-to-commit: 1.901–1.923 ms median · 2.676–2.719 ms p99</p>
           </div>
           <div class="result">
             <div class="result__label"><span><code>data</code> sync · full host tuning</span><strong>534,755–536,253 commands/s</strong></div>
             <div class="result__track" aria-hidden="true"><span style="--width: 67.7%"></span></div>
-            <p>1.871 ms median send-to-commit</p>
+            <p>Send-to-commit: 1.871 ms median · 2.247–2.397 ms p99</p>
           </div>
           <div class="result">
             <div class="result__label"><span><code>page-cache</code> sync · baseline hosts</span><strong>637,080–660,881 commands/s</strong></div>
             <div class="result__track" aria-hidden="true"><span style="--width: 83.4%"></span></div>
-            <p>1.465–1.513 ms median send-to-commit</p>
+            <p>Send-to-commit: 1.465–1.513 ms median · 2.630–2.733 ms p99</p>
           </div>
           <div class="result">
             <div class="result__label"><span><code>page-cache</code> sync · full host tuning</span><strong>786,054–792,143 commands/s</strong></div>
             <div class="result__track" aria-hidden="true"><span style="--width: 100%"></span></div>
-            <p>1.256–1.270 ms median send-to-commit</p>
+            <p>Send-to-commit: 1.256–1.270 ms median · 1.880–1.900 ms p99</p>
           </div>
         </div>
-        <p class="performance__note">12 December 2026 · Three c6id.2xlarge instances, local NVMe, and two-second checkpoints. Each row covers two runs. Bars show the higher throughput. <code>page-cache</code> sync can lose acknowledged commands in some host or power failures. <a href={`${base}operations/performance/`}>See p99 latency and the benchmark setup →</a></p>
+        <p class="performance__note">12 December 2026 · Three c6id.2xlarge instances, local NVMe, and two-second checkpoints. Each row covers two runs. Bars show the higher throughput. <code>page-cache</code> sync can lose acknowledged commands in some host or power failures. <a href={`${base}operations/performance/`}>See the full benchmark results and setup →</a></p>
       </section>
 
       <section class="quickstart" aria-labelledby="try-title">
