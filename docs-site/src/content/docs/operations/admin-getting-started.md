@@ -74,7 +74,7 @@ Market administration and recovery have separate approval settings. Configure th
 | Workflow | Settings in `admin.json` | Who can approve |
 | --- | --- | --- |
 | Market administration | Set `market_administration.approvals_required` per action (`list`, `pause`, `resume`, `retire`). Each defaults to zero. | Distinct identities in `market_administration.operators`, excluding the requester. |
-| Recovery | Set `recovery.approvals_required` for `rebuild_projection`, `restore_cluster`, and `reopen_ingress`. Launches default to zero and reopening ingress defaults to one. | Distinct identities in `recovery.approvers`, excluding the original requester. Launch and ingress votes are separate. |
+| Recovery | Set `recovery.approvals_required` for `rebuild_projection`, `restore_cluster`, `pause_and_reconcile`, and `reopen_ingress`. Launches default to zero and reopening ingress defaults to one. | Distinct identities in `recovery.approvers`, excluding the original requester. Launch and ingress votes are separate. |
 
 Lightfin checks at startup that the market and recovery configurations have enough eligible approvers. In both workflows, each new request saves its required counts. Use the same account IDs operators use to sign in. [Market administration configuration](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md#manage-markets) · [Recovery configuration](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md#run-recovery-jobs)
 

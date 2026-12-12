@@ -442,3 +442,61 @@ test('retries a recovery launch and follows approval through completion', async 
   await expect(recovery.getByText('Ingress approvals · 1 of 1')).toBeVisible()
   await expect(launch).toBeEnabled()
 })
+
+test('offers surviving cluster reconciliation and keeps a mismatch visible', async ({
+  page,
+}) => {
+  const plan = 'venue-a-reconcile'
+  const counts = { matched: 3, missing: 0, unexpected: 0, changed: 0 }
+  const job = {
+    id: '',
+    plan,
+    kind: 'pause_and_reconcile',
+    phase: 'pausing_ingress',
+    requested: { operator: 'recovery-requester', at_ms: timestamp },
+    launch_approval: { required: 0, decisions: [] },
+    ingress_approval: { required: 1, decisions: [] },
+    wal_sequence: '842',
+    reconciliation: {
+      expected_wal_sequence: '842',
+      restored_wal_sequence: '842',
+      open_orders: { ...counts, changed: 1 },
+      gateway_watermarks: counts,
+    },
+    problem: null,
+    updated_at_ms: timestamp,
+  }
+  await page.route('/api/recovery', route =>
+    route.fulfill({
+      json: {
+        available: true,
+        plans: [{ name: plan, kind: job.kind }],
+        jobs: job.id ? [job] : [],
+        can_launch: true,
+        can_approve: true,
+        operator: 'recovery-requester',
+      },
+    }),
+  )
+  await page.route('/api/recovery/jobs', async route => {
+    job.id = route.request().headers()['idempotency-key']
+    await route.fulfill({ status: 202, json: job })
+  })
+  await page.goto('/')
+  const recovery = page.getByRole('region', { name: 'Recovery', exact: true })
+  await recovery.getByLabel('Recovery plan').selectOption(plan)
+  await recovery.getByRole('button', { name: 'Pause and reconcile' }).click()
+  await expect(recovery.getByText('Pausing venue ingress')).toBeVisible()
+  job.phase = 'mismatch'
+  await expect(recovery.getByText('Reconciliation mismatch')).toBeVisible()
+  await expect(recovery.getByText(/Keep ingress closed/)).toBeVisible()
+  await expect(
+    recovery.getByRole('link', { name: 'Download venue report' }),
+  ).toHaveAttribute('href', `/api/recovery/jobs/${job.id}/reports/expected.tsv`)
+  await expect(
+    recovery.getByRole('link', { name: 'Download engine report' }),
+  ).toHaveAttribute('href', `/api/recovery/jobs/${job.id}/reports/actual.tsv`)
+  await expect(
+    recovery.getByRole('button', { name: /Approve reopening ingress/ }),
+  ).toHaveCount(0)
+})

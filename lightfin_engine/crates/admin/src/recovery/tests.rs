@@ -44,16 +44,21 @@ esac
 set -eu
 cd "$2"
 case "$1" in
-  capture) mkdir capture ;;
+  pause-ingress)
+    test "${2##*/}" != work-pause-failed
+    touch paused ;;
+  capture)
+    case "${2##*/}" in work-pause-*) test -f paused ;; esac
+    mkdir capture ;;
   rebuild-projection) test -s actual.tsv; touch rebuilt ;;
   venue-report)
-    if [ "${2##*/}" = work-mismatch ]; then
+    if [ "${2##*/}" = work-mismatch ] || [ "${2##*/}" = work-pause-mismatch ]; then
       printf 'wal_sequence\t42\norder\t2:1\t100\t1\tbuy\t99\t6\t40\ngateway\t2\t1\n' > expected.tsv
     else
       printf 'wal_sequence\t42\ngateway\t2\t3\ngateway\t4\t0\norder\t2:1\t100\t1\tbuy\t99\t5\t40\n' > expected.tsv
     fi ;;
   start-isolated) test -d seed; touch isolated ;;
-  reopen-ingress) test -f isolated; printf 'opened\n' >> ingress ;;
+  reopen-ingress) test -f isolated || test -f paused; printf 'opened\n' >> ingress ;;
   *) exit 1 ;;
 esac
 "#,
@@ -80,6 +85,7 @@ esac
                 "projection".into(),
                 plan(Source::RebuildProjection { archive: None }),
             ),
+            ("surviving".into(), plan(Source::PauseAndReconcile)),
             (
                 "retained".into(),
                 plan(Source::RebuildProjection {
@@ -88,6 +94,95 @@ esac
             ),
         ]),
     })
+}
+
+#[tokio::test]
+async fn surviving_cluster_recovery_pauses_before_capture_and_requires_reconciliation() -> Result<()>
+{
+    let temp = private_dir()?;
+    let ui = tempfile::tempdir()?;
+    let database = Database::open(temp.path(), Some(ui.path()))?;
+    let cfg = fixture(temp.path())?;
+    let jobs = cfg.jobs_dir.clone();
+    let ops = Operations::open(cfg, ui.path(), &database)?;
+    let worker = tokio::spawn(ops.clone().run());
+
+    assert_eq!(
+        submit(ops.clone(), "pause-failed", "surviving")
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    wait(&ops, "pause-failed", Phase::Failed).await;
+    assert!(!jobs.join("work-pause-failed/capture").exists());
+
+    assert_eq!(
+        submit(ops.clone(), "pause-mismatch", "surviving")
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    wait(&ops, "pause-mismatch", Phase::Mismatch).await;
+    let mismatch = jobs.join("work-pause-mismatch");
+    assert!(mismatch.join("paused").exists());
+    assert!(!mismatch.join("ingress").exists());
+    assert_eq!(
+        approve_as(ops.clone(), "pause-mismatch", "approver")
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    let download = |operator, name: &str| {
+        report(
+            State(Some(ops.clone())),
+            headers(operator),
+            Path(("pause-mismatch".into(), name.into())),
+        )
+    };
+    assert_eq!(
+        download("outsider", "actual.tsv").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        download("approver", "job.log").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let actual = download("approver", "actual.tsv").await;
+    assert_eq!(actual.status(), StatusCode::OK);
+    assert_eq!(
+        actual.headers()[header::CONTENT_DISPOSITION],
+        "attachment; filename=actual.tsv"
+    );
+    assert_eq!(
+        to_bytes(actual.into_body(), 4096).await?.as_ref(),
+        fs::read(mismatch.join("actual.tsv"))?
+    );
+
+    assert_eq!(
+        submit(ops.clone(), "pause-matched", "surviving")
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    wait(&ops, "pause-matched", Phase::AwaitingApproval).await;
+    let matched = jobs.join("work-pause-matched");
+    assert!(!matched.join("isolated").exists());
+    assert!(!matched.join("ingress").exists());
+    assert_eq!(
+        submit(ops.clone(), "competing", "cluster").await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        approve_as(ops.clone(), "pause-matched", "approver")
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    wait(&ops, "pause-matched", Phase::Complete).await;
+    assert_eq!(fs::read_to_string(matched.join("ingress"))?, "opened\n");
+    worker.abort();
+    Ok(())
 }
 
 fn headers(operator: &'static str) -> HeaderMap {

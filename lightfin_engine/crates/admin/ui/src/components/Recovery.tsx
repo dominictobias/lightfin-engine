@@ -12,6 +12,7 @@ import { Badge } from './Badge'
 const phases = {
   awaiting_launch_approval: 'Awaiting launch approval',
   queued: 'Queued',
+  pausing_ingress: 'Pausing venue ingress',
   capturing: 'Capturing snapshot',
   replaying: 'Replaying committed WAL',
   rebuilding_projection: 'Rebuilding projection',
@@ -27,6 +28,12 @@ const phases = {
 }
 const terminal = new Set<Phase>(['complete', 'mismatch', 'failed'])
 type Phase = keyof typeof phases
+const planLabels = {
+  restore_cluster: 'Restore cluster',
+  rebuild_projection: 'Rebuild projection',
+  pause_and_reconcile: 'Pause and reconcile',
+}
+type PlanKind = keyof typeof planLabels
 type Comparison = {
   matched: number
   missing: number
@@ -36,6 +43,7 @@ type Comparison = {
 type Job = {
   id: string
   plan: string
+  kind: PlanKind
   phase: Phase
   requested: Decision
   launch_approval: Approvals
@@ -55,7 +63,7 @@ type View = {
   can_approve: boolean
   operator: string | null
   available: boolean
-  plans: { name: string; kind: 'rebuild_projection' | 'restore_cluster' }[]
+  plans: { name: string; kind: PlanKind }[]
   jobs: Job[]
 }
 type Request = { id: string; plan: string }
@@ -149,9 +157,12 @@ export function Recovery() {
 
   if (!view) return null
   const disabled = offline || sending || !view.available
-  const active = new Set(
-    view.jobs.filter(job => !terminal.has(job.phase)).map(job => job.plan),
-  )
+  const activeJobs = view.jobs.filter(job => !terminal.has(job.phase))
+  const active = new Set(activeJobs.map(job => job.plan))
+  const ingressBusy = activeJobs.some(job => job.kind !== 'rebuild_projection')
+  const selectedKind = view.plans.find(option => option.name === plan)?.kind
+  const unavailable = (name: string, kind: PlanKind | undefined) =>
+    active.has(name) || (kind !== 'rebuild_projection' && ingressBusy)
   return (
     <section className="mt-8 space-y-4" aria-labelledby="recovery-title">
       <h2 id="recovery-title" className="text-lg font-bold">
@@ -180,21 +191,36 @@ export function Recovery() {
             >
               <option value="">Select a plan</option>
               {view.plans.map(({ name, kind }) => (
-                <option key={name} value={name} disabled={active.has(name)}>
-                  {name} ·{' '}
-                  {kind === 'restore_cluster'
-                    ? 'Restore cluster'
-                    : 'Rebuild projection'}
+                <option
+                  key={name}
+                  value={name}
+                  disabled={unavailable(name, kind)}
+                >
+                  {name} · {planLabels[kind]}
                 </option>
               ))}
             </select>
           </label>
           <button
             className={button}
-            disabled={disabled || (!pending && (!plan || active.has(plan)))}
+            disabled={
+              disabled ||
+              (!pending && (!plan || unavailable(plan, selectedKind)))
+            }
           >
-            {pending ? 'Retry launch' : 'Launch recovery'}
+            {pending
+              ? 'Retry launch'
+              : selectedKind === 'pause_and_reconcile'
+                ? 'Pause and reconcile'
+                : 'Launch recovery'}
           </button>
+          {selectedKind === 'pause_and_reconcile' && (
+            <p className="basis-full text-sm text-muted">
+              This plan closes customer order entry through the venue adapter
+              before capturing the surviving cluster. Check the job for
+              reconciliation results and ingress approval.
+            </p>
+          )}
         </form>
       )}
       {message && (
@@ -261,8 +287,10 @@ export function Recovery() {
                     </dt>{' '}
                     <dd className="inline">
                       expected WAL{' '}
-                      {formatCount(job.reconciliation.expected_wal_sequence)} ·
-                      restored WAL{' '}
+                      {formatCount(job.reconciliation.expected_wal_sequence)} ·{' '}
+                      {job.kind === 'pause_and_reconcile'
+                        ? 'engine WAL'
+                        : 'restored WAL'}{' '}
                       {formatCount(job.reconciliation.restored_wal_sequence)}
                     </dd>
                   </div>
@@ -277,6 +305,34 @@ export function Recovery() {
                 </dl>
               )}
             </div>
+            {job.reconciliation && (
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
+                <a
+                  className="underline"
+                  href={`/api/recovery/jobs/${encodeURIComponent(job.id)}/reports/expected.tsv`}
+                >
+                  Download venue report
+                </a>
+                <a
+                  className="underline"
+                  href={`/api/recovery/jobs/${encodeURIComponent(job.id)}/reports/actual.tsv`}
+                >
+                  Download engine report
+                </a>
+              </div>
+            )}
+            {job.phase === 'mismatch' && (
+              <p className="text-sm text-warning">
+                Keep ingress closed. Compare the reports, reconcile the venue
+                records, and launch the plan again.
+              </p>
+            )}
+            {job.phase === 'awaiting_approval' && (
+              <p className="text-sm text-muted">
+                Verify the venue’s receipts, executions, and feed cursors before
+                approving the reopening.
+              </p>
+            )}
             {job.problem && (
               <p className="text-sm text-warning">{job.problem}</p>
             )}

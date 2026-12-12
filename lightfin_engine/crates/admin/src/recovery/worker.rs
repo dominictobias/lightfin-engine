@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use tokio::process::Command;
 
 use super::store::{Job, Phase, StoredJob};
-use super::{Operations, Source, reconcile};
+use super::{Kind, Operations, reconcile};
 
 impl Operations {
     pub(crate) async fn run(self: Arc<Self>) {
@@ -34,13 +34,16 @@ impl Operations {
                 eprintln!("recovery job {id} failed: {error:#}");
                 let mut store = self.store.lock().expect("recovery store lock");
                 if let Ok(current) = store.get(id) {
-                    let (phase, message) = if current.phase == Phase::ReopeningIngress {
-                        (
+                    let (phase, message) = match current.phase {
+                        Phase::ReopeningIngress => (
                             Phase::IngressUncertain,
                             "Ingress reopening did not complete. Verify the ingress state.",
-                        )
-                    } else {
-                        (Phase::Failed, "Recovery step failed. Check the job log.")
+                        ),
+                        Phase::PausingIngress => (
+                            Phase::Failed,
+                            "Could not confirm the ingress pause. Verify the venue gate or retry the plan.",
+                        ),
+                        _ => (Phase::Failed, "Recovery step failed. Check the job log."),
                     };
                     let _ = store.update(id, phase, |job| job.problem = Some(message.into()));
                 }
@@ -54,16 +57,21 @@ impl Operations {
             "recovery launch approval is missing"
         );
         let id = &record.job.id;
+        let kind = record.plan.source.kind();
         let retained = record.plan.source.archive();
-        let starting_phase = if retained.is_none() {
-            Phase::Capturing
-        } else {
-            Phase::Replaying
+        let starting_phase = match (kind, retained) {
+            (Kind::PauseAndReconcile, _) => Phase::PausingIngress,
+            (_, None) => Phase::Capturing,
+            (_, Some(_)) => Phase::Replaying,
         };
         self.update(id, starting_phase, |_| {})?;
         tokio::fs::create_dir(work)
             .await
             .context("creating recovery workspace")?;
+        if kind == Kind::PauseAndReconcile {
+            adapter(record, "pause-ingress", work).await?;
+            self.update(id, Phase::Capturing, |_| {})?;
+        }
 
         let capture = work.join("capture");
         let source = if let Some(archive) = retained {
@@ -103,15 +111,15 @@ impl Operations {
         .await?;
         let sequence = reconcile::read_sequence(&actual)?;
 
-        match record.plan.source {
-            Source::RebuildProjection { .. } => {
+        match kind {
+            Kind::RebuildProjection => {
                 self.update(id, Phase::RebuildingProjection, |job| {
                     job.wal_sequence = Some(sequence)
                 })?;
                 adapter(record, "rebuild-projection", work).await?;
                 self.update(id, Phase::Complete, |_| {})
             }
-            Source::RestoreCluster { .. } => {
+            Kind::RestoreCluster | Kind::PauseAndReconcile => {
                 self.update(id, Phase::Reconciling, |job| {
                     job.wal_sequence = Some(sequence)
                 })?;
@@ -121,27 +129,17 @@ impl Operations {
                     tokio::task::spawn_blocking(move || reconcile::compare(&expected, &actual))
                         .await??;
                 let matches = reconciliation.matches();
-                let phase = if matches {
-                    Phase::StartingIsolated
-                } else {
-                    Phase::Mismatch
+                let phase = match (matches, kind) {
+                    (false, _) => Phase::Mismatch,
+                    (true, Kind::RestoreCluster) => Phase::StartingIsolated,
+                    (true, _) => approval_phase(record),
                 };
                 self.update(id, phase, |job| job.reconciliation = Some(reconciliation))?;
-                if !matches {
-                    return Ok(());
+                if phase == Phase::StartingIsolated {
+                    adapter(record, "start-isolated", work).await?;
+                    self.update(id, approval_phase(record), |_| {})?;
                 }
-                adapter(record, "start-isolated", work).await?;
-                let phase = if record
-                    .job
-                    .ingress_approval
-                    .as_ref()
-                    .is_some_and(|approval| approval.ready())
-                {
-                    Phase::Approved
-                } else {
-                    Phase::AwaitingApproval
-                };
-                self.update(id, phase, |_| {})
+                Ok(())
             }
         }
     }
@@ -175,6 +173,19 @@ impl Operations {
             .expect("recovery store lock")
             .update(id, phase, update)
             .map_err(|_| anyhow::anyhow!("could not persist recovery job phase {phase:?}"))
+    }
+}
+
+fn approval_phase(record: &StoredJob) -> Phase {
+    if record
+        .job
+        .ingress_approval
+        .as_ref()
+        .is_some_and(|approval| approval.ready())
+    {
+        Phase::Approved
+    } else {
+        Phase::AwaitingApproval
     }
 }
 

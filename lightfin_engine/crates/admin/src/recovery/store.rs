@@ -17,6 +17,7 @@ use crate::unix_ms;
 pub(super) enum Phase {
     AwaitingLaunchApproval,
     Queued,
+    PausingIngress,
     Capturing,
     Replaying,
     RebuildingProjection,
@@ -100,6 +101,10 @@ impl Store {
                 | Phase::StartingIsolated => Some((
                     Phase::Failed,
                     "Recovery worker interrupted. Check the job workspace.",
+                )),
+                Phase::PausingIngress => Some((
+                    Phase::Failed,
+                    "Ingress pause was interrupted. Verify the venue gate or retry the plan.",
                 )),
                 Phase::ReopeningIngress => Some((
                     Phase::IngressUncertain,
@@ -188,6 +193,16 @@ impl Store {
             ));
         }
         let kind = plan.source.kind();
+        if kind.controls_ingress()
+            && self
+                .jobs
+                .values()
+                .any(|record| record.job.kind.controls_ingress() && record.job.phase.active())
+        {
+            return Err(Error::Conflict(
+                "Another recovery job already controls venue ingress",
+            ));
+        }
         let launch_approval = Approvals::new(config.approvals_required.launch(kind));
         let phase = if launch_approval.ready() {
             Phase::Queued
@@ -204,7 +219,8 @@ impl Store {
                 updated_at_ms: requested.at_ms,
                 requested,
                 launch_approval,
-                ingress_approval: (kind == Kind::RestoreCluster)
+                ingress_approval: kind
+                    .controls_ingress()
                     .then(|| Approvals::new(config.approvals_required.reopen_ingress)),
                 wal_sequence: None,
                 reconciliation: None,

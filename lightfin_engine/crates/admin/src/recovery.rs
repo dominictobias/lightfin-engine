@@ -10,13 +10,15 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, ensure};
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
+use tower_http::services::ServeFile;
 
 use crate::database::Database;
 use crate::operator::{
@@ -43,6 +45,7 @@ pub(super) struct Config {
 struct ApprovalRequirements {
     rebuild_projection: usize,
     restore_cluster: usize,
+    pause_and_reconcile: usize,
     reopen_ingress: usize,
 }
 
@@ -51,6 +54,7 @@ impl Default for ApprovalRequirements {
         Self {
             rebuild_projection: 0,
             restore_cluster: 0,
+            pause_and_reconcile: 0,
             reopen_ingress: 1,
         }
     }
@@ -61,6 +65,7 @@ impl ApprovalRequirements {
         match kind {
             Kind::RebuildProjection => self.rebuild_projection,
             Kind::RestoreCluster => self.restore_cluster,
+            Kind::PauseAndReconcile => self.pause_and_reconcile,
         }
     }
 }
@@ -70,6 +75,7 @@ impl ApprovalRequirements {
 enum Source {
     RebuildProjection { archive: Option<PathBuf> },
     RestoreCluster { archive: PathBuf },
+    PauseAndReconcile,
 }
 
 impl Source {
@@ -77,6 +83,7 @@ impl Source {
         match self {
             Self::RebuildProjection { archive } => archive.as_deref(),
             Self::RestoreCluster { archive } => Some(archive),
+            Self::PauseAndReconcile => None,
         }
     }
 
@@ -84,6 +91,7 @@ impl Source {
         match self {
             Self::RebuildProjection { .. } => Kind::RebuildProjection,
             Self::RestoreCluster { .. } => Kind::RestoreCluster,
+            Self::PauseAndReconcile => Kind::PauseAndReconcile,
         }
     }
 }
@@ -93,6 +101,13 @@ impl Source {
 enum Kind {
     RebuildProjection,
     RestoreCluster,
+    PauseAndReconcile,
+}
+
+impl Kind {
+    fn controls_ingress(self) -> bool {
+        matches!(self, Self::RestoreCluster | Self::PauseAndReconcile)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -160,14 +175,26 @@ impl Operations {
                 requirements.restore_cluster,
             ),
             (
-                Kind::RestoreCluster,
-                "reopen_ingress",
-                requirements.reopen_ingress,
+                Kind::PauseAndReconcile,
+                "pause_and_reconcile",
+                requirements.pause_and_reconcile,
             ),
         ] {
             if config.plans.values().any(|plan| plan.source.kind() == kind) {
                 validate_approvals(action, required, &config.operators, &config.approvers)?;
             }
+        }
+        if config
+            .plans
+            .values()
+            .any(|plan| plan.source.kind().controls_ingress())
+        {
+            validate_approvals(
+                "reopen_ingress",
+                requirements.reopen_ingress,
+                &config.operators,
+                &config.approvers,
+            )?;
         }
         config.jobs_dir = config.jobs_dir.canonicalize()?;
         ensure!(
@@ -216,6 +243,7 @@ pub(super) fn routes(operations: Option<Arc<Operations>>) -> Router {
         .route("/api/recovery", get(view))
         .route("/api/recovery/jobs", post(launch))
         .route("/api/recovery/jobs/{id}", get(job))
+        .route("/api/recovery/jobs/{id}/reports/{name}", get(report))
         .route(
             "/api/recovery/jobs/{id}/approve-launch",
             post(approve_launch),
@@ -273,6 +301,59 @@ async fn job(
     }
     let store = operations.store.lock().expect("recovery store lock");
     job_response(store.get(&id), StatusCode::OK)
+}
+
+async fn report(
+    State(operations): State<Option<Arc<Operations>>>,
+    headers: HeaderMap,
+    Path((id, name)): Path<(String, String)>,
+) -> Response {
+    let Some(operations) = operations else {
+        return forbidden();
+    };
+    if authorized(&headers, &operations.config.operators).is_none()
+        && authorized(&headers, &operations.config.approvers).is_none()
+    {
+        return forbidden();
+    }
+    let (filename, disposition) = match name.as_str() {
+        "actual.tsv" => ("actual.tsv", "attachment; filename=actual.tsv"),
+        "expected.tsv" => ("expected.tsv", "attachment; filename=expected.tsv"),
+        _ => return error(StatusCode::NOT_FOUND, "Recovery report not found"),
+    };
+    let job = operations
+        .store
+        .lock()
+        .expect("recovery store lock")
+        .get(&id);
+    if !job.is_ok_and(|job| job.reconciliation.is_some()) {
+        return error(StatusCode::NOT_FOUND, "Recovery report not found");
+    }
+    let path = operations
+        .config
+        .jobs_dir
+        .join(format!("work-{id}"))
+        .join(filename);
+    match ServeFile::new(path)
+        .try_call(Request::new(Body::empty()))
+        .await
+    {
+        Ok(response) if response.status().is_success() => (
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_DISPOSITION, disposition),
+            ],
+            response,
+        )
+            .into_response(),
+        Ok(response) if response.status() == StatusCode::NOT_FOUND => {
+            error(StatusCode::NOT_FOUND, "Recovery report not found")
+        }
+        _ => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Recovery report unavailable",
+        ),
+    }
 }
 
 async fn launch(

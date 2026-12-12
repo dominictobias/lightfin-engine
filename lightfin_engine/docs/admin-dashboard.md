@@ -479,6 +479,7 @@ metadata and approvals, then add a top-level `recovery` property to `admin.json`
   "approvals_required": {
     "rebuild_projection": 0,
     "restore_cluster": 1,
+    "pause_and_reconcile": 0,
     "reopen_ingress": 2
   },
   "plans": {
@@ -486,6 +487,11 @@ metadata and approvals, then add a top-level `recovery` property to `admin.json`
       "venue_config": "/srv/lightfin-recovery/venue.toml",
       "adapter": "/opt/lightfin/ops/venue-a-recovery",
       "source": {"kind": "rebuild_projection"}
+    },
+    "venue-a-reconcile": {
+      "venue_config": "/srv/lightfin-recovery/venue.toml",
+      "adapter": "/opt/lightfin/ops/venue-a-recovery",
+      "source": {"kind": "pause_and_reconcile"}
     },
     "cluster-restore": {
       "venue_config": "/mnt/lightfin-vault/archive-<capture-id>/venue.toml",
@@ -503,8 +509,8 @@ decisions. Each stage counts distinct eligible approvers, excluding the
 original requester. Startup checks that each configured plan has enough
 eligible approvers.
 
-Set `approvals_required` for projection rebuild and cluster restore
-launches and for reopening ingress after a restore. Launches default to
+Set `approvals_required` for projection rebuild, cluster restore, and pause
+and reconcile launches, and for reopening ingress. Launches default to
 zero approvals and reopening defaults to one. A job saves both applicable
 counts when created. A vote for launching a restore counts toward that
 stage and each ingress vote must be submitted separately. Job responses
@@ -520,11 +526,12 @@ zero only once the operation's verification has completed.
 
 | Operation            | Adapter contract                                                                                                                                                                                                                                                                                                                                                                 |
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `capture`            | For a projection plan without a configured `archive`, supply a stable, committed voter storage image in `capture/`. Use a suitable retained point when available and request a fresh snapshot only when required for this job. Follow the capture procedure in the [cluster recovery runbook](cluster-recovery.md#retain-a-recoverable-point).                                   |
+| `pause-ingress`      | For a pause and reconcile plan, close customer ingress, stop gateway retries and queued submissions, and pause affected live feed application and settlement. Verify the venue gate and drain or account for in-flight work before returning. Make this operation idempotent and hold the gate closed across process restarts and job failures. |
+| `capture`            | For a pause and reconcile plan, verify a healthy leader and capture an up-to-date voter into `capture/` while ingress stays closed. For a projection plan without a configured `archive`, supply a stable, committed voter storage image in `capture/`. Follow the capture procedure in the [cluster recovery runbook](cluster-recovery.md#retain-a-recoverable-point). |
 | `rebuild-projection` | Rebuild the venue's projection from `seed/` and `actual.tsv`, which describe the same committed WAL point. Publish the rebuilt state with its record-complete cursor. Restore venue-owned balances and positions from venue records and reconcile them before resuming the venue consumer. Handle replay from the rebuilt cursor with the venue's normal reliable recovery path. |
 | `venue-report`       | Write `expected.tsv` from the venue's independent records using the same format and WAL point as `actual.tsv`.                                                                                                                                                                                                                                                                   |
 | `start-isolated`     | Fence the old voters and venue ingress. Seed fresh voters from `seed/` on a separate Raft network with fresh feed epochs. Verify a healthy quorum, a committed term barrier beyond the archive's index, and the restored voters' open orders and gateway sequences. Keep venue ingress and live feed consumers disconnected.                                                     |
-| `reopen-ingress`     | After any required approvals are recorded, verify the exact isolated cluster, fencing, and reconciliation of gateway sequencers, projection cursors, and any commands committed beyond the archive point. Reopen ingress and resume consumers only after those checks. Follow the [restore and reconcile procedure](cluster-recovery.md#restore-and-reconcile).                  |
+| `reopen-ingress`     | After any required approvals, verify the target cluster and gate, reconcile the gateway sequencers, projection cursors, receipts, and executions through the current commit point, then resume consumers and reopen ingress. For an archive restore, also verify isolation and fencing of the old voters. Follow the [restore and reconcile procedure](cluster-recovery.md#restore-and-reconcile). |
 
 Use the published `archive-*` directory for each retained recovery point and
 use its `venue.toml` for the matching configuration. Projection plans may
@@ -549,6 +556,53 @@ interrupted while reopening ingress is marked `ingress_uncertain`
 and blocks further jobs for that plan.
 Verify the state of ingress on the operations infrastructure before
 resolving the cutover.
+
+### Pause and reconcile a surviving cluster
+
+Choose the configured **Pause and reconcile** plan under **Recovery** and
+select **Pause and reconcile**. The venue adapter owns the gateway gate. The
+worker closes it before taking a capture, then compares the WAL point, open
+orders, and gateway watermarks. Use the job's **Download venue report** and
+**Download engine report** links to inspect `expected.tsv` and `actual.tsv`.
+An active restore or pause and reconcile job reserves ingress control. Use
+the venue's direct ingress controls when an immediate stop is needed.
+
+On a mismatch, keep the gate closed, resolve the differences, and launch a
+fresh job. Resubmissions and corrections to the venue ledger follow the
+venue's own recovery process. Once engine and venue records agree, verify
+the receipts, executions, and cursors before approving the reopening. The
+reopen adapter verifies the current recovery state before opening the gate.
+
+With proxy authentication, run the same workflow over HTTPS from the
+terminal. Replace the origin and use your deployment's proxy credentials.
+Reuse the launch key only when retrying the same request.
+
+```sh
+curl --fail-with-body https://ops.example.com/api/recovery/jobs \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: incident-842-reconcile' \
+  --data '{"plan":"venue-a-reconcile"}'
+
+curl --fail-with-body https://ops.example.com/api/recovery/jobs/incident-842-reconcile
+```
+
+After the comparison finishes, download and compare both reports.
+
+```sh
+job_url=https://ops.example.com/api/recovery/jobs/incident-842-reconcile
+curl --fail-with-body "$job_url/reports/expected.tsv" --output expected.tsv
+curl --fail-with-body "$job_url/reports/actual.tsv" --output actual.tsv
+diff -u expected.tsv actual.tsv
+```
+
+After completing the venue checks, each eligible approver can record a vote
+while the job is in `awaiting_approval`.
+
+```sh
+curl --fail-with-body "$job_url/approve" \
+  -H 'Content-Type: application/json' \
+  --data '{"reopen_ingress":true}'
+```
 
 ### Use the CLI
 

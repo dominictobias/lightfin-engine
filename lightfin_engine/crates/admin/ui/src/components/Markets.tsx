@@ -280,6 +280,7 @@ export function Markets() {
       {view.can_manage && (
         <p className="text-sm text-muted">
           Pause a market and cancel all resting orders before retiring it.
+          Market pauses still allow cancellations. Use the venue ingress gate to stop all customer commands.
           Retirement permanently reserves the market ID and symbol.
         </p>
       )}
