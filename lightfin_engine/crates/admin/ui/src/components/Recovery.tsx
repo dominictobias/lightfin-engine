@@ -8,6 +8,10 @@ import {
   canApprove,
 } from './ApprovalStatus'
 import { Badge } from './Badge'
+import {
+  CommandReconciliation,
+  type CommandReviewJob,
+} from './CommandReconciliation'
 
 const phases = {
   awaiting_launch_approval: 'Awaiting launch approval',
@@ -18,6 +22,8 @@ const phases = {
   rebuilding_projection: 'Rebuilding projection',
   reconciling: 'Reconciling against venue records',
   starting_isolated: 'Starting isolated cluster',
+  checking_commands: 'Checking venue records',
+  reviewing_commands: 'Reconciliation needs review',
   awaiting_approval: 'Awaiting ingress approval',
   approved: 'Ready to reopen ingress',
   reopening_ingress: 'Reopening ingress',
@@ -40,7 +46,7 @@ type Comparison = {
   unexpected: number
   changed: number
 }
-type Job = {
+type Job = CommandReviewJob & {
   id: string
   plan: string
   kind: PlanKind
@@ -255,6 +261,7 @@ export function Recovery() {
                           'ingress_uncertain',
                           'awaiting_launch_approval',
                           'awaiting_approval',
+                          'reviewing_commands',
                         ].includes(job.phase)
                       ? 'warn'
                       : 'muted'
@@ -283,7 +290,9 @@ export function Recovery() {
                 <dl className="grid gap-1">
                   <div>
                     <dt className="inline font-medium text-ink">
-                      Recovery point
+                      {job.command_review
+                        ? 'Initial recovery point'
+                        : 'Recovery point'}
                     </dt>{' '}
                     <dd className="inline">
                       expected WAL{' '}
@@ -336,6 +345,13 @@ export function Recovery() {
             {job.problem && (
               <p className="text-sm text-warning">{job.problem}</p>
             )}
+            <CommandReconciliation
+              job={job}
+              canAct={view.can_launch}
+              disabled={disabled}
+              button={button}
+              refresh={refresh}
+            />
             {view.can_approve &&
               job.phase === 'awaiting_launch_approval' &&
               canApprove(

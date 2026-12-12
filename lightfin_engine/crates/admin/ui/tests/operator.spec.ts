@@ -500,3 +500,80 @@ test('offers surviving cluster reconciliation and keeps a mismatch visible', asy
     recovery.getByRole('button', { name: /Approve reopening ingress/ }),
   ).toHaveCount(0)
 })
+
+test('resubmits only the next gateway command from the recovery queue', async ({
+  page,
+}) => {
+  const mismatch = (sequence: string) => ({
+    id: `order-${sequence}`,
+    summary: `Missing order ${sequence}`,
+    venue: 'Committed',
+    engine: 'Absent',
+    command: { gateway_id: 2, sequence, next_expected_sequence: '4' },
+  })
+  let confirmed = false
+  await page.route('/api/recovery', route =>
+    route.fulfill({
+      json: {
+        can_launch: true,
+        can_approve: false,
+        available: true,
+        operator: 'operator',
+        plans: [],
+        jobs: [
+          {
+            id: 'command-review',
+            plan: 'venue-recovery',
+            kind: 'pause_and_reconcile',
+            phase: confirmed ? 'awaiting_approval' : 'reviewing_commands',
+            requested: { operator: 'operator', at_ms: timestamp },
+            launch_approval: { required: 0, decisions: [] },
+            ingress_approval: { required: 1, decisions: [] },
+            wal_sequence: '842',
+            reconciliation: null,
+            problem: null,
+            updated_at_ms: timestamp,
+            command_review: {
+              revision: confirmed ? 'action-confirmed' : 'initial',
+              verified: confirmed,
+              mismatches: confirmed ? [] : ['4', '5'].map(mismatch),
+            },
+            review_action: confirmed
+              ? {
+                  id: 'confirmed',
+                  complete: true,
+                  result: { status: 'committed', receipt: 'Order accepted' },
+                }
+              : null,
+          },
+        ],
+      },
+    }),
+  )
+  const path = '/api/recovery/jobs/command-review/reconcile'
+  await page.route(path, route => {
+    confirmed = true
+    return route.fulfill({ status: 202, json: {} })
+  })
+
+  await page.goto('/')
+  const queue = page.getByRole('region', { name: 'Recovery', exact: true })
+  await expect(queue.getByText('Missing order 5')).toBeVisible()
+  const resubmit = queue.getByRole('button', { name: 'Resubmit', exact: true })
+  await expect(resubmit).toHaveCount(1)
+  await resubmit.click()
+  const [request] = await Promise.all([
+    page.waitForRequest(path),
+    queue.getByRole('button', { name: 'Confirm resubmission' }).click(),
+  ])
+  expect(request.headers()['idempotency-key']).toBeTruthy()
+  expect(request.postDataJSON()).toEqual({
+    action: 'resubmit',
+    revision: 'initial',
+    mismatch_id: 'order-4',
+  })
+  await expect(
+    queue.getByText('Resubmission receipt · Order accepted'),
+  ).toBeVisible()
+  await expect(queue.getByText('Awaiting ingress approval')).toBeVisible()
+})

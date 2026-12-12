@@ -26,13 +26,29 @@ The dashboard uses a recovery plan configured with the venue's adapter for its g
 
    ![Recovery panel with the venue-a-reconcile plan selected and the Pause and reconcile button enabled](../../../assets/recovery/pause-and-reconcile.webp)
 
-2. **Review the comparison.** Check **Recovery point**, **Open orders**, and **Gateway watermarks**. Select **Download venue report** and **Download engine report** to inspect the differences. In the example, both reports cover WAL 842, but two open orders differ. If the job shows **Reconciliation mismatch**, keep the gate closed, [reconcile the venue records](#reconcile-the-venue-and-reopen-trading), and launch the plan again.
+2. **Review the comparison.** Check **Recovery point**, **Open orders**, and **Gateway watermarks**. Select **Download venue report** and **Download engine report** to inspect the initial differences. In the example, both reports cover WAL 842, but two open orders differ. If the job shows **Reconciliation needs review**, [work through the reconciliation queue](#work-through-the-reconciliation-queue) before approving reopening. If it shows **Reconciliation mismatch**, keep the gate closed, [reconcile the venue records](#reconcile-the-venue-and-reopen-trading), and launch the plan again.
 
    ![Recovery job marked Reconciliation mismatch with two changed open orders and download links for the venue and engine reports](../../../assets/recovery/reconciliation-mismatch.webp)
 
-3. **Approve reopening.** When the comparison matches, verify receipts, executions, and feed cursors. If the job shows **Awaiting ingress approval**, an eligible approver selects **Approve reopening ingress for** the plan. The adapter verifies the venue state again before opening the gate. Wait for the job to show **Complete**.
+3. **Approve reopening.** After the comparison matches or the venue verifies the reconciled records, check receipts, executions, and feed cursors. If the job shows **Awaiting ingress approval**, an eligible approver selects **Approve reopening ingress for** the plan. The adapter verifies the venue state again before opening the gate. Wait for the job to show **Complete**.
 
    ![Approver's view of a matching recovery job with the Approve reopening ingress for venue-a-reconcile button](../../../assets/recovery/approve-reopening.webp)
+
+#### Work through the reconciliation queue
+
+The queue appears on the recovery job when the venue enables command review. Keep the venue gate closed through verification and ingress approval. [Configure operator command reconciliation](https://github.com/dominictobias/lightfin-engine/blob/main/lightfin_engine/docs/admin-dashboard.md#enable-operator-command-reconciliation)
+
+1. In **Reconcile venue records**, compare each venue record with the recovered engine record. This example shows a missing order on gateway 2. Its sequence, 4, matches the next expected sequence, so **Resubmit** is available.
+
+   ![Recovery job showing a missing order on gateway 2 at sequence 4 and its Resubmit button](../../../assets/recovery/reconciliation-queue.webp)
+
+2. Select **Resubmit**, review the gateway and sequence, then select **Confirm resubmission** to send the original saved command. Replaying a command can produce a different fill.
+
+   ![Confirmation for resubmitting gateway 2, sequence 4, with Confirm resubmission and Cancel buttons](../../../assets/recovery/confirm-resubmission.webp)
+
+3. Review the receipt and the refreshed comparison. If differences remain, resolve sequence gaps or discrepancies in fills or settlement through the venue's recovery process, then select **Recheck venue records**. In the example, the venue verified the recovered records and the job is **Awaiting ingress approval**.
+
+   ![Recovery job awaiting ingress approval after the venue verifies the recovered records and order 2:4 is accepted at WAL 843](../../../assets/recovery/resubmission-receipt.webp)
 
 ### Pause order entry and feed application
 

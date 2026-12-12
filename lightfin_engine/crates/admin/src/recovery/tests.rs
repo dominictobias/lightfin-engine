@@ -58,6 +58,21 @@ case "$1" in
       printf 'wal_sequence\t42\ngateway\t2\t3\ngateway\t4\t0\norder\t2:1\t100\t1\tbuy\t99\t5\t40\n' > expected.tsv
     fi ;;
   start-isolated) test -d seed; touch isolated ;;
+  review-commands)
+    test -f paused || test -f isolated
+    test ! -f ingress
+    if [ -f sent ]; then
+      test -f checked
+      printf '%s\n' '{"verified":true,"mismatches":[]}'
+    else
+      printf '%s\n' '{"verified":false,"mismatches":[{"id":"missing-4","summary":"Order missing","venue":"Committed","engine":"Absent","command":{"gateway_id":2,"sequence":"4","next_expected_sequence":"4"}},{"id":"missing-5","summary":"Cancel missing","venue":"Committed","engine":"Absent","command":{"gateway_id":2,"sequence":"5","next_expected_sequence":"4"}}]}'
+    fi ;;
+  resubmit-command)
+    test -f paused || test -f isolated
+    test ! -f ingress && test ! -f sent
+    test "$3 $4 $5 $6" = "submit-4 missing-4 2 4"
+    touch sent
+    printf '%s\n' '{"status":"committed","receipt":"Order accepted"}' ;;
   reopen-ingress) test -f isolated || test -f paused; printf 'opened\n' >> ingress ;;
   *) exit 1 ;;
 esac
@@ -67,6 +82,7 @@ esac
         venue_config: venue_config.clone(),
         adapter: adapter.clone(),
         source,
+        review_commands: false,
     };
     Ok(Config {
         jobs_dir,
@@ -213,6 +229,161 @@ async fn approve_as(ops: Arc<Operations>, id: &str, operator: &'static str) -> R
         }),
     )
     .await
+}
+
+#[tokio::test]
+async fn reconciliation_resubmits_only_the_next_command_and_retries_verification() -> Result<()> {
+    let temp = private_dir()?;
+    let ui = tempfile::tempdir()?;
+    let database = Database::open(temp.path(), Some(ui.path()))?;
+    let mut cfg = fixture(temp.path())?;
+    cfg.plans.get_mut("surviving").unwrap().review_commands = true;
+    let workspace = cfg.jobs_dir.join("work-pause-mismatch");
+    let ops = Operations::open(cfg.clone(), ui.path(), &database)?;
+    let worker = tokio::spawn(ops.clone().run());
+    assert_eq!(
+        submit(ops.clone(), "pause-mismatch", "surviving")
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let initial = wait(&ops, "pause-mismatch", Phase::ReviewingCommands).await;
+    assert_eq!(
+        serde_json::to_value(&initial.command_review)?["mismatches"][0]["id"],
+        "missing-4"
+    );
+    assert_eq!(
+        approve_as(ops.clone(), "pause-mismatch", "approver")
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    async fn review(
+        ops: &Arc<Operations>,
+        operator: &'static str,
+        action_id: &'static str,
+        request: commands::Request,
+    ) -> StatusCode {
+        let mut headers = headers(operator);
+        headers.insert(
+            "idempotency-key",
+            header::HeaderValue::from_static(action_id),
+        );
+        commands::submit(
+            State(Some(ops.clone())),
+            headers,
+            Path("pause-mismatch".into()),
+            Json(request),
+        )
+        .await
+        .status()
+    }
+
+    let resubmit = |revision: &str, id: &str| commands::Request::Resubmit {
+        revision: revision.into(),
+        mismatch_id: id.into(),
+    };
+    assert_eq!(
+        review(
+            &ops,
+            "approver",
+            "submit-4",
+            resubmit("initial", "missing-4")
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        review(
+            &ops,
+            "requester",
+            "submit-5",
+            resubmit("initial", "missing-5")
+        )
+        .await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        review(&ops, "requester", "stale", resubmit("old", "missing-4")).await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        review(
+            &ops,
+            "requester",
+            "submit-4",
+            resubmit("initial", "missing-4")
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+
+    let interrupted = wait(&ops, "pause-mismatch", Phase::ReviewingCommands).await;
+    assert!(interrupted.problem.is_some());
+    assert!(workspace.join("sent").is_file());
+    assert!(!workspace.join("ingress").exists());
+    assert_eq!(
+        review(
+            &ops,
+            "requester",
+            "submit-4",
+            resubmit("initial", "missing-4")
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        review(
+            &ops,
+            "requester",
+            "refresh",
+            commands::Request::Refresh {
+                revision: Some("initial".into())
+            }
+        )
+        .await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        submit(ops.clone(), "other-job", "cluster").await.status(),
+        StatusCode::CONFLICT
+    );
+
+    worker.abort();
+    let _ = worker.await;
+    drop(ops);
+    let ops = Operations::open(cfg, ui.path(), &database)?;
+    let worker = tokio::spawn(ops.clone().run());
+    fs::write(workspace.join("checked"), "")?;
+    assert_eq!(
+        review(
+            &ops,
+            "requester",
+            "retry-4",
+            commands::Request::Retry {
+                action_id: "submit-4".into()
+            }
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    let ready = wait(&ops, "pause-mismatch", Phase::AwaitingApproval).await;
+    assert_eq!(
+        serde_json::to_value(&ready.review_action)?["result"]["receipt"],
+        "Order accepted"
+    );
+    assert!(!workspace.join("ingress").exists());
+    assert_eq!(
+        approve_as(ops.clone(), "pause-mismatch", "approver")
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    wait(&ops, "pause-mismatch", Phase::Complete).await;
+    assert_eq!(fs::read_to_string(workspace.join("ingress"))?, "opened\n");
+    worker.abort();
+    Ok(())
 }
 
 async fn wait(ops: &Operations, id: &str, phase: Phase) -> Arc<Job> {

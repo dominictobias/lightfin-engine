@@ -542,10 +542,12 @@ fixed while a job is active.
 Jobs with a positive launch count start in `awaiting_launch_approval`.
 The required votes move them to `queued`, where the worker can start.
 The worker compares independent and restored WAL points, open orders, and
-gateway watermarks. A mismatch stops the job before isolated startup. A
-matching comparison and verified isolated startup let the worker reopen
-ingress immediately when its count is zero. A positive count moves the job
-to `awaiting_approval` until those separate votes are recorded.
+gateway watermarks. A mismatch stops a cluster restore before isolated
+startup. Plans with command review enabled also verify the live recovery
+target before entering the ingress approval stage. With zero required
+ingress votes, the worker proceeds to the reopen adapter after verification.
+A positive count moves the job to `awaiting_approval` until those separate
+votes are recorded.
 The two TSV files remain available for investigating
 differences. Run adapters under the operations service so its process
 manager can stop their subprocesses during shutdown.
@@ -567,11 +569,10 @@ orders, and gateway watermarks. Use the job's **Download venue report** and
 An active restore or pause and reconcile job reserves ingress control. Use
 the venue's direct ingress controls when an immediate stop is needed.
 
-On a mismatch, keep the gate closed, resolve the differences, and launch a
-fresh job. Resubmissions and corrections to the venue ledger follow the
-venue's own recovery process. Once engine and venue records agree, verify
-the receipts, executions, and cursors before approving the reopening. The
-reopen adapter verifies the current recovery state before opening the gate.
+When the plan shows **Reconciliation needs review**, work through the
+mismatches in the job. For plans without command review, resolve a mismatch
+through the venue's recovery process, then launch a fresh job. The reopen
+adapter verifies the current recovery state before opening the gate.
 
 With proxy authentication, run the same workflow over HTTPS from the
 terminal. Replace the origin and use your deployment's proxy credentials.
@@ -603,6 +604,94 @@ curl --fail-with-body "$job_url/approve" \
   -H 'Content-Type: application/json' \
   --data '{"reopen_ingress":true}'
 ```
+
+### Enable operator command reconciliation
+
+Set `"review_commands": true` on a pause and reconcile or restore plan and
+implement the two adapter operations below. A pause and reconcile job
+opens the queue after its initial snapshot comparison. A restore job
+first verifies the seed and starts the isolated cluster. The original TSVs
+remain available as the initial comparison.
+
+Operators compare the venue and engine records on each row. **Resubmit**
+is available for the gateway's next expected sequence. After confirmation,
+the worker records the action, runs the adapter, saves the result, and
+refreshes the queue. Address gaps and fill or settlement discrepancies
+through the venue's recovery process, then select **Recheck venue records**.
+The job keeps exclusive control of ingress through review and verification.
+
+#### Adapter operations
+
+The adapter writes a single JSON object to stdout and logs to stderr. Keep
+customer ingress closed, normal gateway sends stopped, and affected live
+feed application and settlement paused throughout review and resubmission.
+
+`review-commands WORKSPACE` reads the healthy recovery target and independent
+venue records. Include mismatches for receipts, commands, executions,
+orders, positions, balances, or cursors that require attention. Emit
+`"verified": true` with an empty list only after verifying the target,
+venue records, gateway sequences, and projection and settlement state
+through the current committed point. Return an empty list with
+`"verified": false` if verification is still pending. Limit the JSON to
+256 KiB. If more rows are waiting, return a prioritized subset and keep
+`verified` false. Report order and receipt details suitable for operators.
+
+```json
+{
+  "verified": false,
+  "mismatches": [
+    {
+      "id": "gateway-2-command-4",
+      "summary": "Order placement missing",
+      "venue": "Committed order 2:4",
+      "engine": "Command absent from recovered history",
+      "command": {
+        "gateway_id": 2,
+        "sequence": "4",
+        "next_expected_sequence": "4"
+      }
+    }
+  ]
+}
+```
+
+Use a unique, stable row ID of up to 64 ASCII letters, digits, hyphens, or
+underscores. Use `"command": null` for rows without a verified saved command.
+Encode command sequences as decimal strings. The candidate ID must bind to
+the exact saved bytes and the recovery target. Report at most one eligible
+command per gateway.
+
+`resubmit-command WORKSPACE ACTION_ID MISMATCH_ID GATEWAY_ID SEQUENCE`
+uses the original bytes from the venue's durable command history. Before
+sending, verify the target history and leader, the closed gate, the exact
+saved command identity, and the gateway's next expected sequence. Serialize
+with other senders and send through the recovery path while the gate is
+closed. Record the outcome durably under the job and action ID. On a
+repeat, retrieve the saved result or resolve the original attempt using
+engine and venue records before sending again. A lost response can mean
+the original attempt committed. Use the actual committed receipt,
+including business rejections, to report `{"status":"committed","receipt":"…"}`.
+Use `{"status":"not_sent","reason":"…"}` only when the adapter knows the
+original attempt did not send. Keep the result within 4 KiB. On an uncertain
+outcome, return a failure. **Retry reconciliation action** preserves the
+original dispatch ID and resumes the review from any result already recorded.
+
+#### Operator API
+
+POST to `/api/recovery/jobs/{id}/reconcile` with an `Idempotency-Key`.
+Use the revision in the job's `command_review` and the selected mismatch ID.
+
+```json
+{"action":"resubmit","revision":"initial","mismatch_id":"gateway-2-command-4"}
+```
+
+Use `{"action":"refresh","revision":"initial"}` to recheck the queue, or a
+null revision if the initial check failed before returning rows. Retry an
+unfinished action with `{"action":"retry","action_id":"…"}`, using the ID in
+`review_action` and a new request key. Reuse the same request key if the
+HTTP response to any request is lost. After successful verification, the
+job proceeds through the configured ingress approval and rechecks the
+venue before opening the gate.
 
 ### Use the CLI
 

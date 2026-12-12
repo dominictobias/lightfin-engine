@@ -1,3 +1,4 @@
+mod commands;
 mod reconcile;
 mod store;
 mod worker;
@@ -122,6 +123,8 @@ struct Plan {
     venue_config: PathBuf,
     adapter: PathBuf,
     source: Source,
+    #[serde(default)]
+    review_commands: bool,
 }
 
 pub(super) struct Operations {
@@ -160,6 +163,10 @@ impl Operations {
                     && plan.adapter.is_absolute()
                     && plan.source.archive().is_none_or(FsPath::is_absolute),
                 "recovery plans require a valid name and absolute paths"
+            );
+            ensure!(
+                !plan.review_commands || plan.source.kind().controls_ingress(),
+                "command review requires an ingress-controlling recovery plan"
             );
         }
         let requirements = &config.approvals_required;
@@ -249,6 +256,7 @@ pub(super) fn routes(operations: Option<Arc<Operations>>) -> Router {
             post(approve_launch),
         )
         .route("/api/recovery/jobs/{id}/approve", post(approve))
+        .route("/api/recovery/jobs/{id}/reconcile", post(commands::submit))
         .with_state(operations)
         .layer(DefaultBodyLimit::max(4096))
 }

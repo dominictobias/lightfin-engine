@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use super::{ApprovalStage, Config, Kind, Plan, reconcile::Reconciliation, valid_key};
+use super::{ApprovalStage, Config, Kind, Plan, commands, reconcile::Reconciliation, valid_key};
 use crate::database::Database;
 use crate::operator::{Approvals, Decision};
 use crate::unix_ms;
@@ -23,6 +23,8 @@ pub(super) enum Phase {
     RebuildingProjection,
     Reconciling,
     StartingIsolated,
+    CheckingCommands,
+    ReviewingCommands,
     AwaitingApproval,
     Approved,
     ReopeningIngress,
@@ -50,6 +52,8 @@ pub(super) struct Job {
     updated_at_ms: u64,
     pub wal_sequence: Option<crate::Counter>,
     pub reconciliation: Option<Reconciliation>,
+    pub command_review: Option<commands::Review>,
+    pub review_action: Option<commands::Action>,
     pub problem: Option<String>,
 }
 
@@ -59,6 +63,8 @@ pub(super) struct StoredJob {
     pub plan: Plan,
     recovery_binary: PathBuf,
     jobs_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    review_requests: BTreeMap<String, commands::Action>,
 }
 
 impl StoredJob {
@@ -157,7 +163,12 @@ impl Store {
         }
         self.jobs
             .values()
-            .filter(|record| matches!(record.job.phase, Phase::Queued | Phase::Approved))
+            .filter(|record| {
+                matches!(
+                    record.job.phase,
+                    Phase::Queued | Phase::Approved | Phase::CheckingCommands
+                )
+            })
             .min_by_key(|record| {
                 (
                     record.job.phase != Phase::Approved,
@@ -224,11 +235,14 @@ impl Store {
                     .then(|| Approvals::new(config.approvals_required.reopen_ingress)),
                 wal_sequence: None,
                 reconciliation: None,
+                command_review: None,
+                review_action: None,
                 problem: None,
             }),
             plan,
             recovery_binary: config.recovery_binary.clone(),
             jobs_dir: config.jobs_dir.clone(),
+            review_requests: BTreeMap::new(),
         })
     }
 
@@ -291,8 +305,65 @@ impl Store {
         job.phase = phase;
         job.updated_at_ms = unix_ms();
         update(job);
+        if let Some(action) = &job.review_action {
+            record
+                .review_requests
+                .insert(action.id.clone(), action.clone());
+        }
         self.save(record)?;
         Ok(())
+    }
+
+    pub(super) fn review(
+        &mut self,
+        id: &str,
+        action_id: String,
+        request: commands::Request,
+        operator: String,
+        config: &Config,
+    ) -> Result<Arc<Job>, Error> {
+        let mut record = self.jobs.get(id).cloned().ok_or(Error::Missing)?;
+        if !record.plan.review_commands || !record.matches_config(config) {
+            return Err(Error::Conflict(
+                "Command review is unavailable for this recovery job",
+            ));
+        }
+        let job = Arc::make_mut(&mut record.job);
+        if let Some(existing) = record.review_requests.get(&action_id) {
+            if existing.request != request || existing.requested.operator != operator {
+                return Err(Error::Conflict(
+                    "Idempotency-Key belongs to another review action",
+                ));
+            }
+            return Ok(record.job);
+        }
+        if job.phase != Phase::ReviewingCommands {
+            return Err(Error::Conflict("This job is not awaiting reconciliation"));
+        }
+        if let Some(action) = &job.review_action
+            && !action.complete
+        {
+            if !matches!(&request, commands::Request::Retry { action_id } if action_id == &action.id)
+            {
+                return Err(Error::Conflict("Retry the unfinished review action first"));
+            }
+        } else if request.revision()
+            != job
+                .command_review
+                .as_ref()
+                .map(|review| review.revision.as_str())
+        {
+            return Err(Error::Conflict("The reconciliation results have changed"));
+        }
+        let action = commands::Action::new(action_id, request, operator, job)?;
+        job.updated_at_ms = action.requested.at_ms;
+        job.problem = None;
+        job.phase = Phase::CheckingCommands;
+        record
+            .review_requests
+            .insert(action.id.clone(), action.clone());
+        job.review_action = Some(action);
+        self.save(record)
     }
 
     fn save(&mut self, record: StoredJob) -> Result<Arc<Job>, Error> {

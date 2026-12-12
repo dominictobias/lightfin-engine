@@ -21,12 +21,27 @@ impl Operations {
             let id = &record.job.id;
             let work = self.config.jobs_dir.join(format!("work-{id}"));
             let result = if !record.matches_config(&self.config) {
-                self.update(id, Phase::Failed, |job| {
+                let phase = if record.plan.review_commands
+                    && (record.job.command_review.is_some()
+                        || record.job.phase == Phase::CheckingCommands)
+                {
+                    Phase::ReviewingCommands
+                } else {
+                    Phase::Failed
+                };
+                self.update(id, phase, |job| {
+                    if phase == Phase::ReviewingCommands
+                        && let Some(approval) = &mut job.ingress_approval
+                    {
+                        approval.decisions.clear();
+                    }
                     job.problem =
                         Some("The recovery configuration changed after submission.".into());
                 })
             } else if record.job.phase == Phase::Approved {
                 self.reopen(&record, &work).await
+            } else if record.job.phase == Phase::CheckingCommands {
+                self.check_commands(&record, &work).await
             } else {
                 self.prepare(&record, &work).await
             };
@@ -42,6 +57,10 @@ impl Operations {
                         Phase::PausingIngress => (
                             Phase::Failed,
                             "Could not confirm the ingress pause. Verify the venue gate or retry the plan.",
+                        ),
+                        Phase::CheckingCommands => (
+                            Phase::ReviewingCommands,
+                            "Command reconciliation did not complete. Check the job log and retry.",
                         ),
                         _ => (Phase::Failed, "Recovery step failed. Check the job log."),
                     };
@@ -129,15 +148,20 @@ impl Operations {
                     tokio::task::spawn_blocking(move || reconcile::compare(&expected, &actual))
                         .await??;
                 let matches = reconciliation.matches();
-                let phase = match (matches, kind) {
-                    (false, _) => Phase::Mismatch,
-                    (true, Kind::RestoreCluster) => Phase::StartingIsolated,
-                    (true, _) => approval_phase(record),
+                let ready = if record.plan.review_commands {
+                    Phase::CheckingCommands
+                } else {
+                    approval_phase(record)
+                };
+                let phase = match (matches, kind, record.plan.review_commands) {
+                    (true, Kind::RestoreCluster, _) => Phase::StartingIsolated,
+                    (_, Kind::PauseAndReconcile, true) | (true, _, _) => ready,
+                    (false, _, _) => Phase::Mismatch,
                 };
                 self.update(id, phase, |job| job.reconciliation = Some(reconciliation))?;
                 if phase == Phase::StartingIsolated {
                     adapter(record, "start-isolated", work).await?;
-                    self.update(id, approval_phase(record), |_| {})?;
+                    self.update(id, ready, |_| {})?;
                 }
                 Ok(())
             }
@@ -154,12 +178,21 @@ impl Operations {
                 .is_some_and(|approval| approval.ready()),
             "ingress approval is missing"
         );
-        ensure!(
+        let verified = if record.plan.review_commands {
+            record
+                .job
+                .command_review
+                .as_ref()
+                .is_some_and(super::commands::Review::verified)
+        } else {
             record
                 .job
                 .reconciliation
                 .as_ref()
-                .is_some_and(reconcile::Reconciliation::matches),
+                .is_some_and(reconcile::Reconciliation::matches)
+        };
+        ensure!(
+            verified,
             "matching reconciliation is required before reopening ingress"
         );
         self.update(id, Phase::ReopeningIngress, |_| {})?;
@@ -167,7 +200,12 @@ impl Operations {
         self.update(id, Phase::Complete, |_| {})
     }
 
-    fn update(&self, id: &str, phase: Phase, update: impl FnOnce(&mut Job)) -> Result<()> {
+    pub(super) fn update(
+        &self,
+        id: &str,
+        phase: Phase,
+        update: impl FnOnce(&mut Job),
+    ) -> Result<()> {
         self.store
             .lock()
             .expect("recovery store lock")
@@ -176,7 +214,7 @@ impl Operations {
     }
 }
 
-fn approval_phase(record: &StoredJob) -> Phase {
+pub(super) fn approval_phase(record: &StoredJob) -> Phase {
     if record
         .job
         .ingress_approval
@@ -199,7 +237,7 @@ async fn adapter(record: &StoredJob, operation: &str, work: &Path) -> Result<()>
     .await
 }
 
-async fn command(
+pub(super) async fn command(
     executable: &Path,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     work: &Path,
