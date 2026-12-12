@@ -62,6 +62,75 @@ fn activate(store: &Store, account: &str, keys: PublicKeys) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn first_setup_rotates_and_consumes_the_code_in_the_account_transaction() -> Result<()> {
+    let dir = private_dir()?;
+    let database = Database::open(dir.path(), None)?;
+    let config = || Config {
+        origin: "https://ops.example.com".into(),
+        invitation_approvals_required: 1,
+    };
+    let path = dir.path().join("setup-code");
+    let invitation = bootstrap(database.clone(), "old-admin")?;
+    drop(Auth::open(config(), database.clone())?);
+    let old_code = std::fs::read_to_string(&path)?;
+    let auth = Auth::open(config(), database.clone())?;
+    let code = std::fs::read_to_string(&path)?;
+    assert_ne!(old_code, code);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+    }
+
+    let complete = |purpose, account: &str, code: &str, keys| {
+        auth.complete(
+            Challenge {
+                request: Begin {
+                    account: account.into(),
+                    purpose,
+                },
+                message: "first setup".into(),
+                expires: Instant::now() + CHALLENGE_TTL,
+                login_cookie: String::new(),
+            },
+            Complete {
+                id: String::new(),
+                signature: None,
+                invitation: Some(code.to_owned()),
+                setup_code: Some(code.to_owned()),
+                replacement: keys,
+            },
+        )
+    };
+    let keys = || replacement("first setup", &seed(), &std::array::from_fn(|_| seed()));
+    assert!(auth.store.setup_required()?);
+    assert!(complete(Purpose::Setup, "alice", old_code.trim(), Some(keys()))?.is_none());
+    assert!(complete(Purpose::Setup, "alice", code.trim(), None)?.is_none());
+    assert!(auth.store.setup_required()?);
+
+    std::thread::scope(|scope| -> Result<()> {
+        let first = scope.spawn(|| complete(Purpose::Setup, "alice", code.trim(), Some(keys())));
+        let second = scope.spawn(|| complete(Purpose::Setup, "bob", code.trim(), Some(keys())));
+        let alice = first.join().unwrap()?.is_some();
+        let bob = second.join().unwrap()?.is_some();
+        assert_ne!(alice, bob);
+        let winner = if alice { "alice" } else { "bob" };
+        assert!(!auth.store.setup_required()?);
+        assert!(complete(Purpose::Enroll, "old-admin", &invitation, Some(keys()))?.is_none());
+        assert!(auth.store.invitations(winner).is_ok());
+        drop(Auth::open(config(), database.clone())?);
+        assert!(!path.exists());
+        auth.store.revoke(winner)?;
+        assert!(complete(Purpose::Setup, "another", code.trim(), Some(keys()))?.is_none());
+        Ok(())
+    })?;
+    let restarted = Auth::open(config(), database)?;
+    assert!(restarted.store.setup_required()?);
+    assert_ne!(std::fs::read_to_string(path)?, code);
+    Ok(())
+}
+
 #[tokio::test]
 async fn recovery_invalidates_the_whole_batch_and_revokes_sessions() -> Result<()> {
     let dir = private_dir()?;
@@ -93,6 +162,7 @@ async fn recovery_invalidates_the_whole_batch_and_revokes_sessions() -> Result<(
                 id: String::new(),
                 signature,
                 invitation,
+                setup_code: None,
                 replacement,
             },
         )

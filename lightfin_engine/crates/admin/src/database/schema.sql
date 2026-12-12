@@ -12,6 +12,11 @@ CREATE TABLE account_keys (
     UNIQUE (account_id, position)
 ) STRICT;
 
+CREATE TABLE account_setup (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    code_hash BLOB NOT NULL CHECK (length(code_hash) = 32)
+) STRICT;
+
 CREATE TABLE invitations (
     id TEXT PRIMARY KEY,
     account_id TEXT NOT NULL REFERENCES accounts(id),

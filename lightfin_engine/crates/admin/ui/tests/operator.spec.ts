@@ -36,7 +36,9 @@ type Receipt = {
 test.beforeEach(async ({ context }) => {
   await context.route('/api/**', route => route.abort('blockedbyclient'))
   await context.route('/api/auth', route =>
-    route.fulfill({ json: { enabled: false, account: null } }),
+    route.fulfill({
+      json: { enabled: false, account: null, setup_required: false },
+    }),
   )
   await context.route('/api/status', route => route.fulfill({ status: 503 }))
   await context.route('/api/markets', route =>

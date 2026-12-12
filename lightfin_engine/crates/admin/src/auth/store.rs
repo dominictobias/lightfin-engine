@@ -1,4 +1,5 @@
 mod invitations;
+mod setup;
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -108,6 +109,7 @@ impl Store {
             params![account, generation],
         )?;
         ensure!(updated == 1, "account does not exist");
+        connection.execute("DELETE FROM account_setup", [])?;
         connection.execute(
             "UPDATE invitations SET state = 'enrolled', code_hash = NULL, expires_at_ms = NULL
              WHERE id = (SELECT current_invitation FROM accounts WHERE id = ?1) AND state = 'issued'",

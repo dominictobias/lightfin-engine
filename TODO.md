@@ -1,6 +1,11 @@
 # TODO
 
-- Add section about running `./lightfin_engine/crates/admin` with screenshots of the UI and what it can do (e.g. dashboard, approval workflow). Getting started e.g. creating first user and then adding more. And config e.g. how many approvals an action requires.
+- Add an admin getting started guide to `docs-site/` with screenshots. Cover
+  starting the dashboard, retrieving the one-time code from
+  `state_dir/setup-code`, creating the first administrator, inviting operators,
+  and configuring approvals. Use the
+  [admin runbook](lightfin_engine/docs/admin-dashboard.md#get-started-with-the-first-administrator)
+  as the source for setup steps.
 - Record median and mean send-to-commit latency for the three-node
   throughput benchmark configurations, including the tuned-host `page-cache`
   runs, so typical latency can be compared alongside throughput.

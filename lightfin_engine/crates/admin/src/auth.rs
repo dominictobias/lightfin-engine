@@ -81,6 +81,7 @@ struct Session {
 #[serde(rename_all = "snake_case")]
 enum Purpose {
     SignIn,
+    Setup,
     Enroll,
     Recover,
 }
@@ -89,6 +90,7 @@ impl Purpose {
     fn name(self) -> &'static str {
         match self {
             Self::SignIn => "sign_in",
+            Self::Setup => "setup",
             Self::Enroll => "enroll",
             Self::Recover => "recover",
         }
@@ -123,6 +125,7 @@ struct Complete {
     id: String,
     signature: Option<String>,
     invitation: Option<String>,
+    setup_code: Option<String>,
     replacement: Option<Replacement>,
 }
 
@@ -130,6 +133,7 @@ struct Complete {
 struct AuthView {
     enabled: bool,
     account: Option<String>,
+    setup_required: bool,
 }
 
 impl Auth {
@@ -146,9 +150,11 @@ impl Auth {
                 && config.origin == format!("https://{}", origin.authority().expect("authority")),
             "local account origin must be an HTTPS origin without a trailing slash"
         );
+        let store = Store(database);
+        store.prepare_setup()?;
         Ok(Arc::new(Self {
             origin: config.origin,
-            store: Store(database),
+            store,
             state: Mutex::default(),
             invitation_approvals_required: config.invitation_approvals_required,
         }))
@@ -204,6 +210,21 @@ impl Auth {
                 ) =>
             {
                 generation
+            }
+            (Purpose::Setup, _) => {
+                if !Store::valid_setup_code(
+                    &transaction,
+                    request.setup_code.as_deref().unwrap_or_default(),
+                )? {
+                    return Ok(None);
+                }
+                let Some(replacement) =
+                    verified_replacement(&challenge.message, request.replacement)
+                else {
+                    return Ok(None);
+                };
+                Store::create_first_account(&transaction, &account)?;
+                Store::activate(&transaction, &account, replacement)?
             }
             (
                 Purpose::Enroll,
@@ -357,16 +378,37 @@ pub(super) fn routes(auth: Option<Arc<Auth>>) -> Router {
     }
 }
 
-async fn view(State(auth): State<Option<Arc<Auth>>>, headers: HeaderMap) -> impl IntoResponse {
+async fn view(State(auth): State<Option<Arc<Auth>>>, headers: HeaderMap) -> Response {
     let enabled = auth.is_some();
-    let account = match auth {
-        Some(auth) => auth.account(&headers).await,
-        None => None,
+    let (account, setup_required) = match auth {
+        Some(auth) => {
+            let account = auth.account(&headers).await;
+            let setup_required = if account.is_some() {
+                false
+            } else {
+                match tokio::task::spawn_blocking(move || auth.store.setup_required()).await {
+                    Ok(Ok(required)) => required,
+                    _ => {
+                        return error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Could not read setup status",
+                        );
+                    }
+                }
+            };
+            (account, setup_required)
+        }
+        None => (None, false),
     };
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(AuthView { enabled, account }),
+        Json(AuthView {
+            enabled,
+            account,
+            setup_required,
+        }),
     )
+        .into_response()
 }
 
 pub(super) async fn require_session(

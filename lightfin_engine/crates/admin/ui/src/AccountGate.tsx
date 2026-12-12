@@ -9,7 +9,11 @@ import {
   supportsKeyAuth,
 } from './keyAuth'
 
-type Session = { enabled: boolean; account: string | null }
+type Session = {
+  enabled: boolean
+  account: string | null
+  setup_required: boolean
+}
 
 const button =
   'rounded-md border border-line bg-panel-heading px-3 py-2 text-sm font-medium hover:border-muted disabled:opacity-45'
@@ -19,7 +23,7 @@ const labels = {
   sign_in: 'Sign in',
   enroll: 'Set up account',
   recover: 'Recover account',
-}
+} as const
 
 export function AccountGate({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<Session>()
@@ -81,7 +85,11 @@ export function AccountGate({ children }: { children: React.ReactNode }) {
     <main className="mx-auto max-w-xl px-5 py-12">
       <h1 className="mb-6 text-3xl font-bold">Lightfin Admin</h1>
       {session ? (
-        <SignIn signedIn={refresh} />
+        <SignIn
+          key={String(session.setup_required)}
+          setupRequired={session.setup_required}
+          signedIn={refresh}
+        />
       ) : message ? (
         <>
           <p role="alert" className="mb-3 text-warning">
@@ -100,8 +108,16 @@ export function AccountGate({ children }: { children: React.ReactNode }) {
   )
 }
 
-function SignIn({ signedIn }: { signedIn: () => Promise<void> }) {
-  const [purpose, setPurpose] = useState<Purpose>('sign_in')
+function SignIn({
+  signedIn,
+  setupRequired,
+}: {
+  signedIn: () => Promise<void>
+  setupRequired: boolean
+}) {
+  const [purpose, setPurpose] = useState<Purpose>(
+    setupRequired ? 'setup' : 'sign_in',
+  )
   const [account, setAccount] = useState('')
   const [credential, setCredential] = useState('')
   const [created, setCreated] = useState<ReturnType<typeof newCredentials>>()
@@ -112,6 +128,7 @@ function SignIn({ signedIn }: { signedIn: () => Promise<void> }) {
   const supported = supportsKeyAuth()
   const credentialLabel = {
     sign_in: 'Sign-in phrase',
+    setup: 'One-time setup code',
     enroll: 'Invitation code',
     recover: 'Recovery code',
   }[purpose]
@@ -173,20 +190,42 @@ function SignIn({ signedIn }: { signedIn: () => Promise<void> }) {
 
   return (
     <section className="space-y-5 rounded-md border border-line bg-panel p-5">
-      <nav aria-label="Account" className="flex flex-wrap gap-2">
-        {(Object.keys(labels) as Purpose[]).map(action => (
-          <button
-            key={action}
-            type="button"
-            aria-pressed={purpose === action}
-            disabled={sending}
-            onClick={() => choose(action)}
-            className={`${button} aria-pressed:border-positive`}
-          >
-            {labels[action]}
-          </button>
-        ))}
-      </nav>
+      {purpose === 'setup' ? (
+        <div>
+          <h2 className="font-semibold">Create the first administrator</h2>
+          <p className="mt-2 text-sm text-muted">
+            On the admin server, read <code>setup-code</code> in the configured
+            admin state directory. Choose the account ID you’ll use to sign in.
+          </p>
+        </div>
+      ) : (
+        <nav aria-label="Account" className="flex flex-wrap gap-2">
+          {(Object.keys(labels) as (keyof typeof labels)[]).map(action => (
+            <button
+              key={action}
+              type="button"
+              aria-pressed={purpose === action}
+              disabled={sending}
+              onClick={() => choose(action)}
+              className={`${button} aria-pressed:border-positive`}
+            >
+              {labels[action]}
+            </button>
+          ))}
+        </nav>
+      )}
+      {setupRequired && !created && (
+        <button
+          type="button"
+          className={button}
+          disabled={sending}
+          onClick={() => choose(purpose === 'setup' ? 'enroll' : 'setup')}
+        >
+          {purpose === 'setup'
+            ? 'Use an invitation'
+            : 'Set up first administrator'}
+        </button>
+      )}
       {!supported && (
         <p role="alert" className="text-warning">
           Key sign-in requires HTTPS and a browser with ML-DSA Web Crypto
@@ -290,6 +329,19 @@ function SignIn({ signedIn }: { signedIn: () => Promise<void> }) {
           <p role="alert" className="text-sm text-warning">
             {message}
           </p>
+        )}
+        {purpose === 'setup' && created && message && (
+          <button
+            type="button"
+            className={`${button} justify-self-start`}
+            onClick={() => {
+              setCreated(undefined)
+              setConfirming(false)
+              setMessage('')
+            }}
+          >
+            Back to account details
+          </button>
         )}
         <button
           className={`${button} justify-self-start`}

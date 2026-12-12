@@ -9,7 +9,7 @@ use crate::backup;
 
 const DATABASE_FILE: &str = "admin.sqlite";
 const APPLICATION_ID: i32 = 0x4c46_4144; // LFAD
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 #[derive(Clone)]
 pub(super) struct Database(PathBuf);

@@ -1,7 +1,7 @@
 import { entropyToMnemonic, mnemonicToEntropy } from '@scure/bip39'
 import { wordlist } from '@scure/bip39/wordlists/english.js'
 
-export type Purpose = 'sign_in' | 'enroll' | 'recover'
+export type Purpose = 'sign_in' | 'setup' | 'enroll' | 'recover'
 
 type Challenge = { id: string; message: string }
 
@@ -159,6 +159,7 @@ export async function finishSignIn(
     await post('complete', {
       id: challenge.id,
       invitation: purpose === 'enroll' ? credential : undefined,
+      setup_code: purpose === 'setup' ? credential : undefined,
       signature: existing && (await sign(existing, message)),
       replacement: {
         keys,

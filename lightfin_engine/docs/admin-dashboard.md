@@ -87,8 +87,8 @@ sudo ./deploy/install-systemd.sh admin target/release/lightfin-admin \
   admin.json crates/admin/ui/dist
 ```
 
-If the service account needs access grants or you need to provision local
-accounts or the market audit first, put
+If the service account needs access grants or you need to provision the
+market audit first, put
 `--stage-only` before `admin`. Run provisioning commands as
 `sudo -u lightfin-admin` with the installed binary and config, then enable the
 service with `sudo systemctl enable --now lightfin-admin.service`.
@@ -353,16 +353,15 @@ the stream. Provision an empty database only for a fresh gateway ID.
 
 Local accounts use ML-DSA-65 keys generated in the operator's browser.
 Operators need the HTTPS dashboard and a browser that supports ML-DSA
-Web Crypto, such as a current Chromium browser. An operating-system
-administrator bootstraps the first invitation administrator with the
-`lightfin-admin` CLI. That account can invite others from the dashboard.
+Web Crypto, such as a current Chromium browser. The first administrator
+creates their account in the browser and can invite others from the dashboard.
 [Browser implementation status](https://github.com/WICG/webcrypto-modern-algos/issues/25)
 
+### Get started with the first administrator
+
 Configure the [shared admin state directory](#store-and-back-up-admin-state)
-for public keys, invitation hashes, and invitation history and votes.
-Sign-in challenges expire after two minutes and sessions expire after eight
-hours. A fresh sign-in replaces the account's previous session. An admin
-server restart requires all operators to sign in again.
+for public keys and invitation records. Give it mode `0700` and make it
+owned by the admin service user.
 
 Add this top-level property to `admin.json`, using the exact HTTPS origin
 operators open in the browser, without a trailing slash.
@@ -380,25 +379,37 @@ admin APIs require a session and use the account ID from that session for
 operator identity. Assign those same IDs in the market and recovery role
 lists.
 
-As the admin service user, bootstrap the first invitation administrator.
-The command prints a one-use invitation code. Bootstrap requires zero
-enrolled invitation administrators. Rerun it for the same account to
-replace an unclaimed bootstrap code.
+Start or restart the admin server. When it starts with zero enrolled users,
+it writes a one-time code to `setup-code` in the configured `state_dir`.
+Read it on the admin host as the admin service user, using the path from
+your configuration. For the example state directory, run:
 
 ```sh
-lightfin-admin --config /etc/lightfin/admin.json bootstrap alice@example.com
+sudo -u lightfin-admin cat /var/lib/lightfin-admin/state/setup-code
 ```
 
-Share the invitation privately with Alice. It expires after 24 hours and
-can be used once. Alice opens the dashboard, chooses **Set up account**,
-and enters the ID and invitation. The browser generates a 24-word
-sign-in phrase and three independent recovery codes. Alice saves them
-and confirms two numbered words to complete setup. On her next visit she
-uses **Sign in** with the same account ID and phrase. The browser signs a
-one-time challenge, and the phrase and recovery codes remain local.
-Enter them only on the admin dashboard's trusted origin.
+Open the configured HTTPS origin. In **Create the first administrator**,
+choose an account ID and enter the setup code. If you have configured
+market or recovery operator roles, use the account ID in the corresponding
+operator list. Choose **Generate credentials** and save the 24-word sign-in
+phrase and three recovery codes the browser creates. Confirm two numbered
+words to finish setup and sign in.
 
-Under **Account invitations**, Alice enters the new account ID and clicks
+The code is valid until an account enrolls or the admin server restarts.
+A restart with zero enrolled users generates a fresh code. Share the code
+privately with the person setting up the first administrator.
+
+### Sign in and invite operators
+
+On later visits, use **Sign in** with the same account ID and phrase. The
+browser signs a one-time challenge. The phrase and recovery codes remain
+local. Enter them only on the admin dashboard's trusted origin.
+
+Sign-in challenges expire after two minutes and sessions expire after eight
+hours. A fresh sign-in replaces the account's previous session. An admin
+server restart requires all operators to sign in again.
+
+Under **Account invitations**, enter the new account ID and click
 **Request invitation**. Select **Can manage invitations** to grant the
 recipient the ability to request, approve, and issue invitations after
 enrollment. Market and recovery permissions come from the corresponding
@@ -415,6 +426,8 @@ and shares the code privately. Each issued code expires after 24 hours
 and is consumed at enrollment. **Replace invitation code** immediately
 invalidates an unused code and starts a new 24-hour window. Re-inviting a
 revoked account keeps the previous request and its votes in the dashboard.
+The invited operator opens the dashboard, chooses **Set up account**, and
+enters their account ID and invitation code.
 
 **Recover account** accepts any one recovery code and issues a new
 sign-in phrase and three new codes. This invalidates the old phrase, the
@@ -428,6 +441,15 @@ an abandoned invitation so a manager can submit a new request.
 
 ```sh
 lightfin-admin --config /etc/lightfin/admin.json revoke alice@example.com
+```
+
+If active users remain but none can manage invitations, the admin service
+user can issue an invitation for a replacement invitation administrator.
+Rerun the command for the same account to replace an unclaimed bootstrap
+invitation.
+
+```sh
+lightfin-admin --config /etc/lightfin/admin.json bootstrap alice@example.com
 ```
 
 ## Run recovery jobs
